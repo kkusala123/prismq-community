@@ -72,8 +72,10 @@ import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.components.KsbSegmentedControl
 import com.prismq.app.ui.theme.KsbTheme
+import com.prismq.app.util.ShareCodeParser
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -92,6 +94,7 @@ fun BanksScreen(
     var selectedCategory by remember { mutableStateOf("全部") }
     var banks by remember { mutableStateOf<List<QuestionBankSummary>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -110,9 +113,10 @@ fun BanksScreen(
     var cloningId by remember { mutableStateOf<String?>(null) }
     var deleteConfirmBank by remember { mutableStateOf<QuestionBankSummary?>(null) }
 
-    fun loadBanks(silent: Boolean = false) {
+    fun loadBanks(silent: Boolean = false, fromPull: Boolean = false) {
         scope.launch {
-            if (!silent && banks.isEmpty()) loading = true
+            if (fromPull) isRefreshing = true
+            else if (!silent && banks.isEmpty()) loading = true
             errorMsg = null
             try {
                 val res = viewModel.api().listBanks(
@@ -124,6 +128,7 @@ fun BanksScreen(
                 errorMsg = ApiClient.parseError(e)
             } finally {
                 loading = false
+                isRefreshing = false
             }
         }
     }
@@ -253,11 +258,16 @@ fun BanksScreen(
             if (loading && banks.isEmpty()) {
                 KsbLoadingView("正在加载题库列表...")
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                KsbPullRefreshBox(
+                    isRefreshing = isRefreshing,
+                    onRefresh = { loadBanks(silent = true, fromPull = true) },
+                    modifier = Modifier.fillMaxSize()
                 ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
                     if (errorMsg != null) {
                         item { KsbBanner(text = errorMsg!!, isError = true) }
                     }
@@ -311,10 +321,17 @@ fun BanksScreen(
                                         )
                                         if (bank.sharedWithMe) {
                                             KsbBadge(
-                                                text = "好友私密分享",
+                                                text = "快捷方式 · 实时同步",
                                                 containerColor = palette.aiBg,
                                                 contentColor = palette.ai
                                             )
+                                            if (bank.hasUpdate) {
+                                                KsbBadge(
+                                                    text = if (bank.updateCount > 1) "有更新 (+${bank.updateCount})" else "原题库有更新",
+                                                    containerColor = palette.warningBg,
+                                                    contentColor = palette.warning
+                                                )
+                                            }
                                         } else if (bank.shareEnabled || bank.sharedUserCount > 0) {
                                             KsbBadge(
                                                 text = "私密分享中",
@@ -353,6 +370,16 @@ fun BanksScreen(
                                         fontSize = 12.sp,
                                         color = palette.textSecondary,
                                         maxLines = 2
+                                    )
+                                }
+                                if (bank.hasUpdate && bank.lastChangeSummary.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = "最新变更：${bank.lastChangeSummary}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.warning,
+                                        maxLines = 1
                                     )
                                 }
 
@@ -402,14 +429,22 @@ fun BanksScreen(
                                     )
                                     if (!isOwner) {
                                         KsbOutlineButton(
-                                            text = if (cloningId == bank.id) "克隆中" else "克隆",
+                                            text = when {
+                                                cloningId == bank.id -> "加入中"
+                                                bank.sharedWithMe -> "已加入"
+                                                else -> "加入学习"
+                                            },
                                             enabled = cloningId != bank.id,
                                             onClick = {
+                                                if (bank.sharedWithMe) {
+                                                    onOpenBank(bank.id)
+                                                    return@KsbOutlineButton
+                                                }
                                                 cloningId = bank.id
                                                 scope.launch {
                                                     try {
-                                                        val res = viewModel.api().cloneBank(bank.id)
-                                                        onOpenBank(res.id)
+                                                        viewModel.api().subscribeBank(bank.id)
+                                                        loadBanks()
                                                     } catch (e: Exception) {
                                                         errorMsg = ApiClient.parseError(e)
                                                     } finally {
@@ -430,6 +465,7 @@ fun BanksScreen(
                     }
 
                     item { Spacer(modifier = Modifier.height(60.dp)) }
+                }
                 }
             }
         }
@@ -519,8 +555,8 @@ fun BanksScreen(
                     }
                     OutlinedTextField(
                         value = shareCodeInput,
-                        onValueChange = { shareCodeInput = it.uppercase() },
-                        label = { Text("8 位私密分享码") },
+                        onValueChange = { shareCodeInput = it },
+                        label = { Text("题库分享码（或粘贴分享链接/文案）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -537,15 +573,17 @@ fun BanksScreen(
                 KsbPrimaryButton(
                     text = "验证并加入",
                     loading = joiningShare,
-                    enabled = shareCodeInput.trim().isNotEmpty(),
+                    enabled = ShareCodeParser.extractCode(shareCodeInput).isNotEmpty(),
                     onClick = {
+                        val extracted = ShareCodeParser.extractCode(shareCodeInput)
+                        if (extracted.isEmpty()) return@KsbPrimaryButton
                         joiningShare = true
                         joinError = null
                         scope.launch {
                             try {
                                 val joined = viewModel.api().joinSharedBank(
                                     JoinBankShareRequest(
-                                        shareCode = shareCodeInput.trim().uppercase(),
+                                        shareCode = extracted,
                                         password = sharePwdInput.trim()
                                     )
                                 )

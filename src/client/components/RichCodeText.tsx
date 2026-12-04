@@ -23,22 +23,26 @@ function highlightCodeLine(line: string): React.ReactNode {
       parts.push(line.slice(cursor, m.index));
     }
     const token = m[0];
-    let cls = 'text-slate-100';
+    let color = '#F1F5F9';
+    let fontWeight: number | undefined;
+    let fontStyle: 'italic' | undefined;
     if (token.startsWith('//') || token.startsWith('/*')) {
-      cls = 'text-slate-400 italic';
+      color = '#94A3B8';
+      fontStyle = 'italic';
     } else if (token.startsWith('"') || token.startsWith("'")) {
-      cls = 'text-emerald-300';
+      color = '#6EE7B7';
     } else if (/^\d/.test(token)) {
-      cls = 'text-amber-300';
+      color = '#FCD34D';
     } else if (/^(?:true|false|null|None|undefined)$/.test(token)) {
-      cls = 'text-orange-300';
+      color = '#FDBA74';
     } else if (/^(?:int|long|double|float|char|boolean|bool|String|void)$/.test(token)) {
-      cls = 'text-cyan-300';
+      color = '#67E8F9';
     } else {
-      cls = 'text-sky-300 font-semibold';
+      color = '#7DD3FC';
+      fontWeight = 600;
     }
     parts.push(
-      <span key={k++} className={cls}>
+      <span key={k++} style={{ color, fontWeight, fontStyle }}>
         {token}
       </span>
     );
@@ -65,25 +69,26 @@ const CodeBlockView: React.FC<{ code: string; lang?: string }> = ({ code, lang }
   };
 
   const lines = useMemo(() => code.split('\n'), [code]);
+  const showLineNumbers = lines.length >= 2;
 
   return (
     <div
       data-no-swipe="1"
       onClick={(e) => e.stopPropagation()}
-      className="my-2.5 overflow-hidden rounded-xl border border-slate-700/80 bg-[#0F172A] text-left text-slate-100 shadow-sm"
+      className="my-2.5 overflow-hidden rounded-xl border border-[#334155] bg-[#0F172A] text-left text-[#F1F5F9] shadow-sm"
     >
-      <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px]">
+      <div className="flex items-center justify-between border-b border-slate-800 bg-[#1E293B] px-3 py-1.5 text-[11px]">
         <span className="font-mono font-semibold uppercase tracking-wide text-slate-400">
           {lang && lang !== 'code' ? lang : 'code'}
         </span>
         <button
           type="button"
           onClick={(e) => void handleCopy(e)}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-300 transition hover:bg-slate-700/70 hover:text-white"
         >
           {copied ? (
             <>
-              <Check className="h-3 w-3 text-emerald-400" /> 已复制
+              <Check className="h-3 w-3 text-[#34D399]" /> <span className="text-[#34D399]">已复制</span>
             </>
           ) : (
             <>
@@ -92,15 +97,27 @@ const CodeBlockView: React.FC<{ code: string; lang?: string }> = ({ code, lang }
           )}
         </button>
       </div>
-      <pre className="overflow-x-auto px-3.5 py-3 font-mono text-[12.5px] leading-[1.6] tabular-nums">
-        <code>
-          {lines.map((ln, idx) => (
-            <div key={idx} className="min-h-[1.3em] whitespace-pre">
-              {highlightCodeLine(ln)}
-            </div>
-          ))}
-        </code>
-      </pre>
+      <div className="flex items-stretch">
+        {showLineNumbers && (
+          <div
+            aria-hidden="true"
+            className="select-none border-r border-[#1E293B] bg-[#0F172A] py-3 pl-3 pr-2.5 text-right font-mono text-[12.5px] leading-[1.6] text-[#64748B] tabular-nums"
+          >
+            {lines.map((_, idx) => (
+              <div key={idx}>{idx + 1}</div>
+            ))}
+          </div>
+        )}
+        <pre className="min-w-0 flex-1 overflow-x-auto px-3.5 py-3 font-mono text-[12.5px] leading-[1.6] tabular-nums">
+          <code>
+            {lines.map((ln, idx) => (
+              <div key={idx} className="whitespace-pre">
+                {ln.length > 0 ? highlightCodeLine(ln) : ' '}
+              </div>
+            ))}
+          </code>
+        </pre>
+      </div>
     </div>
   );
 };

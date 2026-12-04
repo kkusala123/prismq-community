@@ -15,17 +15,23 @@ import {
   OctagonX,
   Download,
   ShieldCheck,
+  Globe,
+  Trophy,
+  Zap,
 } from 'lucide-react';
 import {
   QUESTION_TYPE_LABELS,
   type BankStatsSummary,
   type ExamAssemblyMeta,
   type ExamAssemblyStrategy,
+  type ExamLeaderboardResponse,
+  type ExamQuickPresetConfig,
   type ExamSubmissionItem,
   type ExamSummary,
   type QuestionBankSummary,
   type QuestionType,
 } from '../../shared/types.js';
+import { extractShareCode } from '../../shared/shareCode.js';
 
 const STRATEGY_OPTIONS: Array<{
   value: ExamAssemblyStrategy;
@@ -74,14 +80,32 @@ export const ExamsPage: React.FC = () => {
   const [exams, setExams] = useState<ExamSummary[]>([]);
   const [submissions, setSubmissions] = useState<ExamSubmissionItem[]>([]);
   const [banks, setBanks] = useState<QuestionBankSummary[]>([]);
+  const [presets, setPresets] = useState<ExamQuickPresetConfig[]>([]);
   const [loading, setLoading] = useState(true);
   const [copiedCode, setCopiedCode] = useState('');
 
+  // 一键配置考试状态（最多按一下）
+  const [quickBankId, setQuickBankId] = useState<string>('all');
+  const [quickCreatingKey, setQuickCreatingKey] = useState<string>('');
+  const [quickError, setQuickError] = useState('');
+  const [quickCreatedNotice, setQuickCreatedNotice] = useState<{
+    title: string;
+    shareCode: string;
+    questionCount: number;
+    durationMinutes: number;
+  } | null>(null);
+
+  // 全服排行榜弹窗
+  const [leaderboardModal, setLeaderboardModal] = useState<ExamLeaderboardResponse | null>(null);
+  const [leaderboardLoading, setLeaderboardLoading] = useState(false);
+
   const [showCreate, setShowCreate] = useState(Boolean(initialBankId));
-  const [bankId, setBankId] = useState(initialBankId);
+  const [bankId, setBankId] = useState(initialBankId || 'all');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [examType, setExamType] = useState<'mock' | 'published'>('published');
+  const [examType, setExamType] = useState<'mock' | 'published' | 'global'>(
+    initialBankId ? 'published' : 'global'
+  );
   const [totalQuestions, setTotalQuestions] = useState(20);
   const [useCustomCounts, setUseCustomCounts] = useState(false);
   const [counts, setCounts] = useState({ single: 10, multiple: 4, boolean: 4, fill: 2, short: 0 });
@@ -119,6 +143,7 @@ export const ExamsPage: React.FC = () => {
     shareCode: string;
     shareUrl: string;
     qrDataUrl: string;
+    wxacodeDataUrl?: string | null;
   } | null>(null);
   const [qrLoading, setQrLoading] = useState(false);
   const [qrCopied, setQrCopied] = useState(false);
@@ -131,14 +156,20 @@ export const ExamsPage: React.FC = () => {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [examRes, bankRes] = await Promise.all([
+      const [examRes, bankRes, presetRes] = await Promise.all([
         apiFetch<{ exams: ExamSummary[]; submissions: ExamSubmissionItem[] }>('/api/exams'),
         apiFetch<{ banks: QuestionBankSummary[] }>('/api/banks?scope=all'),
+        apiFetch<{ presets: ExamQuickPresetConfig[] }>('/api/exams/presets').catch(() => ({
+          presets: [],
+        })),
       ]);
       setExams(examRes.exams);
       setSubmissions(examRes.submissions);
       setBanks(bankRes.banks);
-      if (!bankId && bankRes.banks.length > 0) {
+      if (presetRes.presets.length > 0) {
+        setPresets(presetRes.presets);
+      }
+      if (!bankId && bankRes.banks.length > 0 && examType !== 'global') {
         setBankId(bankRes.banks[0].id);
       }
     } finally {
@@ -151,7 +182,10 @@ export const ExamsPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!showCreate || !bankId) return;
+    if (!showCreate || !bankId || bankId === 'all') {
+      setSelectedBankStats(null);
+      return;
+    }
     let cancelled = false;
     setAssemblyPreview(null);
     void apiFetch<{ stats?: BankStatsSummary }>(`/api/banks/${bankId}`)
@@ -165,6 +199,81 @@ export const ExamsPage: React.FC = () => {
       cancelled = true;
     };
   }, [showCreate, bankId]);
+
+  const handleQuickCreate = async (presetKey: string) => {
+    setQuickError('');
+    setQuickCreatedNotice(null);
+    setQuickCreatingKey(presetKey);
+    try {
+      const res = await apiFetch<{
+        id: string;
+        title: string;
+        examType: 'mock' | 'published' | 'global';
+        isGlobal: boolean;
+        shareCode: string;
+        questionCount: number;
+        durationMinutes: number;
+      }>('/api/exams/quick-create', {
+        method: 'POST',
+        json: {
+          preset: presetKey,
+          ...(quickBankId && quickBankId !== 'all' ? { bankId: quickBankId } : {}),
+        },
+      });
+      if (res.examType === 'mock') {
+        navigate(`/exam/join/${res.shareCode}`);
+        return;
+      }
+      setQuickCreatedNotice({
+        title: res.title,
+        shareCode: res.shareCode,
+        questionCount: res.questionCount,
+        durationMinutes: res.durationMinutes,
+      });
+      await loadAll();
+    } catch (err) {
+      setQuickError(err instanceof Error ? err.message : '一键配置考试失败');
+    } finally {
+      setQuickCreatingKey('');
+    }
+  };
+
+  const handleOpenLeaderboard = async (examId: string) => {
+    setLeaderboardLoading(true);
+    try {
+      const res = await apiFetch<ExamLeaderboardResponse>(`/api/exams/${examId}/leaderboard`);
+      setLeaderboardModal(res);
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : '获取全服排行榜失败');
+    } finally {
+      setLeaderboardLoading(false);
+    }
+  };
+
+  const applyPresetToForm = (preset: ExamQuickPresetConfig) => {
+    setExamType(preset.examType);
+    if (preset.examType === 'global') {
+      setBankId('all');
+    } else if ((!bankId || bankId === 'all') && banks.length > 0) {
+      setBankId(banks[0].id);
+    }
+    const d = new Date();
+    const dateLabel = `${d.getMonth() + 1}月${d.getDate()}日`;
+    setTitle(
+      preset.examType === 'global'
+        ? `全服统考 · ${dateLabel} ${preset.label.replace(/^全服/, '')}`
+        : `${dateLabel} ${preset.label}`
+    );
+    setUseCustomCounts(false);
+    setTotalQuestions(preset.totalQuestions);
+    setDurationMinutes(preset.durationMinutes);
+    setStrategy(preset.strategy);
+    setPassScorePercent(preset.passScorePercent);
+    setMaxTabSwitches(preset.maxTabSwitches);
+    setStrictAntiCheat(preset.strictAntiCheat);
+    setBlockEmulator(preset.blockEmulator);
+    setAssemblyPreview(null);
+  };
 
   const handlePreviewAssembly = async () => {
     if (!bankId) return;
@@ -182,6 +291,8 @@ export const ExamsPage: React.FC = () => {
         method: 'POST',
         json: {
           bankId,
+          examType,
+          isGlobal: examType === 'global',
           totalQuestions,
           ...(useCustomCounts ? { counts } : {}),
           strategy,
@@ -203,13 +314,13 @@ export const ExamsPage: React.FC = () => {
   };
 
   const handleCopyShareLink = async (shareCode: string) => {
-    const url = `${window.location.origin}/exam/join/${shareCode}`;
+    const url = `${window.location.origin}/s/${encodeURIComponent(shareCode)}`;
     try {
       await navigator.clipboard.writeText(url);
       setCopiedCode(shareCode);
       setTimeout(() => setCopiedCode(''), 2000);
     } catch {
-      window.prompt('复制考场直达链接分享给考生：', url);
+      window.prompt('复制考场直达短链分享给考生：', url);
     }
   };
 
@@ -222,9 +333,10 @@ export const ExamsPage: React.FC = () => {
         method: 'POST',
         json: {
           bankId,
-          title: title.trim() || '在线综合测评',
+          title: title.trim() || (examType === 'global' ? '全服在线统考' : '在线综合测评'),
           description: description.trim(),
           examType,
+          isGlobal: examType === 'global',
           totalQuestions,
           ...(useCustomCounts ? { counts } : {}),
           strategy,
@@ -303,6 +415,7 @@ export const ExamsPage: React.FC = () => {
         shareCode: string;
         shareUrl: string;
         qrDataUrl: string;
+        wxacodeDataUrl?: string | null;
       }>(`/api/exams/${exam.id}/qrcode`);
       setQrModalExam(res);
     } finally {
@@ -326,7 +439,8 @@ export const ExamsPage: React.FC = () => {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (joinInput.trim()) navigate(`/exam/join/${joinInput.trim().toUpperCase()}`);
+                const parsed = extractShareCode(joinInput);
+                if (parsed) navigate(`/exam/join/${encodeURIComponent(parsed)}`);
               }}
               className="flex gap-1.5"
             >
@@ -334,8 +448,8 @@ export const ExamsPage: React.FC = () => {
                 type="text"
                 value={joinInput}
                 onChange={(e) => setJoinInput(e.target.value)}
-                placeholder="输入分享码参试..."
-                className={`${INPUT_CLS} w-36 uppercase`}
+                placeholder="输入分享码或粘贴分享文案..."
+                className={`${INPUT_CLS} w-48 uppercase`}
               />
               <Button type="submit" variant="secondary">
                 进入考场
@@ -355,29 +469,183 @@ export const ExamsPage: React.FC = () => {
         }
       />
 
+      {/* 全服考试 · 最多按一下一键开考 */}
+      <Card className="border-brand-200 bg-gradient-to-br from-brand-50/70 via-white to-indigo-50/50">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-brand-600 text-white">
+                <Globe className="h-4 w-4" />
+              </span>
+              <h2 className="text-sm font-bold text-slate-900 sm:text-base">
+                全服考试 · 一键配置开考（最多按一下）
+              </h2>
+              <Badge tone="brand">全站可见 + 实时排行</Badge>
+            </div>
+            <p className="text-xs text-slate-600">
+              所有预设已预配好题量、时长、难度均衡与防作弊参数，直接点击下方任意按钮即可秒级发起全服统考或个人模拟考。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-slate-600">抽题范围：</span>
+            <select
+              value={quickBankId}
+              onChange={(e) => setQuickBankId(e.target.value)}
+              className={`${SELECT_CLS} h-8 text-xs`}
+            >
+              <option value="all">自动选全服公共题池</option>
+              {banks.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.title} ({b.questionCount} 题)
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="mt-3.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {(presets.length > 0
+            ? presets
+            : [
+                {
+                  key: 'global_standard',
+                  label: '全服标准场',
+                  subtitle: '20 题 · 30 分钟 · 难度均衡',
+                  examType: 'global' as const,
+                },
+                {
+                  key: 'global_sprint',
+                  label: '全服极速冲刺',
+                  subtitle: '10 题 · 15 分钟 · 基础递进',
+                  examType: 'global' as const,
+                },
+                {
+                  key: 'global_hard',
+                  label: '全服高难挑战',
+                  subtitle: '25 题 · 45 分钟 · 攻坚拔高',
+                  examType: 'global' as const,
+                },
+                {
+                  key: 'mock_quick',
+                  label: '个人模拟考',
+                  subtitle: '20 题 · 30 分钟 · 即开即练',
+                  examType: 'mock' as const,
+                },
+              ]
+          ).map((preset) => {
+            const isBusy = quickCreatingKey === preset.key;
+            const isGlobalPreset = preset.examType === 'global';
+            return (
+              <button
+                key={preset.key}
+                type="button"
+                disabled={Boolean(quickCreatingKey)}
+                onClick={() => void handleQuickCreate(preset.key)}
+                className={`group flex flex-col justify-between rounded-xl border p-3 text-left transition ${
+                  isGlobalPreset
+                    ? 'border-brand-200 bg-white hover:border-brand-500 hover:shadow-sm'
+                    : 'border-amber-200 bg-amber-50/40 hover:border-amber-500 hover:shadow-sm'
+                } disabled:opacity-60`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                    <Zap
+                      className={`h-3.5 w-3.5 ${
+                        isGlobalPreset ? 'text-brand-600' : 'text-amber-600'
+                      }`}
+                    />
+                    {preset.label}
+                  </span>
+                  <Badge tone={isGlobalPreset ? 'brand' : 'warning'}>
+                    {isBusy ? '生成中...' : isGlobalPreset ? '一键发全服' : '一键开练'}
+                  </Badge>
+                </div>
+                <div className="mt-1.5 text-[11px] text-slate-500">{preset.subtitle}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        {quickError && (
+          <Alert tone="error" className="mt-3">
+            {quickError}
+          </Alert>
+        )}
+        {quickCreatedNotice && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+            <div>
+              已发布全服考试「<span className="font-bold">{quickCreatedNotice.title}</span>」
+              （{quickCreatedNotice.questionCount} 题 · {quickCreatedNotice.durationMinutes} 分钟 · 分享码{' '}
+              <span className="font-mono font-bold">{quickCreatedNotice.shareCode}</span>）
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                onClick={() => navigate(`/exam/join/${quickCreatedNotice.shareCode}`)}
+              >
+                立即参试
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void handleCopyShareLink(quickCreatedNotice.shareCode)}
+              >
+                复制分享链接
+              </Button>
+            </div>
+          </div>
+        )}
+      </Card>
+
       <section className="space-y-3">
-        <h2 className="text-sm font-bold text-slate-800 sm:text-base">试卷与组织考场列表</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-slate-800 sm:text-base">
+            全服考试大厅与组织考场列表
+          </h2>
+          {exams.some((e) => e.isGlobal || e.examType === 'global') && (
+            <Badge tone="brand">
+              全服活跃考场 {exams.filter((e) => e.isGlobal || e.examType === 'global').length} 场
+            </Badge>
+          )}
+        </div>
         {loading ? (
           <div className="py-12 text-center text-sm text-slate-500">加载考场列表...</div>
         ) : exams.length === 0 ? (
           <EmptyState
             icon={<ClipboardCheck className="h-9 w-9" />}
             title="暂无考试记录"
-            description="点击右上角「组卷 / 发布考试」从您的题库中抽取试题创建第一场考试"
-            action={<Button onClick={() => setShowCreate(true)}>立即创建考试</Button>}
+            description="点击上方「全服标准场」一键发起考试，或点击右上角自定义创建"
+            action={<Button onClick={() => void handleQuickCreate('global_standard')}>一键发起全服考</Button>}
           />
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             {exams.map((ex) => {
               const isCreator = ex.creatorId === user?.id || user?.role === 'admin';
+              const isGlobalExam = Boolean(ex.isGlobal) || ex.examType === 'global';
               return (
-                <Card key={ex.id} className="flex flex-col justify-between">
+                <Card
+                  key={ex.id}
+                  className={`flex flex-col justify-between ${
+                    isGlobalExam ? 'border-brand-300 ring-1 ring-brand-500/15' : ''
+                  }`}
+                >
                   <div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone={ex.examType === 'published' ? 'ai' : 'neutral'}>
-                          {ex.examType === 'published' ? '组织发布考试' : '个人模拟考'}
+                        <Badge
+                          tone={
+                            isGlobalExam
+                              ? 'brand'
+                              : ex.examType === 'published'
+                                ? 'ai'
+                                : 'neutral'
+                          }
+                        >
+                          {isGlobalExam ? '全服考试' : ex.examType === 'published' ? '组织发布考试' : '个人模拟考'}
                         </Badge>
+                        {ex.bankTitle && (
+                          <Badge tone="neutral">{ex.bankTitle}</Badge>
+                        )}
                         <Badge tone={ex.status === 'active' ? 'success' : 'danger'}>
                           {ex.status === 'active' ? '进行中' : '已关闭'}
                         </Badge>
@@ -487,6 +755,17 @@ export const ExamsPage: React.FC = () => {
                           成绩与考情
                         </Button>
                       )}
+                      {(ex.isGlobal || ex.examType === 'global') && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={leaderboardLoading}
+                          icon={<Trophy className="h-3 w-3 text-amber-500" />}
+                          onClick={() => void handleOpenLeaderboard(ex.id)}
+                        >
+                          全服排行榜
+                        </Button>
+                      )}
                       {isCreator && ex.status === 'active' && (
                         <Button
                           size="sm"
@@ -594,26 +873,58 @@ export const ExamsPage: React.FC = () => {
         maxWidthClass="max-w-2xl"
       >
         <form onSubmit={handleCreateExam} className="space-y-4">
+          {presets.length > 0 && (
+            <div className="rounded-xl border border-brand-200 bg-brand-50/50 p-3">
+              <div className="mb-2 flex items-center justify-between text-xs font-bold text-slate-800">
+                <span>一键套用预设参数（点一下即填充全套配置）</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {presets.map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    onClick={() => applyPresetToForm(p)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-brand-200 bg-white px-2.5 py-1 text-xs font-semibold text-brand-700 hover:border-brand-500 hover:bg-brand-50"
+                  >
+                    <Zap className="h-3 w-3" />
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className={LABEL_CLS}>考试类型</label>
               <select
                 value={examType}
-                onChange={(e) => setExamType(e.target.value as 'mock' | 'published')}
+                onChange={(e) => {
+                  const next = e.target.value as 'mock' | 'published' | 'global';
+                  setExamType(next);
+                  if (next === 'global' && !bankId) setBankId('all');
+                  if (next !== 'global' && bankId === 'all' && banks.length > 0) {
+                    setBankId(banks[0].id);
+                  }
+                }}
                 className={`${SELECT_CLS} w-full`}
               >
-                <option value="published">组织在线考试（生成分享链接供他人作答）</option>
+                <option value="global">全服公开考试（全站可见 + 实时全服榜）</option>
+                <option value="published">组织在线考试（凭分享码/链接进入）</option>
                 <option value="mock">个人全真模拟考（创建后立刻开考）</option>
               </select>
             </div>
             <div>
               <label className={LABEL_CLS}>抽题来源题库</label>
               <select
-                required
+                required={examType !== 'global'}
                 value={bankId}
                 onChange={(e) => setBankId(e.target.value)}
                 className={`${SELECT_CLS} w-full`}
               >
+                {examType === 'global' && (
+                  <option value="all">全服公共题池（聚合所有公开题库）</option>
+                )}
                 {banks.map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.title} ({b.questionCount} 题)
@@ -1044,10 +1355,85 @@ export const ExamsPage: React.FC = () => {
               取消
             </Button>
             <Button type="submit" loading={creating}>
-              {examType === 'mock' ? '生成并立即开考' : '发布考试'}
+              {examType === 'mock'
+                ? '生成并立即开考'
+                : examType === 'global'
+                  ? '发布全服考试'
+                  : '发布考试'}
             </Button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(leaderboardModal)}
+        onClose={() => setLeaderboardModal(null)}
+        title={`全服排行榜 · ${leaderboardModal?.examTitle || ''}`}
+        maxWidthClass="max-w-2xl"
+      >
+        {leaderboardModal && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+              <span>
+                共 <span className="font-bold text-slate-900">{leaderboardModal.totalParticipants}</span> 人完成交卷
+                · 满分 {leaderboardModal.totalScore} · 及格线 {leaderboardModal.passScore}
+              </span>
+              {leaderboardModal.myRank ? (
+                <Badge tone="brand">我的排名：第 {leaderboardModal.myRank} 名</Badge>
+              ) : (
+                <span className="text-slate-500">您尚未参加本场全服考试</span>
+              )}
+            </div>
+            {leaderboardModal.entries.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500">
+                暂无交卷记录，快来抢占全服第一名！
+              </div>
+            ) : (
+              <div className="max-h-96 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 border-b border-slate-200 bg-white text-slate-600">
+                    <tr>
+                      <th className="py-2 pr-3 font-semibold">排名</th>
+                      <th className="py-2 pr-3 font-semibold">考生</th>
+                      <th className="py-2 pr-3 font-semibold">得分</th>
+                      <th className="py-2 pr-3 font-semibold">正确率</th>
+                      <th className="py-2 font-semibold">用时</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    {leaderboardModal.entries.map((row) => (
+                      <tr
+                        key={`${row.rank}-${row.participantName}`}
+                        className={row.isMe ? 'bg-brand-50/70 font-semibold' : ''}
+                      >
+                        <td className="py-2 pr-3">
+                          {row.rank <= 3 ? (
+                            <Badge tone={row.rank === 1 ? 'warning' : 'brand'}>
+                              #{row.rank}
+                            </Badge>
+                          ) : (
+                            `#${row.rank}`
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 text-slate-900">
+                          {row.participantName}
+                          {row.isMe && <span className="ml-1.5 text-[11px] text-brand-600">(我)</span>}
+                        </td>
+                        <td className="py-2 pr-3 font-bold text-brand-700">
+                          {row.score} / {row.totalScore}
+                        </td>
+                        <td className="py-2 pr-3 text-slate-700">{row.accuracy}%</td>
+                        <td className="py-2 text-slate-500">
+                          {Math.floor(row.durationSeconds / 60)}m{row.durationSeconds % 60}s
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
       </Modal>
 
       <Modal
@@ -1059,8 +1445,8 @@ export const ExamsPage: React.FC = () => {
           <div className="space-y-4 text-center">
             <div className="mx-auto inline-block rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
               <img
-                src={qrModalExam.qrDataUrl}
-                alt="考场二维码"
+                src={qrModalExam.wxacodeDataUrl || qrModalExam.qrDataUrl}
+                alt="考场微信小程序码"
                 className="mx-auto h-56 w-56 rounded-lg object-contain"
               />
               <div className="mt-2 font-mono text-sm font-bold tracking-wider text-brand-700">
@@ -1068,14 +1454,16 @@ export const ExamsPage: React.FC = () => {
               </div>
             </div>
             <p className="text-xs text-slate-500">
-              使用微信扫一扫、手机浏览器或 PrismQ App 扫码即可直达考场。
+              {qrModalExam.wxacodeDataUrl
+                ? '微信扫一扫或长按太阳码，直达「棱题」微信小程序考场；点击短链也可直接选择打开方式。'
+                : '使用微信扫一扫、手机浏览器或 PrismQ App 扫码即可直达考场。'}
             </p>
             <div className="flex flex-wrap justify-center gap-2">
               <Button
                 variant="secondary"
                 icon={qrCopied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
                 onClick={async () => {
-                  const text = `【PrismQ 棱题在线考试】${qrModalExam.title}\n分享码：${qrModalExam.shareCode}\n链接：${qrModalExam.shareUrl}`;
+                  const text = `【PrismQ 棱题在线考试】${qrModalExam.title}\n分享码：${qrModalExam.shareCode}\n微信点链接或长按小程序码直达：${qrModalExam.shareUrl}`;
                   try {
                     await navigator.clipboard.writeText(text);
                     setQrCopied(true);
@@ -1088,11 +1476,11 @@ export const ExamsPage: React.FC = () => {
                 {qrCopied ? '已复制微信分享文案' : '复制微信分享文案'}
               </Button>
               <a
-                href={qrModalExam.qrDataUrl}
+                href={qrModalExam.wxacodeDataUrl || qrModalExam.qrDataUrl}
                 download={`PrismQ_考场_${qrModalExam.shareCode}.png`}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-brand-600 px-4 text-xs font-semibold text-white transition hover:bg-brand-700"
               >
-                <Download className="h-3.5 w-3.5" /> 保存二维码图片
+                <Download className="h-3.5 w-3.5" /> 保存分享码图片
               </a>
             </div>
           </div>

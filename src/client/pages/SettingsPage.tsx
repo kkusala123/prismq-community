@@ -10,6 +10,7 @@ import {
   Sun,
   Moon,
   Monitor,
+  Mail,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -43,6 +44,20 @@ export const SettingsPage: React.FC = () => {
   const [switchAnimationMs, setSwitchAnimationMs] = useState(
     user?.settings.switchAnimationMs ?? 260
   );
+  const [emailNotificationsEnabled, setEmailNotificationsEnabled] = useState(
+    Boolean(user?.settings.emailNotificationsEnabled)
+  );
+  const [emailEnabledOnServer, setEmailEnabledOnServer] = useState(false);
+  const [globalExamNotifyEnabled, setGlobalExamNotifyEnabled] = useState(false);
+  const [bindEmailInput, setBindEmailInput] = useState(user?.email || '');
+  const [bindEmailCode, setBindEmailCode] = useState('');
+  const [bindCooldown, setBindCooldown] = useState(0);
+  const [sendingBindCode, setSendingBindCode] = useState(false);
+  const [savingBindEmail, setSavingBindEmail] = useState(false);
+  const [bindEmailNotice, setBindEmailNotice] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [personalBaseUrl, setPersonalBaseUrl] = useState(
     user?.settings.aiConfig?.baseUrl || 'https://api.deepseek.com/v1'
   );
@@ -86,6 +101,37 @@ export const SettingsPage: React.FC = () => {
   ]);
 
   useEffect(() => {
+    void apiFetch<{ emailEnabled?: boolean; examResultEmailNotificationsEnabled?: boolean }>(
+      '/api/auth/bootstrap-status'
+    )
+      .then((res) => {
+        setEmailEnabledOnServer(Boolean(res.emailEnabled));
+        setGlobalExamNotifyEnabled(Boolean(res.examResultEmailNotificationsEnabled));
+      })
+      .catch(() => {
+        setEmailEnabledOnServer(false);
+        setGlobalExamNotifyEnabled(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (bindCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setBindCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [bindCooldown]);
+
+  useEffect(() => {
+    if (user?.email) {
+      setBindEmailInput(user.email);
+    }
+    if (user?.settings) {
+      setEmailNotificationsEnabled(Boolean(user.settings.emailNotificationsEnabled));
+    }
+  }, [user?.email, user?.settings]);
+
+  useEffect(() => {
     if (isAdmin) {
       void apiFetch<{
         aiConfig: {
@@ -116,6 +162,7 @@ export const SettingsPage: React.FC = () => {
           autoNextOnCorrect,
           autoNextDelayMs,
           switchAnimationMs,
+          emailNotificationsEnabled,
           aiConfig: {
             baseUrl: personalBaseUrl,
             model: personalModel,
@@ -184,6 +231,53 @@ export const SettingsPage: React.FC = () => {
       });
     } finally {
       setSavingSys(false);
+    }
+  };
+
+  const handleSendBindCode = async () => {
+    const trimmed = bindEmailInput.trim();
+    if (!trimmed) {
+      setBindEmailNotice({ tone: 'error', text: '请先输入需要绑定的邮箱地址' });
+      return;
+    }
+    setSendingBindCode(true);
+    setBindEmailNotice(null);
+    try {
+      const res = await apiFetch<{ cooldownSeconds?: number }>('/api/auth/email-code/send', {
+        method: 'POST',
+        json: { email: trimmed, purpose: 'bind_email' },
+      });
+      setBindCooldown(res.cooldownSeconds || 60);
+      setBindEmailNotice({ tone: 'success', text: '验证码已发送至该邮箱，请查收并填写（10 分钟内有效）。' });
+    } catch (err) {
+      setBindEmailNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : '发送验证码失败',
+      });
+    } finally {
+      setSendingBindCode(false);
+    }
+  };
+
+  const handleBindEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingBindEmail(true);
+    setBindEmailNotice(null);
+    try {
+      await apiFetch('/api/auth/email', {
+        method: 'PUT',
+        json: { email: bindEmailInput.trim(), emailCode: bindEmailCode.trim() },
+      });
+      setBindEmailCode('');
+      await refreshUser();
+      setBindEmailNotice({ tone: 'success', text: '安全邮箱已绑定并更新成功。' });
+    } catch (err) {
+      setBindEmailNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : '绑定邮箱失败',
+      });
+    } finally {
+      setSavingBindEmail(false);
     }
   };
 
@@ -391,6 +485,22 @@ export const SettingsPage: React.FC = () => {
             />
             刷题答对后自动延迟跳转到下一题
           </label>
+
+          <div>
+            <label className="flex items-center gap-2 text-sm text-slate-700">
+              <input
+                type="checkbox"
+                checked={emailNotificationsEnabled}
+                onChange={(e) => setEmailNotificationsEnabled(e.target.checked)}
+              />
+              交卷后接收正式考试成绩单邮件通知（默认关闭，需绑定真实邮箱）
+            </label>
+            {!globalExamNotifyEnabled && (
+              <p className="mt-1 pl-6 text-xs text-slate-500">
+                管理员当前默认关闭全局成绩单邮件通知（找回密码等安全验证码不受影响）；此处勾选后会先行保存偏好。
+              </p>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2">
             <div>
@@ -661,6 +771,70 @@ export const SettingsPage: React.FC = () => {
           </form>
         </Card>
       )}
+
+      {/* 绑定或更换安全邮箱 */}
+      <Card>
+        <CardHeader
+          icon={<Mail className="h-4 w-4 text-brand-600" />}
+          title="安全邮箱绑定"
+          subtitle={
+            user?.email
+              ? `当前已绑定邮箱：${user.email}（用于忘记密码找回与考试成绩通知）`
+              : '当前账号暂未绑定邮箱；绑定后可使用“忘记密码”找回账号并接收考试成绩通知'
+          }
+        />
+        <form onSubmit={handleBindEmail} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className={LABEL_CLS}>邮箱地址</label>
+              <div className="flex gap-2">
+                <input
+                  type="email"
+                  required
+                  value={bindEmailInput}
+                  onChange={(e) => setBindEmailInput(e.target.value)}
+                  placeholder="name@example.com"
+                  className={`${INPUT_CLS} min-w-0 flex-1`}
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="md"
+                  loading={sendingBindCode}
+                  disabled={!emailEnabledOnServer || bindCooldown > 0}
+                  onClick={() => void handleSendBindCode()}
+                  className="shrink-0"
+                >
+                  {bindCooldown > 0 ? `${bindCooldown}s` : '获取验证码'}
+                </Button>
+              </div>
+            </div>
+            <div>
+              <label className={LABEL_CLS}>邮箱验证码</label>
+              <input
+                type="text"
+                required
+                value={bindEmailCode}
+                onChange={(e) => setBindEmailCode(e.target.value)}
+                placeholder="输入 6 位数字验证码"
+                className={INPUT_CLS}
+              />
+            </div>
+          </div>
+          {!emailEnabledOnServer && (
+            <Alert tone="error">管理员尚未启用邮件发信服务，暂不支持在线发送绑定验证码。</Alert>
+          )}
+          {bindEmailNotice && <Alert tone={bindEmailNotice.tone}>{bindEmailNotice.text}</Alert>}
+          <Button
+            type="submit"
+            variant="secondary"
+            loading={savingBindEmail}
+            disabled={!emailEnabledOnServer}
+          >
+            {user?.email ? '更换并验证新邮箱' : '验证并绑定邮箱'}
+          </Button>
+        </form>
+      </Card>
 
       {/* 账户密码安全 */}
       <Card>

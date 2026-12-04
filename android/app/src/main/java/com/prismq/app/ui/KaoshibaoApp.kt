@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -49,10 +50,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -138,16 +142,59 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route ?: "home"
+
+    var smartShareBankPreview by remember { mutableStateOf<com.prismq.app.data.model.ShareResolveResponse?>(null) }
+    var smartSharePassword by remember { mutableStateOf("") }
+    var smartShareBusy by remember { mutableStateOf(false) }
+    var smartShareErr by remember { mutableStateOf<String?>(null) }
+    val shareScope = rememberCoroutineScope()
+
+    fun handleSmartShareInput(rawInput: String) {
+        val code = com.prismq.app.util.ShareCodeParser.extractCode(rawInput)
+        if (code.isEmpty()) return
+        shareScope.launch {
+            try {
+                val res = mainViewModel.api().resolveShareCode(code)
+                if (res.kind == "bank") {
+                    if (res.alreadyAccessible && res.id.isNotBlank()) {
+                        navController.navigate("bank/${res.id}")
+                    } else {
+                        smartShareBankPreview = res
+                        smartSharePassword = ""
+                        smartShareErr = null
+                    }
+                } else {
+                    val targetCode = res.code.ifBlank { code }
+                    navController.navigate("exam/take/$targetCode")
+                }
+            } catch (e: Exception) {
+                if (code.startsWith("BK-")) {
+                    android.widget.Toast.makeText(
+                        context,
+                        com.prismq.app.data.remote.ApiClient.parseError(e),
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    navController.navigate("exam/take/$code")
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(activeUser.id, mainViewModel.pendingShareCode) {
+        val incoming = mainViewModel.pendingShareCode ?: return@LaunchedEffect
+        mainViewModel.clearPendingShareCode()
+        handleSmartShareInput(incoming)
+    }
     val showMainChrome = currentRoute == "home" ||
         currentRoute == "banks" ||
         currentRoute == "mistakes" ||
         currentRoute == "exams"
 
-    // 前台真实使用时长采集与心搏上报（仅在前台 RESUMED 时累加，过滤后台）
+    // 前台真实使用时长采集与心搏上报（仅在前台 RESUMED + 非空闲时段累加，按模式精准分桶）
     val lifecycleOwner = LocalLifecycleOwner.current
-    val heartbeatScope = rememberCoroutineScope()
+    val latestRoute by rememberUpdatedState(currentRoute)
     var isForeground by remember { mutableStateOf(true) }
-    var pendingUsageSec by remember { mutableIntStateOf(0) }
 
     fun resolveUsageMode(route: String): String = when {
         route.startsWith("practice") -> "practice"
@@ -157,20 +204,31 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
 
     fun resolveUsagePath(route: String): String = "/android/${route.substringBefore('?')}"
 
-    DisposableEffect(lifecycleOwner, mainViewModel.currentUser?.id) {
+    LaunchedEffect(activeUser.id) {
+        mainViewModel.touchUsageActivity()
+        mainViewModel.refreshSharedBankUpdates(openIfChanged = true)
+    }
+
+    LaunchedEffect(currentRoute) {
+        mainViewModel.touchUsageActivity()
+    }
+
+    DisposableEffect(lifecycleOwner, activeUser.id) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> isForeground = true
+                Lifecycle.Event.ON_RESUME -> {
+                    isForeground = true
+                    mainViewModel.touchUsageActivity()
+                    mainViewModel.refreshSharedBankUpdates(openIfChanged = true)
+                }
                 Lifecycle.Event.ON_PAUSE -> {
                     isForeground = false
-                    val sec = pendingUsageSec
-                    if (sec >= 5) {
-                        pendingUsageSec = 0
-                        val mode = resolveUsageMode(currentRoute)
-                        val path = resolveUsagePath(currentRoute)
-                        heartbeatScope.launch {
-                            mainViewModel.reportHeartbeat(sec, mode, path)
-                        }
+                    if (mainViewModel.pendingUsageTotalSeconds() >= 1) {
+                        val route = latestRoute
+                        mainViewModel.flushUsageBuckets(
+                            mode = resolveUsageMode(route),
+                            path = resolveUsagePath(route)
+                        )
                     }
                 }
                 else -> Unit
@@ -182,18 +240,26 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
         }
     }
 
-    LaunchedEffect(mainViewModel.currentUser?.id, isForeground) {
+    LaunchedEffect(activeUser.id, isForeground) {
         if (!isForeground) return@LaunchedEffect
+        var lastElapsedMs = SystemClock.elapsedRealtime()
         while (isForeground) {
             delay(1000L)
-            pendingUsageSec += 1
-            if (pendingUsageSec >= 30) {
-                val sec = pendingUsageSec
-                pendingUsageSec = 0
-                mainViewModel.reportHeartbeat(
-                    deltaSeconds = sec,
-                    mode = resolveUsageMode(currentRoute),
-                    path = resolveUsagePath(currentRoute)
+            val nowMs = SystemClock.elapsedRealtime()
+            val sec = ((nowMs - lastElapsedMs) / 1000L).toInt().coerceIn(0, 5)
+            lastElapsedMs = nowMs
+            if (sec <= 0) continue
+
+            val route = latestRoute
+            val mode = resolveUsageMode(route)
+            val idleLimitMs = if (mode == "general") 120_000L else 180_000L
+            if (mainViewModel.isUsageIdle(idleLimitMs)) continue
+
+            val buffered = mainViewModel.addUsageSecond(mode, sec)
+            if (buffered >= 30) {
+                mainViewModel.flushUsageBuckets(
+                    mode = mode,
+                    path = resolveUsagePath(route)
                 )
             }
         }
@@ -242,6 +308,14 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
     val zeroWindowInsets = remember { WindowInsets(0, 0, 0, 0) }
 
     Scaffold(
+        modifier = Modifier.pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    awaitPointerEvent(PointerEventPass.Initial)
+                    mainViewModel.touchUsageActivity()
+                }
+            }
+        },
         containerColor = palette.canvas,
         contentWindowInsets = if (showMainChrome) defaultWindowInsets else zeroWindowInsets,
         topBar = {
@@ -344,7 +418,7 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
                     onOpenMistakes = { navigateTopTab("mistakes") },
                     onOpenSettings = { navController.navigate("settings") },
                     onOpenAdmin = { navController.navigate("admin") },
-                    onJoinExam = { code -> navController.navigate("exam/take/$code") }
+                    onJoinExam = { raw -> handleSmartShareInput(raw) }
                 )
             }
 
@@ -490,9 +564,159 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
             }
         }
     }
+
+    val sharePreview = smartShareBankPreview
+    if (sharePreview != null) {
+        AlertDialog(
+            onDismissRequest = { if (!smartShareBusy) smartShareBankPreview = null },
+            containerColor = palette.card,
+            title = {
+                Text(
+                    text = "加入分享题库",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = sharePreview.title,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "分享码：${sharePreview.code} · ${sharePreview.questionCount} 题 · 分享人 ${sharePreview.ownerName}",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                    if (sharePreview.requiresPassword) {
+                        androidx.compose.material3.OutlinedTextField(
+                            value = smartSharePassword,
+                            onValueChange = { smartSharePassword = it },
+                            label = { Text("输入私密访问口令") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (!smartShareErr.isNullOrBlank()) {
+                        Text(
+                            text = smartShareErr!!,
+                            fontSize = 12.sp,
+                            color = palette.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !smartShareBusy && (!sharePreview.requiresPassword || smartSharePassword.isNotBlank()),
+                    onClick = {
+                        smartShareBusy = true
+                        smartShareErr = null
+                        shareScope.launch {
+                            try {
+                                val joined = mainViewModel.api().joinSharedBank(
+                                    com.prismq.app.data.model.JoinBankShareRequest(
+                                        shareCode = sharePreview.code,
+                                        password = smartSharePassword.trim()
+                                    )
+                                )
+                                smartShareBankPreview = null
+                                navController.navigate("bank/${joined.bankId}")
+                            } catch (e: Exception) {
+                                smartShareErr = com.prismq.app.data.remote.ApiClient.parseError(e)
+                            } finally {
+                                smartShareBusy = false
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (smartShareBusy) "加入中..." else "加入并打开", color = palette.brand, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !smartShareBusy,
+                    onClick = { smartShareBankPreview = null }
+                ) {
+                    Text("取消", color = palette.textSecondary)
+                }
+            }
+        )
+    }
+    SharedBankUpdatesPromptDialog(
+        viewModel = mainViewModel,
+        onOpenBank = { bankId ->
+            mainViewModel.ackSharedBankUpdate(bankId)
+            navController.navigate("bank/$bankId")
+        }
+    )
     }
 
     AppUpdatePromptDialog(viewModel = mainViewModel)
+}
+
+@Composable
+private fun SharedBankUpdatesPromptDialog(
+    viewModel: MainViewModel,
+    onOpenBank: (String) -> Unit
+) {
+    val updates = viewModel.sharedBankUpdates
+    if (!viewModel.sharedBankUpdatesDialogVisible || updates.isEmpty()) return
+    val palette = KsbTheme.colors
+    val first = updates.first()
+
+    AlertDialog(
+        onDismissRequest = { viewModel.dismissSharedBankUpdatesDialog() },
+        containerColor = palette.card,
+        title = {
+            Text(
+                text = "共享题库有新内容同步 (${updates.size})",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "您加入的共享题库为「实时快捷方式」，原作者修改后已自动同步，无需重新复制：",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                updates.take(3).forEach { u ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "· ${u.title} (+${u.versionDelta} 更新)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "  ${u.ownerName}：${u.lastChangeSummary.ifBlank { "更新了题目或章节内容" }}",
+                            fontSize = 11.sp,
+                            color = palette.brand
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                viewModel.dismissSharedBankUpdatesDialog()
+                onOpenBank(first.bankId)
+            }) {
+                Text("立即查看最新题目", color = palette.brand, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { viewModel.ackAllSharedBankUpdates() }) {
+                Text("知道了", color = palette.textSecondary)
+            }
+        }
+    )
 }
 
 @Composable

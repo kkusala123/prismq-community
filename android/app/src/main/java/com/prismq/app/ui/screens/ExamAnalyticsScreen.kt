@@ -57,6 +57,7 @@ import com.prismq.app.ui.components.KsbBanner
 import com.prismq.app.ui.components.KsbCard
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
 import com.prismq.app.util.QrShareUtil
 import kotlinx.coroutines.delay
@@ -88,14 +89,16 @@ fun ExamAnalyticsScreen(
 
     var data by remember { mutableStateOf<ExamAnalyticsResponse?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var terminating by remember { mutableStateOf(false) }
     var showTerminateConfirm by remember { mutableStateOf(false) }
     var selectedRiskSub by remember { mutableStateOf<ExamSubmissionItem?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
-    suspend fun fetchAnalytics(silent: Boolean = false) {
-        if (!silent && data == null) loading = true
+    suspend fun fetchAnalytics(silent: Boolean = false, fromPull: Boolean = false) {
+        if (fromPull) isRefreshing = true
+        else if (!silent && data == null) loading = true
         errorMsg = null
         try {
             data = viewModel.api().getExamAnalytics(examId)
@@ -103,6 +106,7 @@ fun ExamAnalyticsScreen(
             errorMsg = ApiClient.parseError(e)
         } finally {
             loading = false
+            isRefreshing = false
         }
     }
 
@@ -144,12 +148,13 @@ fun ExamAnalyticsScreen(
                                         qrContent = qr.shareUrl,
                                         title = qr.title,
                                         shareCode = qr.shareCode,
-                                        subtitle = "扫码或输入分享码参加考试"
+                                        subtitle = "微信扫码或长按识别 · 直达小程序参试",
+                                        wxacodeDataUrl = qr.wxacodeDataUrl
                                     )
                                     QrShareUtil.sharePosterToWeChatOrChooser(
                                         context = context,
                                         poster = poster,
-                                        shareText = "【PrismQ 棱题考试】${qr.title}\n分享码：${qr.shareCode}\n${qr.shareUrl}",
+                                        shareText = "【PrismQ 棱题考试】${qr.title}\n分享码：${qr.shareCode}\n微信点链接或长按识别小程序码直达：${qr.shareUrl}",
                                         preferWeChat = true
                                     )
                                 } catch (e: Exception) {
@@ -181,13 +186,18 @@ fun ExamAnalyticsScreen(
             return@Scaffold
         }
 
-        LazyColumn(
+        KsbPullRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { scope.launch { fetchAnalytics(silent = true, fromPull = true) } },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPad),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(innerPad)
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
             if (errorMsg != null) item { KsbBanner(text = errorMsg!!, isError = true) }
             if (statusMsg != null) item { KsbBanner(text = statusMsg!!, isError = false) }
 
@@ -423,6 +433,7 @@ fun ExamAnalyticsScreen(
                     )
                 }
             }
+        }
         }
     }
 

@@ -58,7 +58,9 @@ import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
+import com.prismq.app.util.ShareCodeParser
 import kotlinx.coroutines.launch
 
 @Composable
@@ -79,13 +81,16 @@ fun DashboardScreen(
 
     var data by remember { mutableStateOf<DashboardResponse?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var shareCodeInput by remember { mutableStateOf("") }
     var cloningId by remember { mutableStateOf<String?>(null) }
+    var subscribedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    fun reload(silent: Boolean = false) {
+    fun reload(silent: Boolean = false, fromPull: Boolean = false) {
         scope.launch {
-            if (!silent && data == null) loading = true
+            if (fromPull) isRefreshing = true
+            else if (!silent && data == null) loading = true
             errorMsg = null
             try {
                 data = viewModel.api().getDashboard()
@@ -93,6 +98,7 @@ fun DashboardScreen(
                 errorMsg = ApiClient.parseError(e)
             } finally {
                 loading = false
+                isRefreshing = false
             }
         }
     }
@@ -120,13 +126,18 @@ fun DashboardScreen(
     val recentTop = recents.firstOrNull()
     val publicBanks = data?.publicBanks.orEmpty().take(2)
 
-    LazyColumn(
+    KsbPullRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = { reload(silent = true, fromPull = true) },
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.canvas),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .background(palette.canvas)
     ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
         // 1. 极简问候语
         item {
             Text(
@@ -140,6 +151,59 @@ fun DashboardScreen(
 
         if (errorMsg != null) {
             item { KsbBanner(text = errorMsg!!, isError = true) }
+        }
+
+        val noticeBanner = viewModel.activeNoticeBanner()
+        if (noticeBanner != null) {
+            item(key = "ota_notice_${noticeBanner.id}") {
+                val containerBg = when (noticeBanner.tone) {
+                    "warning" -> palette.warningBg
+                    "info" -> palette.cardElevated
+                    else -> palette.brandSoft
+                }
+                val accentColor = when (noticeBanner.tone) {
+                    "warning" -> palette.warning
+                    "info" -> palette.textPrimary
+                    else -> palette.brand
+                }
+                KsbCard(
+                    containerColor = containerBg,
+                    cornerRadius = 16.dp,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = noticeBanner.title,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accentColor
+                            )
+                            if (noticeBanner.message.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = noticeBanner.message,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = palette.textPrimary
+                                )
+                            }
+                        }
+                        if (noticeBanner.dismissible) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            androidx.compose.material3.TextButton(
+                                onClick = { viewModel.dismissNoticeBanner(noticeBanner.id) }
+                            ) {
+                                Text("知道了", fontSize = 12.sp, color = accentColor)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Hero 主焦点卡片（当前题库 + 一键开刷 / 空状态导入）
@@ -349,8 +413,8 @@ fun DashboardScreen(
                 ) {
                     OutlinedTextField(
                         value = shareCodeInput,
-                        onValueChange = { shareCodeInput = it.uppercase() },
-                        placeholder = { Text("输入 8 位考场分享码", fontSize = 13.sp, color = palette.textMuted) },
+                        onValueChange = { shareCodeInput = it },
+                        placeholder = { Text("输入或粘贴分享码 / 链接 / 文案", fontSize = 13.sp, color = palette.textMuted) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -365,8 +429,11 @@ fun DashboardScreen(
                         text = "进入",
                         enabled = shareCodeInput.trim().isNotEmpty(),
                         onClick = {
-                            val code = shareCodeInput.trim().uppercase()
-                            if (code.isNotEmpty()) onJoinExam(code)
+                            val code = ShareCodeParser.extractCode(shareCodeInput)
+                            if (code.isNotEmpty()) {
+                                shareCodeInput = ""
+                                onJoinExam(code)
+                            }
                         }
                     )
                 }
@@ -414,15 +481,24 @@ fun DashboardScreen(
                                     )
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    val joined = pb.id in subscribedIds
                                     KsbOutlineButton(
-                                        text = if (cloningId == pb.id) "..." else "克隆",
+                                        text = when {
+                                            cloningId == pb.id -> "..."
+                                            joined -> "已加入"
+                                            else -> "加入学习"
+                                        },
                                         enabled = cloningId != pb.id,
                                         onClick = {
+                                            if (joined) {
+                                                onOpenBank(pb.id)
+                                                return@KsbOutlineButton
+                                            }
                                             cloningId = pb.id
                                             scope.launch {
                                                 try {
-                                                    val res = viewModel.api().cloneBank(pb.id)
-                                                    onOpenBank(res.id)
+                                                    viewModel.api().subscribeBank(pb.id)
+                                                    subscribedIds = subscribedIds + pb.id
                                                 } catch (e: Exception) {
                                                     errorMsg = ApiClient.parseError(e)
                                                 } finally {
@@ -458,6 +534,7 @@ fun DashboardScreen(
         }
 
         item { Spacer(modifier = Modifier.height(8.dp)) }
+        }
     }
 }
 

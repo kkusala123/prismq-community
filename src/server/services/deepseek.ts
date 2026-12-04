@@ -9,15 +9,21 @@ import type {
   QuestionType,
   UserSettings,
 } from '../../shared/types.js';
+import { normalizeCodeInText } from '../../shared/codeFormatter.js';
 import {
   formatDraftsToCanonicalText,
   normalizeAndValidateDraft,
+  normalizeCanonicalAnswer,
+  normalizeOptionsForType,
   validateDraftBatch,
 } from '../../shared/questionSchema.js';
 import {
   extractAnswerKeySection,
+  extractChapterAnswerKeySlice,
+  lookupHierarchicalAnswer,
   matchChapterHeading,
   matchSectionTypeHeading,
+  parseStructuredAnswerKey,
 } from './parser.js';
 
 export interface ResolvedAIConfig {
@@ -52,9 +58,108 @@ export function maskApiKey(key: string): string {
 
 function sanitizeJsonCandidate(text: string): string {
   return text
-    .replace(/^\uFEFF/, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
     .trim();
+}
+
+function escapeRawNewlinesInJsonStrings(text: string): string {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\' && i + 1 < text.length) {
+        out += ch + text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += '"';
+      } else if (ch === '\r') {
+        if (text[i + 1] === '\n') {
+          i += 1;
+        }
+        out += '\\n';
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function salvageTruncatedQuestionsArray<T>(text: string): T | null {
+  const m = /"questions"\s*:\s*\[/i.exec(text);
+  if (!m) return null;
+  let i = m.index + m[0].length;
+  const rescued: Record<string, unknown>[] = [];
+  let inString = false;
+  let depth = 0;
+  let objStart = -1;
+
+  for (; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && objStart >= 0) {
+          const slice = text.slice(objStart, i + 1);
+          objStart = -1;
+          try {
+            const parsedObj = JSON.parse(slice) as unknown;
+            if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+              rescued.push(parsedObj as Record<string, unknown>);
+            }
+          } catch {
+            try {
+              const repairedSlice = slice.replace(/,\s*([}\]])/g, '$1');
+              const parsedObj = JSON.parse(repairedSlice) as unknown;
+              if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+                rescued.push(parsedObj as Record<string, unknown>);
+              }
+            } catch {
+              // ignore broken element
+            }
+          }
+        }
+      }
+    } else if (ch === ']' && depth === 0) {
+      break;
+    }
+  }
+
+  if (rescued.length > 0) {
+    return { questions: rescued } as unknown as T;
+  }
+  return null;
 }
 
 function tryParseRelaxedJson<T>(raw: string): T | null {
@@ -69,46 +174,64 @@ function tryParseRelaxedJson<T>(raw: string): T | null {
     }
   };
 
-  const direct = tryDirect(cleaned);
-  if (direct !== null) return direct;
+  const normalizedStrings = escapeRawNewlinesInJsonStrings(cleaned);
 
-  const slices: string[] = [];
-  const firstBrace = cleaned.indexOf('{');
-  const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    slices.push(cleaned.slice(firstBrace, lastBrace + 1));
-  }
-  const firstBracket = cleaned.indexOf('[');
-  const lastBracket = cleaned.lastIndexOf(']');
-  if (firstBracket >= 0 && lastBracket > firstBracket) {
-    slices.push(cleaned.slice(firstBracket, lastBracket + 1));
+  for (const base of [cleaned, normalizedStrings]) {
+    const direct = tryDirect(base);
+    if (direct !== null) return direct;
+
+    const slices: string[] = [];
+    const firstBrace = base.indexOf('{');
+    const lastBrace = base.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      slices.push(base.slice(firstBrace, lastBrace + 1));
+    }
+    const firstBracket = base.indexOf('[');
+    const lastBracket = base.lastIndexOf(']');
+    if (firstBracket >= 0 && lastBracket > firstBracket) {
+      slices.push(base.slice(firstBracket, lastBracket + 1));
+    }
+
+    for (const s of slices) {
+      const ok = tryDirect(s);
+      if (ok !== null) return ok;
+    }
+
+    for (const s of [base, ...slices]) {
+      const repaired = s
+        .replace(/,\s*([}\]])/g, '$1')
+        .replace(/\}\s*\{/g, '},{')
+        .replace(/\]\s*\[/g, '],[');
+      const ok = tryDirect(repaired);
+      if (ok !== null) return ok;
+    }
   }
 
-  for (const s of slices) {
-    const ok = tryDirect(s);
-    if (ok !== null) return ok;
-  }
-
-  // 轻度结构修复：清理尾随逗号、补齐相邻对象/数组缺失逗号
-  for (const s of [cleaned, ...slices]) {
-    const repaired = s
-      .replace(/,\s*([}\]])/g, '$1')
-      .replace(/\}\s*\{/g, '},{')
-      .replace(/\]\s*\[/g, '],[');
-    const ok = tryDirect(repaired);
-    if (ok !== null) return ok;
-  }
-
-  return null;
+  // 若返回因超长截断导致缺少收尾 `]}`，尝试抢救已完整生成的题目对象
+  return salvageTruncatedQuestionsArray<T>(normalizedStrings);
 }
 
 export function extractJsonObject<T = Record<string, unknown>>(rawText: string): T {
-  let cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch && fenceMatch[1]) {
-    cleaned = fenceMatch[1].trim();
+  const cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+  // 先尝试直接解析，避免误把题目正文里的 ```java / ```python 代码块当成外层 JSON 围栏剥离
+  if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
+    const directParsed = tryParseRelaxedJson<T>(cleaned);
+    if (directParsed !== null) {
+      return directParsed;
+    }
   }
-  const parsed = tryParseRelaxedJson<T>(cleaned);
+
+  // 仅当响应以 ``` / ```json 作为外层围栏开头时才剥除外层围栏（切勿匹配字符串值内部的 ```java）
+  let candidate = cleaned;
+  if (/^```(?:json)?\b/i.test(candidate)) {
+    candidate = candidate
+      .replace(/^```(?:json)?\s*\r?\n?/i, '')
+      .replace(/\r?\n?```\s*$/i, '')
+      .trim();
+  }
+
+  const parsed = tryParseRelaxedJson<T>(candidate);
   if (parsed !== null) {
     return parsed;
   }
@@ -541,8 +664,69 @@ function prependContextBannerIfNeeded(
   return `【续前文：${parts.join(' / ')}】\n${chunk}`;
 }
 
-function splitTextIntoChunks(rawText: string, maxChunkSize = 2400): string[] {
-  const paragraphs = rawText.replace(/\r\n/g, '\n').split(/\n{2,}/);
+function isQuestionBoundaryStart(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  // 排除 A.-H. 选项行，避免把选项当作新题起点拆开
+  if (/^[A-H]\s*[.、．)）:：\s]/.test(trimmed)) return false;
+  return /^(?:第\s*\d{1,4}\s*题\s*[：:.\s]*\S|\d{1,4}\s*[.、．)）]\s*\S|[（(]\s*\d{1,4}\s*[)）]\s*[.、．:：]?\s*\S)/.test(
+    trimmed
+  );
+}
+
+function splitAtomicQuestionUnits(rawText: string): string[] {
+  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+  const units: string[] = [];
+  let buf: string[] = [];
+  let inFence = false;
+
+  const flush = () => {
+    const text = buf.join('\n').trim();
+    if (text) units.push(text);
+    buf = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      buf.push(line);
+      continue;
+    }
+    if (
+      !inFence &&
+      buf.length > 0 &&
+      (matchChapterHeading(trimmed) ||
+        matchSectionTypeHeading(trimmed) ||
+        isQuestionBoundaryStart(trimmed))
+    ) {
+      // 保留紧邻在题号前的章节/大题型标题与紧接其后的第一道题在一起，防止孤立标题独占一块
+      const prevMeaningful = [...buf].reverse().find((l) => l.trim().length > 0)?.trim() || '';
+      const prevIsHeadingOnly =
+        buf.every((l) => !l.trim() || matchChapterHeading(l.trim()) || matchSectionTypeHeading(l.trim())) &&
+        Boolean(prevMeaningful);
+      if (!prevIsHeadingOnly) {
+        flush();
+      }
+    }
+    buf.push(line);
+  }
+  flush();
+  return units;
+}
+
+function collectChunkChapters(chunk: string, initialChapter: string): string[] {
+  const found: string[] = [];
+  if (initialChapter) found.push(initialChapter);
+  for (const rawLine of chunk.split('\n')) {
+    const ch = matchChapterHeading(rawLine);
+    if (ch && !found.includes(ch)) found.push(ch);
+  }
+  return found;
+}
+
+function splitTextIntoChunks(rawText: string, maxChunkSize = 2000): string[] {
+  const units = splitAtomicQuestionUnits(rawText);
   const chunks: string[] = [];
   const ctxState = { chapter: '', sectionLabel: '' };
   let current = '';
@@ -555,13 +739,13 @@ function splitTextIntoChunks(rawText: string, maxChunkSize = 2400): string[] {
     scanHeadingContext(trimmed, ctxState);
   };
 
-  for (const para of paragraphs) {
-    if (para.length > maxChunkSize) {
+  for (const unit of units) {
+    if (unit.length > maxChunkSize) {
       if (current.trim()) {
         pushChunk(current);
         current = '';
       }
-      const lines = para.split('\n');
+      const lines = unit.split('\n');
       for (const line of lines) {
         if ((current + '\n' + line).length > maxChunkSize && current.trim()) {
           pushChunk(current);
@@ -573,55 +757,180 @@ function splitTextIntoChunks(rawText: string, maxChunkSize = 2400): string[] {
       continue;
     }
 
-    if ((current + '\n\n' + para).length > maxChunkSize && current.trim()) {
+    if ((current + '\n\n' + unit).length > maxChunkSize && current.trim()) {
       pushChunk(current);
-      current = para;
+      current = unit;
     } else {
-      current = current ? `${current}\n\n${para}` : para;
+      current = current ? `${current}\n\n${unit}` : unit;
     }
   }
 
   if (current.trim()) {
     pushChunk(current);
   }
-  return chunks.slice(0, 60);
+  return chunks.slice(0, 120);
 }
 
-function normalizeAiDraftItems(rawItems: unknown[], defaultChapter = ''): ParsedQuestionDraft[] {
-  const drafts: ParsedQuestionDraft[] = [];
+const AI_TYPE_ALIAS_MAP: Record<string, QuestionType> = {
+  single: 'single',
+  单选题: 'single',
+  单选: 'single',
+  单项选择题: 'single',
+  choice: 'single',
+  mcq: 'single',
+  multiple: 'multiple',
+  多选题: 'multiple',
+  多选: 'multiple',
+  多项选择题: 'multiple',
+  multi: 'multiple',
+  boolean: 'boolean',
+  判断题: 'boolean',
+  判断: 'boolean',
+  是非题: 'boolean',
+  true_false: 'boolean',
+  tf: 'boolean',
+  bool: 'boolean',
+  fill: 'fill',
+  填空题: 'fill',
+  填空: 'fill',
+  short: 'short',
+  简答题: 'short',
+  简答: 'short',
+  问答: 'short',
+  问答题: 'short',
+  论述: 'short',
+  论述题: 'short',
+  essay: 'short',
+  qa: 'short',
+};
+
+function normalizeAiQuestionType(raw: unknown): QuestionType {
+  const key = String(raw ?? 'single')
+    .trim()
+    .toLowerCase();
+  return AI_TYPE_ALIAS_MAP[key] || 'single';
+}
+
+function resolveChoiceAnswerWithOptions(
+  type: QuestionType,
+  rawAnswer: string,
+  options: QuestionOption[]
+): string {
+  const canonical = normalizeCanonicalAnswer(type, rawAnswer);
+  if (type === 'single') {
+    if (/^[A-H]$/.test(canonical) && (options.length === 0 || options.some((o) => o.key === canonical))) {
+      return canonical;
+    }
+    const targetNorm = rawAnswer.trim().replace(/\s+/g, '').toLowerCase();
+    if (targetNorm && options.length > 0) {
+      const hit = options.find((o) => o.content.trim().replace(/\s+/g, '').toLowerCase() === targetNorm);
+      if (hit) return hit.key;
+    }
+    return canonical;
+  }
+
+  if (type === 'multiple') {
+    const validSet = new Set(options.map((o) => o.key));
+    if (
+      /^[A-H]+$/.test(canonical) &&
+      (options.length === 0 || canonical.split('').every((k) => validSet.has(k)))
+    ) {
+      return canonical;
+    }
+    const parts = rawAnswer
+      .split(/[|｜,，、;\n]+/)
+      .map((s) => s.trim().replace(/\s+/g, '').toLowerCase())
+      .filter(Boolean);
+    if (parts.length > 0 && options.length > 0) {
+      const matchedKeys: string[] = [];
+      for (const p of parts) {
+        const hit = options.find((o) => o.content.trim().replace(/\s+/g, '').toLowerCase() === p);
+        if (hit && !matchedKeys.includes(hit.key)) {
+          matchedKeys.push(hit.key);
+        }
+      }
+      if (matchedKeys.length === parts.length) {
+        return matchedKeys.sort().join('');
+      }
+    }
+    return canonical;
+  }
+
+  return canonical;
+}
+
+interface AiDraftWithMeta {
+  draft: ParsedQuestionDraft;
+  sourceNumber: number | null;
+}
+
+function normalizeAiDraftItemsWithMeta(
+  rawItems: unknown[],
+  defaultChapter = ''
+): AiDraftWithMeta[] {
+  const results: AiDraftWithMeta[] = [];
   for (let i = 0; i < rawItems.length; i += 1) {
     const item = rawItems[i] as Record<string, unknown>;
     if (!item || typeof item !== 'object') continue;
-    const stem = String(item.stem ?? item.question ?? '').trim();
-    if (!stem) continue;
+    const rawStem = String(item.stem ?? item.question ?? '').trim();
+    if (!rawStem) continue;
 
-    let type = String(item.type ?? item.question_type ?? 'single').trim().toLowerCase() as QuestionType;
-    if (!['single', 'multiple', 'boolean', 'fill', 'short'].includes(type)) {
-      type = 'single';
-    }
+    let type = normalizeAiQuestionType(item.type ?? item.question_type);
+    const normalizedOpts = normalizeOptionsForType(type, item.options);
 
     const answerRaw = Array.isArray(item.answer)
-      ? item.answer.join('')
+      ? item.answer.join(type === 'fill' ? '|' : '')
       : String(item.answer ?? '');
 
-    drafts.push(
-      normalizeAndValidateDraft(
-        {
-          type,
-          stem,
-          options: Array.isArray(item.options) ? (item.options as QuestionOption[]) : [],
-          answer: answerRaw,
-          explanation: String(item.explanation ?? item.analysis ?? '').trim(),
-          chapterTitle: String(item.chapterTitle ?? item.chapter ?? defaultChapter).trim(),
-          difficulty: Number(item.difficulty ?? 2) || 2,
-          tags: Array.isArray(item.tags) ? item.tags.map((t) => String(t).trim()).filter(Boolean) : [],
-          aiInferredAnswer: Boolean(item.aiInferredAnswer),
-        },
-        i
-      )
+    if (type === 'single' && normalizedOpts.length >= 2) {
+      const strictNorm = normalizeCanonicalAnswer('multiple', answerRaw);
+      if (/^[A-H]{2,}$/.test(strictNorm)) {
+        const validSet = new Set(normalizedOpts.map((o) => o.key));
+        const validLetters = strictNorm.split('').filter((k) => validSet.has(k));
+        if (validLetters.length >= 2 && validLetters.length <= normalizedOpts.length) {
+          type = 'multiple';
+        }
+      }
+    }
+
+    const formattedStem = normalizeCodeInText(rawStem);
+    const formattedOptions = normalizedOpts.map((opt) =>
+      opt.content.includes('```') || opt.content.includes('\n')
+        ? { ...opt, content: normalizeCodeInText(opt.content) }
+        : opt
     );
+    const resolvedAnswer = resolveChoiceAnswerWithOptions(type, answerRaw, formattedOptions);
+    const rawExp = String(item.explanation ?? item.analysis ?? '').trim();
+    const formattedExp = rawExp ? normalizeCodeInText(rawExp) : '';
+
+    const rawSourceNum = Number(item.sourceNumber ?? item.number ?? item.no);
+    const sourceNumber =
+      Number.isInteger(rawSourceNum) && rawSourceNum >= 1 && rawSourceNum <= 9999
+        ? rawSourceNum
+        : null;
+
+    const draft = normalizeAndValidateDraft(
+      {
+        type,
+        stem: formattedStem,
+        options: formattedOptions,
+        answer: resolvedAnswer,
+        explanation: formattedExp,
+        chapterTitle: String(item.chapterTitle ?? item.chapter ?? defaultChapter).trim(),
+        difficulty: Number(item.difficulty ?? 2) || 2,
+        tags: Array.isArray(item.tags) ? item.tags.map((t) => String(t).trim()).filter(Boolean) : [],
+        aiInferredAnswer: Boolean(item.aiInferredAnswer),
+      },
+      i
+    );
+
+    results.push({ draft, sourceNumber });
   }
-  return drafts;
+  return results;
+}
+
+export function normalizeAiDraftItems(rawItems: unknown[], defaultChapter = ''): ParsedQuestionDraft[] {
+  return normalizeAiDraftItemsWithMeta(rawItems, defaultChapter).map((x) => x.draft);
 }
 
 export interface AiExtractOptions {
@@ -711,7 +1020,7 @@ export async function aiExtractQuestionsFromText(
   const { bodyText, answerKeyText } = extractAnswerKeySection(rawText);
   const detectedAnswerKey = Boolean(answerKeyText);
   const chunks = splitTextIntoChunks(bodyText || rawText);
-  const collected: ParsedQuestionDraft[] = [];
+  const collectedWithMeta: AiDraftWithMeta[] = [];
 
   await options.onProgress?.({
     phase: 'starting',
@@ -719,46 +1028,55 @@ export async function aiExtractQuestionsFromText(
     totalChunks: chunks.length,
   });
 
-  const buildChunkPrompt = (chunk: string, chunkLabel: string) =>
-    `你是专业的题库标准化清洗引擎。请把下方的原始文档、试卷或笔记片段，严格清洗并转换为遵循 kaoshibao.qbank.v1 规范的结构化 JSON 试题数组。
+  const buildChunkPrompt = (chunk: string, chunkLabel: string, scopedAnswerKey: string) =>
+    `你是专业的题库标准化清洗引擎。请把下方的原始文档、试卷或笔记片段，严格清洗并转换为遵循 kaoshibao.qbank.v1 规范的结构化 JSON 数据流。
 
-【必须严格遵守的数据规范】
-1. 严格只输出一个合法 JSON 对象，顶层键为 "questions"，不得输出任何 Markdown 解释文字。
-2. 每道题的字段规范：
+【必须严格遵守的 JSON 与数据流规范】
+1. 严格只输出一个合法 JSON 对象，结构固定为：{"schemaVersion":"kaoshibao.qbank.v1","questions":[...]}。严禁输出 Markdown 代码块围栏之外的任何解释文字，严禁出现未转义换行（字符串值内换行必须写成 \\n、双引号必须写成 \\"）或尾随逗号。
+2. **零漏题、零篡改选项原则**：必须逐题完整提取本段中出现的每一道题，严禁合并、跳过或凭空省略任何选项。
+3. 自动剔除无关页码（如 "第 3 页 / 共 12 页"）、页眉页脚、零宽字符与水印文字。
+4. 每道题的字段规范：
+   - "sourceNumber": 原文题号整数（如 1、12）；无题号时填 null。
    - "type": 只能是 "single" | "multiple" | "boolean" | "fill" | "short"
-     * 重要：凡属于「判断题 / 是非题」大题分组（或「续前文：.../ 判断题」）下的题目，即使原文无选项、无内联答案或句末带 "(    )"，type 也必须严格设为 "boolean"，严禁误判为 "short"（简答）或 "fill"（填空）！
-   - "stem": 题干正文。必须去掉前导序号(如 "1." / "(1)" / "(7).")和题型标签(如 "[单选]")；修复 PDF 换行断词；如果是填空题，空位统一写成 "（____）"；${preserveOriginalWording ? '其余文字务必忠实保留原题措辞，不要随意改写。' : '可适度润色不通顺语句。'}
+     * 重要：凡属于「判断题 / 是非题」大题分组（或「续前文：.../ 判断题」）下的题目，即使原文无选项、无内联答案或句末带 "(    )"，type 也必须严格设为 "boolean"，严禁误判为 "short" 或 "fill"！
+     * 若选择题明确包含 ≥2 个正确选项，type 必须设为 "multiple"，严禁标为 "single"。
+   - "stem": 题干正文。
+     * 去掉前导序号（如 "1." / "(1)" / "第1题："）和题型标签（如 "[单选]"）；修复 OCR/PDF 异常断行；填空空位统一写成 "（____）"；${preserveOriginalWording ? '其余文字务必忠实保留原题措辞，不要随意改写。' : '可适度润色不通顺语句。'}
+     * **代码格式化规范（关键）**：若题干或解析中包含多行/多语句代码（如 Java/C/C++/Python/JS/SQL），必须完整包裹在标准围栏代码块中（示例：\`\`\`java\\npublic class Test {\\n  ...\\n}\\n\`\`\`），采用 **2 空格标准缩进**、控制关键字与运算符空格规范（如 \`if (a == 1) {\`、\`boolean b = false;\`）；短代码片段或变量/表达式使用行内反引号 \`int a = 1;\` 包裹。
    - "options":
-     * single / multiple: [{"key":"A","content":"..."}, {"key":"B","content":"..."}]（选项内容不要包含 "A." 等前缀）
-     * boolean: [{"key":"A","content":"正确"}, {"key":"B","content":"错误"}]
-     * fill / short: []
+     * single / multiple: 必须为对象数组 [{"key":"A","content":"..."}, {"key":"B","content":"..."}]（保留原文全部选项，去掉 "A." 等前缀，严禁把选项本身写成字母答案或合并多个选项）
+     * boolean: 固定 [{"key":"A","content":"正确"}, {"key":"B","content":"错误"}]
+     * fill / short: 固定 []
    - "answer":
-     * single: 单个大写字母如 "B"
-     * multiple: 按字母升序拼合的大写字母如 "ABD"
-     * boolean: "A"（代表正确 / √ / 对）或 "B"（代表错误 / × / X / 错）
-     * fill: 多空用 "|" 分隔如 "22|5432"
+     * single: **只能填单个选项字母**（如 "B"，严禁填选项正文）
+     * multiple: **按字母升序拼合的选项字母**（如 "ABD"）
+     * boolean: 只能填 "A"（代表正确 / √ / 对）或 "B"（代表错误 / × / X / 错）
+     * fill: 多空用 "|" 分隔如 "22|5432"（顺序与题干 （____） 空位严格一一对应）
      * short: 参考答案要点
-     * ${autoInferMissingAnswer ? '若原文确实未提供该题答案，请依据专业知识推导标准答案并同时设置 "aiInferredAnswer": true；若原文已有答案（或下方附带参考答案区可查到），设置 "aiInferredAnswer": false。' : '如果原文和下方参考答案区都没有给出答案，请将 "answer" 留空 ""，不要凭空捏造！'}
-   - "explanation": ${autoGenerateExplanation ? '若原文无解析，请简明补充一条核心考点解析。' : '仅保留原文中的解析，原文无解析则留空 ""。'}
+     * ${autoInferMissingAnswer ? '若原文及参考答案区均未提供答案：请**先在 explanation 中逐步推导/逐行模拟代码执行或核对知识点**，确认结论无误后再写出匹配的 answer，并同时设置 "aiInferredAnswer": true（强制保证 explanation 结论与 answer 完全一致）；若原文或下方参考答案区可查到答案，设置 "aiInferredAnswer": false。' : '如果原文和下方参考答案区都没有给出答案，请将 "answer" 留空 ""，不要凭空捏造！'}
+   - "explanation": ${autoGenerateExplanation ? '若原文无解析，请简明补充一条核心考点/推导解析；涉及代码请使用标准反引号或代码块。' : '仅保留原文中的解析，原文无解析则留空 ""。'}
    - "chapterTitle": 所属章节（如 "习题1" / "第一章"；若原文无章节名，填入 "${defaultChapter}"）
    - "difficulty": 1~5 整数（默认 2）
    - "tags": 字符串数组（1~3 个核心考点词）
 
 【标准输出 Few-Shot 示例】
 {
+  "schemaVersion": "kaoshibao.qbank.v1",
   "questions": [
     {
+      "sourceNumber": 1,
       "type": "single",
-      "stem": "在 Linux 中查看当前目录完整路径的命令是？",
-      "options": [{"key":"A","content":"ls"},{"key":"B","content":"pwd"},{"key":"C","content":"cd"},{"key":"D","content":"cat"}],
-      "answer": "B",
-      "explanation": "pwd 即 Print Working Directory。",
-      "chapterTitle": "Linux基础",
-      "difficulty": 1,
-      "tags": ["Linux", "常用命令"],
+      "stem": "阅读以下 Java 代码，其运行结果为（____）：\\n\`\`\`java\\npublic class Demo {\\n  public static void main(String[] args) {\\n    boolean ok = false;\\n    if (ok = true) {\\n      System.out.print(\\"YES\\");\\n    } else {\\n      System.out.print(\\"NO\\");\\n    }\\n  }\\n}\\n\`\`\`",
+      "options": [{"key":"A","content":"YES"},{"key":"B","content":"NO"},{"key":"C","content":"编译错误"},{"key":"D","content":"无输出"}],
+      "answer": "A",
+      "explanation": "\`ok = true\` 是赋值表达式且结果为 \`true\`，故进入 \`if\` 分支输出 YES。",
+      "chapterTitle": "Java流程控制",
+      "difficulty": 2,
+      "tags": ["Java", "条件语句"],
       "aiInferredAnswer": false
     },
     {
+      "sourceNumber": 2,
       "type": "fill",
       "stem": "HTTPS 默认端口是（____），SSH 默认端口是（____）。",
       "options": [],
@@ -766,13 +1084,14 @@ export async function aiExtractQuestionsFromText(
       "explanation": "HTTPS 使用 443，SSH 使用 22。",
       "chapterTitle": "网络协议",
       "difficulty": 1,
-      "tags": ["端口"]
+      "tags": ["端口"],
+      "aiInferredAnswer": false
     }
   ]
 }
 ${
-  answerKeyText
-    ? `\n【本文档末尾附带的集中参考答案区（若按「章节 -> 题型 -> 题号」分层分组且每组从 1 重置编号，请严格按「所在章节 + 所在题型 + 题号」精准配对回填）】\n"""\n${answerKeyText.slice(0, 8000)}\n"""\n`
+  scopedAnswerKey
+    ? `\n【本段关联的原文集中参考答案区（请优先按「章节 -> 题型 -> 原题号 sourceNumber」精准核对并回填答案，严禁跨章节借用）】\n"""\n${scopedAnswerKey}\n"""\n`
     : ''
 }
 【待清洗转换的文本块（${chunkLabel}）】
@@ -783,8 +1102,9 @@ ${chunk}
   const extractChunkWithFallback = async (
     chunkText: string,
     chunkLabel: string,
+    scopedAnswerKey: string,
     depth = 0
-  ): Promise<ParsedQuestionDraft[]> => {
+  ): Promise<AiDraftWithMeta[]> => {
     if (options.signal?.aborted) {
       const abortErr = new Error('任务已取消');
       abortErr.name = 'AbortError';
@@ -797,11 +1117,12 @@ ${chunk}
         [
           {
             role: 'system',
-            content: '你只输出严格的 JSON 对象 {"questions": [...]}，不输出任何多余文本。',
+            content:
+              '你是 kaoshibao.qbank.v1 题库清洗引擎。严格只输出一个合法 JSON 对象 {"schemaVersion":"kaoshibao.qbank.v1","questions":[...]}，所有字符串内的换行与双引号必须严格 JSON 转义，严禁输出任何多余文本。',
           },
-          { role: 'user', content: buildChunkPrompt(chunkText, chunkLabel) },
+          { role: 'user', content: buildChunkPrompt(chunkText, chunkLabel, scopedAnswerKey) },
         ],
-        { temperature: 0.1, jsonMode: true, maxTokens: 16384, signal: options.signal }
+        { temperature: 0, jsonMode: true, maxTokens: 16384, signal: options.signal }
       );
 
       const parsed = extractJsonObject<{ questions?: unknown[] }>(content);
@@ -810,7 +1131,7 @@ ${chunk}
         : Array.isArray(parsed.questions)
           ? parsed.questions
           : [];
-      return normalizeAiDraftItems(items, defaultChapter);
+      return normalizeAiDraftItemsWithMeta(items, defaultChapter);
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError' || options.signal?.aborted) {
         throw err;
@@ -821,11 +1142,13 @@ ${chunk}
           const leftDrafts = await extractChunkWithFallback(
             pair[0],
             `${chunkLabel}·上半`,
+            scopedAnswerKey,
             depth + 1
           );
           const rightDrafts = await extractChunkWithFallback(
             pair[1],
             `${chunkLabel}·下半`,
+            scopedAnswerKey,
             depth + 1
           );
           return [...leftDrafts, ...rightDrafts];
@@ -835,20 +1158,28 @@ ${chunk}
     }
   };
 
+  const ctxTracker = { chapter: '', sectionLabel: '' };
   for (let idx = 0; idx < chunks.length; idx += 1) {
     const chunk = chunks[idx];
+    const chunkChapters = collectChunkChapters(chunk, ctxTracker.chapter || defaultChapter);
+    const scopedAnswerKey = answerKeyText
+      ? extractChapterAnswerKeySlice(answerKeyText, chunkChapters)
+      : '';
+    scanHeadingContext(chunk, ctxTracker);
+
     const normalizedChunk = await extractChunkWithFallback(
       chunk,
       `第 ${idx + 1}/${chunks.length} 段`,
+      scopedAnswerKey,
       0
     );
-    collected.push(...normalizedChunk);
+    collectedWithMeta.push(...normalizedChunk);
 
     await options.onProgress?.({
       phase: 'extracting',
       chunkIndex: idx + 1,
       totalChunks: chunks.length,
-      chunkDrafts: normalizedChunk,
+      chunkDrafts: normalizedChunk.map((x) => x.draft),
     });
   }
 
@@ -858,13 +1189,73 @@ ${chunk}
     throw abortErr;
   }
 
+  // 若检测到原文文末集中参考答案区，用确定性分层查表做一次答案对齐与纠偏（防止 LLM 串号或猜错）
+  let alignedDrafts = collectedWithMeta.map((x) => x.draft);
+  if (detectedAnswerKey && answerKeyText) {
+    const structuredKey = parseStructuredAnswerKey(answerKeyText);
+    if (structuredKey.totalEntries > 0) {
+      const sectionCounters = new Map<string, number>();
+      alignedDrafts = collectedWithMeta.map((entry, idx) => {
+        const d = entry.draft;
+        const secKey = `${d.chapterTitle}::${d.type}`;
+        const sectionOrdinal = (sectionCounters.get(secKey) || 0) + 1;
+        sectionCounters.set(secKey, sectionOrdinal);
+
+        const hitRaw = lookupHierarchicalAnswer(
+          structuredKey,
+          d.chapterTitle,
+          d.type,
+          entry.sourceNumber,
+          sectionOrdinal,
+          idx + 1
+        );
+        if (!hitRaw) return d;
+
+        const resolvedHit = resolveChoiceAnswerWithOptions(d.type, hitRaw, d.options);
+        const checked = normalizeAndValidateDraft(
+          {
+            ...d,
+            answer: resolvedHit,
+            aiInferredAnswer: false,
+          },
+          idx
+        );
+        if (checked.errors.length > 0) return d;
+
+        const shouldReplace =
+          !d.answer.trim() ||
+          d.aiInferredAnswer ||
+          (entry.sourceNumber !== null && checked.answer !== d.answer);
+        return shouldReplace ? checked : d;
+      });
+    }
+  }
+
   await options.onProgress?.({
     phase: 'validating',
     chunkIndex: chunks.length,
     totalChunks: chunks.length,
   });
 
-  const validated = validateDraftBatch(collected, options.existingFingerprints);
+  let validated = validateDraftBatch(alignedDrafts, options.existingFingerprints);
+
+  // 开启自动补全缺失答案时，若仍有格式错误残缺草稿（不超过 24 题），自动走一轮 AI 定向修复
+  const errorCount = validated.drafts.filter((d) => d.errors.length > 0).length;
+  if (autoInferMissingAnswer && errorCount > 0 && errorCount <= 24 && !options.signal?.aborted) {
+    try {
+      const repaired = await aiRepairQuestions(config, validated.drafts, {
+        fillMissingExplanation: autoGenerateExplanation,
+        existingFingerprints: options.existingFingerprints,
+      });
+      validated = {
+        drafts: repaired.drafts,
+        summary: repaired.summary,
+      };
+    } catch {
+      // 定向修复失败时保留已抽取的校验结果
+    }
+  }
+
   return {
     drafts: validated.drafts,
     summary: validated.summary,
@@ -1434,4 +1825,284 @@ ${JSON.stringify(payloadItems)}
   }
 
   return Array.from(allRecovered.values());
+}
+
+/* ==================== 全局 AI 答案校验（管理端） ==================== */
+
+export interface AnswerAuditQuestionInput {
+  id: string;
+  type: QuestionType;
+  stem: string;
+  options: QuestionOption[];
+  answer: string;
+  explanation: string;
+}
+
+export type AnswerAuditVerdict = 'correct' | 'suspect' | 'incorrect';
+
+export interface AnswerAuditItemResult {
+  id: string;
+  verdict: AnswerAuditVerdict;
+  currentAnswer: string;
+  suggestedAnswer: string;
+  confidence: number;
+  reason: string;
+  suggestedExplanation: string;
+}
+
+type AnswerAuditBatchRunner = (
+  config: ResolvedAIConfig,
+  items: AnswerAuditQuestionInput[]
+) => Promise<AnswerAuditItemResult[]>;
+
+let answerAuditRunnerForTesting: AnswerAuditBatchRunner | null = null;
+
+export function setAiAnswerAuditBatchRunnerForTesting(
+  runner: AnswerAuditBatchRunner | null
+): void {
+  answerAuditRunnerForTesting = runner;
+}
+
+function areCanonicalAnswersEquivalent(
+  type: QuestionType,
+  a: string,
+  b: string
+): boolean {
+  const na = normalizeCanonicalAnswer(type, a);
+  const nb = normalizeCanonicalAnswer(type, b);
+  if (!na || !nb) return false;
+  if (type === 'fill') {
+    return (
+      na
+        .split('|')
+        .map((s) => s.trim().toLowerCase())
+        .join('|') ===
+      nb
+        .split('|')
+        .map((s) => s.trim().toLowerCase())
+        .join('|')
+    );
+  }
+  return na === nb;
+}
+
+function reconcileAnswerAuditItem(
+  q: AnswerAuditQuestionInput,
+  raw: {
+    verdict?: unknown;
+    suggestedAnswer?: unknown;
+    confidence?: unknown;
+    reason?: unknown;
+    suggestedExplanation?: unknown;
+  }
+): AnswerAuditItemResult {
+  const currentAnswer = normalizeCanonicalAnswer(q.type, q.answer);
+  const rawSuggested = String(raw.suggestedAnswer ?? '').trim();
+  let suggestedAnswer = rawSuggested ? normalizeCanonicalAnswer(q.type, rawSuggested) : '';
+  const confidence = clampRatingInt(raw.confidence, 0, 100, 80);
+  const rawVerdict = String(raw.verdict ?? '').trim().toLowerCase();
+  let verdict: AnswerAuditVerdict =
+    rawVerdict === 'incorrect'
+      ? 'incorrect'
+      : rawVerdict === 'suspect'
+        ? 'suspect'
+        : 'correct';
+
+  if (suggestedAnswer && currentAnswer && areCanonicalAnswersEquivalent(q.type, currentAnswer, suggestedAnswer)) {
+    verdict = 'correct';
+    suggestedAnswer = currentAnswer;
+  }
+
+  if (verdict === 'incorrect') {
+    const draftCheck = normalizeAndValidateDraft(
+      {
+        type: q.type,
+        stem: q.stem,
+        options: q.options,
+        answer: suggestedAnswer,
+      },
+      0
+    );
+    if (!suggestedAnswer || draftCheck.errors.length > 0) {
+      verdict = 'suspect';
+      if (draftCheck.errors.length > 0) {
+        suggestedAnswer = '';
+      }
+    }
+  }
+
+  const rawReason = String(raw.reason ?? '').trim();
+  const reason =
+    rawReason.slice(0, 160) ||
+    (verdict === 'correct'
+      ? '原答案与独立推导结果一致'
+      : verdict === 'incorrect'
+        ? '建议修订为更准确的标准答案'
+        : '答案存在歧义或缺少依据，建议人工复核');
+  const rawExp = String(raw.suggestedExplanation ?? '').trim();
+  const suggestedExplanation = rawExp ? normalizeCodeInText(rawExp) : '';
+
+  return {
+    id: q.id,
+    verdict,
+    currentAnswer: currentAnswer || q.answer,
+    suggestedAnswer,
+    confidence,
+    reason,
+    suggestedExplanation,
+  };
+}
+
+export async function aiAuditBankAnswersBatch(
+  config: ResolvedAIConfig,
+  items: AnswerAuditQuestionInput[]
+): Promise<AnswerAuditItemResult[]> {
+  if (items.length === 0) return [];
+
+  if (answerAuditRunnerForTesting) {
+    const mocked = await answerAuditRunnerForTesting(config, items);
+    const byId = new Map(mocked.map((m) => [m.id, m]));
+    return items.map((q) => {
+      const hit = byId.get(q.id);
+      return reconcileAnswerAuditItem(q, hit || { verdict: 'suspect', confidence: 0 });
+    });
+  }
+
+  const resultMap = new Map<string, AnswerAuditItemResult>();
+
+  const requestChunk = async (
+    chunk: AnswerAuditQuestionInput[],
+    plainJsonMode = false
+  ): Promise<AnswerAuditItemResult[]> => {
+    const payloadItems = chunk.map((q, i) => ({
+      idx: i + 1,
+      type: q.type,
+      stem: q.stem.slice(0, 900),
+      options: (q.options || []).map((o) => `${o.key}. ${o.content.slice(0, 180)}`),
+      currentAnswer: q.answer,
+      explanation: q.explanation ? q.explanation.slice(0, 300) : '',
+    }));
+
+    const prompt = `你是严谨的题库教研与答案校对专家。请逐题【独立思考推导出正确标准答案】，再与题目当前标注的 "currentAnswer" 对比核验。
+
+【判定标准】
+1. "verdict":
+   - "correct": 原答案准确无误（或与等价标准答案一致）
+   - "incorrect": 原答案明显错误、漏选、多选或判断题正误颠倒，且你有明确正确结论
+   - "suspect": 题干缺失条件、一题多解、表述存在歧义或无法 100% 确定，需管理员人工复核
+2. "suggestedAnswer":
+   - 必须使用规范格式：单选单字母("B")、多选升序大写("ABD")、判断("A"代表正确，"B"代表错误)、填空多空用"|"分隔；
+   - 若为 "correct" 可直接回填原规范答案；若为 "suspect" 无法给出确定答案可留空 ""。
+3. "confidence": 0~100 整数置信度（仅在把握极大时给 >= 90）。
+4. "reason": 不超过 60 字的简明核验依据；文本值内不要直接写未转义英文双引号 "，请使用「」。
+5. "suggestedExplanation": 若 verdict 为 "incorrect" 或 "suspect"，给出 1~2 句核心纠正解析（"correct" 可留空 ""）。
+
+【待核验试题（idx 1~${chunk.length}）】
+${JSON.stringify(payloadItems)}
+
+严格只输出合法 JSON 对象：
+{
+  "results": [
+    {
+      "idx": 1,
+      "verdict": "correct",
+      "suggestedAnswer": "B",
+      "confidence": 98,
+      "reason": "依据概念定义，选项 B 正确",
+      "suggestedExplanation": ""
+    }
+  ]
+}`;
+
+    const { content } = await callDeepSeekChat(
+      config,
+      [
+        {
+          role: 'system',
+          content:
+            '你是题库全局答案校对引擎，只输出严格 JSON 对象 {"results":[...]}，不输出任何多余文本。',
+        },
+        { role: 'user', content: prompt },
+      ],
+      { temperature: plainJsonMode ? 0 : 0.1, jsonMode: !plainJsonMode, maxTokens: 4096 }
+    );
+
+    const parsed = extractJsonObject<{ results?: unknown[]; items?: unknown[] } | unknown[]>(content);
+    const list = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed.results)
+        ? parsed.results
+        : Array.isArray(parsed.items)
+          ? parsed.items
+          : [];
+
+    const out: AnswerAuditItemResult[] = [];
+    for (const rawItem of list) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const obj = rawItem as Record<string, unknown>;
+      const idxNum = Number(obj.idx ?? obj.index ?? 0);
+      let target: AnswerAuditQuestionInput | undefined;
+      if (Number.isFinite(idxNum) && idxNum >= 1 && idxNum <= chunk.length) {
+        target = chunk[idxNum - 1];
+      } else if (typeof obj.id === 'string') {
+        target = chunk.find((c) => c.id === obj.id);
+      }
+      if (!target) continue;
+      out.push(reconcileAnswerAuditItem(target, obj));
+    }
+    return out;
+  };
+
+  const runChunkWithFallback = async (
+    chunk: AnswerAuditQuestionInput[],
+    depth = 0,
+    plainJsonMode = false
+  ): Promise<void> => {
+    if (chunk.length === 0) return;
+    try {
+      const recovered = await requestChunk(chunk, plainJsonMode);
+      for (const r of recovered) {
+        if (!resultMap.has(r.id)) {
+          resultMap.set(r.id, r);
+        }
+      }
+      const missing = chunk.filter((q) => !resultMap.has(q.id));
+      if (missing.length === 0) return;
+      if (missing.length > 1 && depth < 2) {
+        const mid = Math.ceil(missing.length / 2);
+        await runChunkWithFallback(missing.slice(0, mid), depth + 1, plainJsonMode);
+        await runChunkWithFallback(missing.slice(mid), depth + 1, plainJsonMode);
+      } else if (missing.length === 1 && !plainJsonMode) {
+        await runChunkWithFallback(missing, depth + 1, true);
+      }
+    } catch (err) {
+      if (chunk.length > 1 && depth < 2) {
+        const mid = Math.ceil(chunk.length / 2);
+        await runChunkWithFallback(chunk.slice(0, mid), depth + 1, plainJsonMode);
+        await runChunkWithFallback(chunk.slice(mid), depth + 1, plainJsonMode);
+        return;
+      }
+      if (chunk.length === 1 && !plainJsonMode) {
+        await runChunkWithFallback(chunk, depth + 1, true);
+        return;
+      }
+      throw err;
+    }
+  };
+
+  const batchSize = 6;
+  for (let start = 0; start < items.length; start += batchSize) {
+    const chunk = items.slice(start, start + batchSize);
+    await runChunkWithFallback(chunk, 0, false);
+  }
+
+  return items.map((q) => {
+    const hit = resultMap.get(q.id);
+    if (hit) return hit;
+    return reconcileAnswerAuditItem(q, {
+      verdict: 'suspect',
+      confidence: 0,
+      reason: 'AI 未返回该题结论，建议人工复核',
+    });
+  });
 }

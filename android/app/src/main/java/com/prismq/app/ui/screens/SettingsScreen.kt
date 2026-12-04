@@ -20,6 +20,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -34,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -50,10 +55,10 @@ import com.prismq.app.data.model.sanitizeDisplayName
 import com.prismq.app.data.remote.ApiClient
 import com.prismq.app.ui.MainViewModel
 import com.prismq.app.ui.components.KsbBadge
-import com.prismq.app.ui.components.KsbBanner
 import com.prismq.app.ui.components.KsbCard
 import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
 import kotlinx.coroutines.launch
 
@@ -104,26 +109,63 @@ fun SettingsScreen(
     var oldPwd by remember { mutableStateOf("") }
     var newPwd by remember { mutableStateOf("") }
 
-    var msg by remember { mutableStateOf<String?>(null) }
-    var errMsg by remember { mutableStateOf<String?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    var snackbarIsError by remember { mutableStateOf(false) }
+    var updateCheckHint by remember { mutableStateOf<String?>(null) }
+    var updateCheckIsError by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
 
-    LaunchedEffect(isAdmin) {
-        if (isAdmin) {
+    fun showFeedback(text: String, isError: Boolean = false) {
+        snackbarIsError = isError
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                message = text,
+                duration = if (isError) SnackbarDuration.Long else SnackbarDuration.Short
+            )
+        }
+    }
+
+    fun refreshSettingsPage(fromPull: Boolean = false) {
+        scope.launch {
+            if (fromPull) isRefreshing = true
             try {
-                val res = viewModel.api().getAdminAiConfig().aiConfig
-                sysBaseUrl = res.baseUrl.ifBlank { "https://api.deepseek.com/v1" }
-                sysModel = res.model.ifBlank { "deepseek-chat" }
-                sysKey = res.apiKey
-                sysHasKey = res.hasApiKey
-                allowMemberSysKey = res.allowMemberUseSystemKey
-            } catch (_: Exception) {
+                if (fromPull) {
+                    viewModel.refreshUser()
+                    viewModel.checkAppUpdate(manual = false) {}
+                }
+                if (isAdmin) {
+                    val res = viewModel.api().getAdminAiConfig().aiConfig
+                    sysBaseUrl = res.baseUrl.ifBlank { "https://api.deepseek.com/v1" }
+                    sysModel = res.model.ifBlank { "deepseek-chat" }
+                    sysKey = res.apiKey
+                    sysHasKey = res.hasApiKey
+                    allowMemberSysKey = res.allowMemberUseSystemKey
+                }
+            } catch (e: Exception) {
+                if (fromPull) showFeedback(ApiClient.parseError(e), isError = true)
+            } finally {
+                isRefreshing = false
             }
         }
     }
 
+    LaunchedEffect(isAdmin) {
+        refreshSettingsPage(fromPull = false)
+    }
+
     Scaffold(
         containerColor = palette.canvas,
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = if (snackbarIsError) palette.error else palette.textPrimary,
+                    contentColor = if (snackbarIsError) Color.White else palette.card
+                )
+            }
+        },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.card),
@@ -136,22 +178,20 @@ fun SettingsScreen(
             )
         }
     ) { innerPad ->
-        LazyColumn(
+        KsbPullRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { refreshSettingsPage(fromPull = true) },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPad),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(innerPad)
         ) {
-            if (errMsg != null) {
-                item { KsbBanner(text = errMsg!!, isError = true) }
-            }
-            if (msg != null) {
-                item { KsbBanner(text = msg!!, isError = false) }
-            }
-
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
             // 1. 官方公网服务连接状态（已锁定，禁止切换）
-            item {
+            item(key = "server") {
                 KsbCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -169,7 +209,7 @@ fun SettingsScreen(
             }
 
             // 2. 主题外观与切题节奏
-            item {
+            item(key = "theme") {
                 KsbCard {
                     Text("主题与刷题动画", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Spacer(modifier = Modifier.height(8.dp))
@@ -227,7 +267,7 @@ fun SettingsScreen(
             }
 
             // 3. 个人资料与刷题规则
-            item {
+            item(key = "profile") {
                 KsbCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -269,8 +309,6 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
                             saving = true
-                            errMsg = null
-                            msg = null
                             scope.launch {
                                 try {
                                     val res = viewModel.api().updateSettings(
@@ -283,9 +321,9 @@ fun SettingsScreen(
                                         )
                                     )
                                     viewModel.replaceUser(res.user)
-                                    msg = "个人与节奏设置已同步云端"
+                                    showFeedback("个人与节奏设置已同步云端")
                                 } catch (e: Exception) {
-                                    errMsg = ApiClient.parseError(e)
+                                    showFeedback(ApiClient.parseError(e), isError = true)
                                 } finally {
                                     saving = false
                                 }
@@ -296,7 +334,7 @@ fun SettingsScreen(
             }
 
             if (isAdmin) {
-                item {
+                item(key = "admin_entry") {
                     KsbCard(borderColor = palette.brandBorder) {
                         Text("管理员专属系统管理台", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.brand)
                         Spacer(modifier = Modifier.height(4.dp))
@@ -312,7 +350,7 @@ fun SettingsScreen(
             }
 
             // 4. 个人 AI 接口配置
-            item {
+            item(key = "personal_ai") {
                 KsbCard {
                     Text("个人 AI API 配置（可选）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Spacer(modifier = Modifier.height(4.dp))
@@ -348,8 +386,6 @@ fun SettingsScreen(
                             text = "测试连接",
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                errMsg = null
-                                msg = null
                                 scope.launch {
                                     try {
                                         val res = viewModel.api().testAiConnection(
@@ -360,10 +396,10 @@ fun SettingsScreen(
                                                 model = personalModel.trim()
                                             )
                                         )
-                                        if (res.ok) msg = "个人 AI 连通成功 (${res.latencyMs}ms)"
-                                        else errMsg = res.error.ifBlank { "测试失败" }
+                                        if (res.ok) showFeedback("个人 AI 连通成功 (${res.latencyMs}ms)")
+                                        else showFeedback(res.error.ifBlank { "测试失败" }, isError = true)
                                     } catch (e: Exception) {
-                                        errMsg = ApiClient.parseError(e)
+                                        showFeedback(ApiClient.parseError(e), isError = true)
                                     }
                                 }
                             }
@@ -372,8 +408,6 @@ fun SettingsScreen(
                             text = "保存个人 AI",
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                errMsg = null
-                                msg = null
                                 scope.launch {
                                     try {
                                         val res = viewModel.api().updateSettings(
@@ -386,9 +420,9 @@ fun SettingsScreen(
                                             )
                                         )
                                         viewModel.replaceUser(res.user)
-                                        msg = "个人 AI 配置已保存"
+                                        showFeedback("个人 AI 配置已保存")
                                     } catch (e: Exception) {
-                                        errMsg = ApiClient.parseError(e)
+                                        showFeedback(ApiClient.parseError(e), isError = true)
                                     }
                                 }
                             }
@@ -398,7 +432,7 @@ fun SettingsScreen(
             }
 
             if (isAdmin) {
-                item {
+                item(key = "system_ai") {
                     KsbCard(borderColor = palette.brandBorder) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -448,8 +482,6 @@ fun SettingsScreen(
                                 text = "测试全局",
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    errMsg = null
-                                    msg = null
                                     scope.launch {
                                         try {
                                             val res = viewModel.api().testAiConnection(
@@ -460,10 +492,10 @@ fun SettingsScreen(
                                                     model = sysModel.trim()
                                                 )
                                             )
-                                            if (res.ok) msg = "全局 AI 测试成功 (${res.latencyMs}ms)"
-                                            else errMsg = res.error.ifBlank { "测试失败" }
+                                            if (res.ok) showFeedback("全局 AI 测试成功 (${res.latencyMs}ms)")
+                                            else showFeedback(res.error.ifBlank { "测试失败" }, isError = true)
                                         } catch (e: Exception) {
-                                            errMsg = ApiClient.parseError(e)
+                                            showFeedback(ApiClient.parseError(e), isError = true)
                                         }
                                     }
                                 }
@@ -472,8 +504,6 @@ fun SettingsScreen(
                                 text = "保存全局",
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    errMsg = null
-                                    msg = null
                                     scope.launch {
                                         try {
                                             val res = viewModel.api().updateAdminAiConfig(
@@ -487,9 +517,9 @@ fun SettingsScreen(
                                             sysKey = res.apiKey
                                             sysHasKey = res.hasApiKey
                                             viewModel.refreshUser()
-                                            msg = "全局 AI 配置已更新"
+                                            showFeedback("全局 AI 配置已更新")
                                         } catch (e: Exception) {
-                                            errMsg = ApiClient.parseError(e)
+                                            showFeedback(ApiClient.parseError(e), isError = true)
                                         }
                                     }
                                 }
@@ -500,7 +530,7 @@ fun SettingsScreen(
             }
 
             // 5. 修改密码
-            item {
+            item(key = "password") {
                 KsbCard {
                     Text("修改登录密码", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Spacer(modifier = Modifier.height(8.dp))
@@ -527,16 +557,14 @@ fun SettingsScreen(
                         enabled = oldPwd.isNotBlank() && newPwd.length >= 6,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
-                            errMsg = null
-                            msg = null
                             scope.launch {
                                 try {
                                     viewModel.api().changePassword(ChangePasswordRequest(oldPwd, newPwd))
                                     oldPwd = ""
                                     newPwd = ""
-                                    msg = "密码修改成功"
+                                    showFeedback("密码修改成功")
                                 } catch (e: Exception) {
-                                    errMsg = ApiClient.parseError(e)
+                                    showFeedback(ApiClient.parseError(e), isError = true)
                                 }
                             }
                         }
@@ -545,7 +573,7 @@ fun SettingsScreen(
             }
 
             // 6. 多端功能差异说明（Web 端扩展能力）
-            item {
+            item(key = "multi_platform") {
                 val clipboard = LocalClipboardManager.current
                 val webUrl = com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL
                 KsbCard {
@@ -579,14 +607,14 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
                             clipboard.setText(AnnotatedString(webUrl))
-                            msg = "已复制网页端地址，可在电脑或手机浏览器打开"
+                            showFeedback("已复制网页端地址，可在电脑或手机浏览器打开")
                         }
                     )
                 }
             }
 
             // 7. 应用更新与版本检测
-            item {
+            item(key = "app_update") {
                 KsbCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -610,16 +638,35 @@ fun SettingsScreen(
                                     fontWeight = FontWeight.Medium
                                 )
                             }
+                            if (!updateCheckHint.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = updateCheckHint!!,
+                                    fontSize = 12.sp,
+                                    color = if (updateCheckIsError) palette.error else palette.brand,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
                         KsbOutlineButton(
                             text = if (viewModel.isCheckingUpdate) "检查中..." else "检查更新",
                             enabled = !viewModel.isCheckingUpdate,
                             onClick = {
-                                errMsg = null
-                                msg = null
-                                viewModel.checkAppUpdate(manual = true) { resultText ->
-                                    msg = resultText
-                                }
+                                updateCheckIsError = false
+                                updateCheckHint = "正在检查最新版本..."
+                                viewModel.checkAppUpdate(
+                                    manual = true,
+                                    onResult = { resultText ->
+                                        updateCheckIsError = false
+                                        updateCheckHint = resultText
+                                        showFeedback(resultText)
+                                    },
+                                    onError = { errText ->
+                                        updateCheckIsError = true
+                                        updateCheckHint = errText
+                                        showFeedback(errText, isError = true)
+                                    }
+                                )
                             }
                         )
                     }
@@ -639,12 +686,10 @@ fun SettingsScreen(
                             text = "从 GitHub 拉取最新 APK 并推送更新",
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
-                                errMsg = null
-                                msg = null
                                 scope.launch {
                                     viewModel.adminSyncAndPushUpdate()
-                                        .onSuccess { msg = it }
-                                        .onFailure { errMsg = it.message ?: "同步推送失败" }
+                                        .onSuccess { showFeedback(it) }
+                                        .onFailure { showFeedback(it.message ?: "同步推送失败", isError = true) }
                                 }
                             }
                         )
@@ -652,7 +697,98 @@ fun SettingsScreen(
                 }
             }
 
-            item {
+            // 8. 资源包热更新（免重装 APK，防止频繁安装引起系统风控）
+            item(key = "resource_pack_ota") {
+                KsbCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("资源热更新包", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Spacer(modifier = Modifier.height(2.dp))
+                            val activePackText = if (viewModel.activePackVersionCode > 0) {
+                                "已生效 #${viewModel.activePackVersionCode} (v${viewModel.activePackVersionName.ifBlank { "1.0" }})"
+                            } else {
+                                "使用内置默认配置资源"
+                            }
+                            Text(
+                                text = activePackText,
+                                fontSize = 12.sp,
+                                color = palette.textSecondary
+                            )
+                            Text(
+                                text = "仅更新公告、考试预设等静态资源，无需重复安装 APK 避免风控",
+                                fontSize = 11.sp,
+                                color = palette.textMuted
+                            )
+                            val packAvailable = viewModel.availableResourcePack
+                            if (packAvailable != null) {
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = "发现新资源包 #${packAvailable.versionCode}（${packAvailable.releaseNotes}）",
+                                    fontSize = 12.sp,
+                                    color = palette.brand,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            viewModel.resourcePackStatusMessage?.let { msg ->
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = msg,
+                                    fontSize = 12.sp,
+                                    color = if (msg.contains("失败") || msg.contains("未通过")) palette.error else palette.brand
+                                )
+                            }
+                        }
+                        KsbOutlineButton(
+                            text = if (viewModel.isCheckingResourcePack) "检查中..." else "检查热更",
+                            enabled = !viewModel.isCheckingResourcePack && !viewModel.isApplyingResourcePack,
+                            onClick = {
+                                viewModel.checkResourcePackUpdate(
+                                    manual = true,
+                                    onResult = { showFeedback(it) },
+                                    onError = { showFeedback(it, isError = true) }
+                                )
+                            }
+                        )
+                    }
+
+                    if (viewModel.availableResourcePack != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        KsbPrimaryButton(
+                            text = if (viewModel.isApplyingResourcePack) {
+                                "正在校验应用 (${(viewModel.resourcePackProgress * 100).toInt()}%)..."
+                            } else {
+                                "立即热更新资源包"
+                            },
+                            enabled = !viewModel.isApplyingResourcePack,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                viewModel.applyAvailableResourcePack(
+                                    silent = false,
+                                    onResult = { showFeedback(it) },
+                                    onError = { showFeedback(it, isError = true) }
+                                )
+                            }
+                        )
+                    }
+
+                    if (viewModel.activePackVersionCode > 0) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        KsbOutlineButton(
+                            text = "恢复内置默认资源",
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                viewModel.resetResourcePack { showFeedback(it) }
+                            }
+                        )
+                    }
+                }
+            }
+
+            item(key = "logout") {
                 KsbPrimaryButton(
                     text = "退出当前账号",
                     containerColor = palette.error,
@@ -661,6 +797,7 @@ fun SettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(24.dp))
             }
+        }
         }
     }
 }

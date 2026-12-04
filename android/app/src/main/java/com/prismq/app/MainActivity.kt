@@ -221,6 +221,11 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra("open_update_prompt", false) == true) {
             mainViewModel.openAvailableUpdatePrompt()
         }
+        val data = intent?.data
+        if (data != null && data.scheme == "prismq" && data.host == "share") {
+            val pathCode = data.lastPathSegment ?: data.getQueryParameter("code") ?: data.toString()
+            mainViewModel.enqueuePendingShareCode(pathCode)
+        }
     }
 
     private fun enableHighestRefreshRate() {

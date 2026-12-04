@@ -158,3 +158,27 @@
     font-size: 24rpx;
     color: #e5484d;
 }
+
+.login-aux-row {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 16rpx;
+}
+
+.login-link {
+    font-size: 24rpx;
+    color: #2554A8;
+    font-weight: 500;
+}
+
+.login-warn-tip {
+    display: block;
+    margin-top: 12rpx;
+    padding: 12rpx 16rpx;
+    font-size: 22rpx;
+    line-height: 1.5;
+    color: #92400E;
+    background: #FFFBEB;
+    border: 1rpx solid #FDE68A;
+    border-radius: 12rpx;
+}

@@ -1,0 +1,36 @@
+<view class="rc-wrap {{variant === 'explain' ? 'rc-wrap-explain' : ''}}">
+    <block wx:for="{{segments}}" wx:key="index">
+        <text wx:if="{{item.type === 'text'}}" class="rc-text" user-select="true">{{item.content}}</text>
+        <text wx:elif="{{item.type === 'inline'}}" class="rc-inline" user-select="true">{{item.content}}</text>
+        <view wx:else class="rc-code-card" data-no-swipe="1" catchtouchmove="noop">
+            <view class="rc-code-head">
+                <text class="rc-code-lang">{{item.displayLang || item.lang || 'CODE'}}</text>
+                <text
+                    class="rc-code-copy {{copiedIndex === index ? 'rc-code-copied' : ''}}"
+                    data-code="{{item.content}}"
+                    data-index="{{index}}"
+                    bindtap="copyCodeBlock"
+                >{{copiedIndex === index ? '已复制' : '复制代码'}}</text>
+            </view>
+            <view class="rc-code-body">
+                <view wx:if="{{item.showLineNumbers}}" class="rc-gutter">
+                    <view wx:for="{{item.lines}}" wx:for-item="ln" wx:key="num" class="rc-ln-row">{{ln.num}}</view>
+                </view>
+                <scroll-view class="rc-code-scroll" scroll-x="true">
+                    <view class="rc-code-inner">
+                        <view wx:for="{{item.lines}}" wx:for-item="ln" wx:key="num" class="rc-code-row">
+                            <text
+                                wx:for="{{ln.tokens}}"
+                                wx:for-item="tk"
+                                wx:for-index="ti"
+                                wx:key="ti"
+                                class="rc-tok rc-tok-{{tk.c}}"
+                                user-select="true"
+                            >{{tk.t}}</text>
+                        </view>
+                    </view>
+                </scroll-view>
+            </view>
+        </view>
+    </block>
+</view>

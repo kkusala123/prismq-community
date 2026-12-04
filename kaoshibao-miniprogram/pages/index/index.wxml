@@ -92,18 +92,18 @@
             </view>
         </view>
 
-        <!-- 5. 紧凑单行：考场分享码直达 -->
+        <!-- 5. 紧凑单行：题库/考场分享码与文案智能直达 -->
         <view class="card join-card">
             <view class="join-row">
                 <input
                     class="join-input"
                     value="{{joinCode}}"
                     bindinput="onJoinInput"
-                    placeholder="输入 8 位考场分享码"
+                    placeholder="输入或粘贴题库/考场分享码或链接"
                     placeholder-class="ph"
-                    maxlength="12"
+                    maxlength="300"
                 />
-                <button class="btn btn-primary join-btn" bindtap="joinExam">进入</button>
+                <button class="btn btn-primary join-btn" bindtap="joinExam">识别进入</button>
             </view>
         </view>
 

@@ -1,0 +1,127 @@
+.rc-wrap {
+    display: block;
+    word-break: break-word;
+}
+
+.rc-wrap-explain {
+    font-size: 27rpx;
+    line-height: 1.65;
+}
+
+.rc-text {
+    display: inline;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.rc-inline {
+    display: inline;
+    margin: 0 6rpx;
+    padding: 2rpx 10rpx;
+    border-radius: 8rpx;
+    background: #EEF2FF;
+    color: #4338CA;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 24rpx;
+    font-weight: 600;
+}
+
+.rc-code-card {
+    display: block;
+    margin: 14rpx 0;
+    overflow: hidden;
+    border: 2rpx solid #334155;
+    border-radius: 16rpx;
+    background: #0F172A;
+}
+
+.rc-code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12rpx 22rpx;
+    border-bottom: 1rpx solid #1E293B;
+    background: #1E293B;
+}
+
+.rc-code-lang {
+    color: #94A3B8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 22rpx;
+    font-weight: 700;
+    letter-spacing: 0.5rpx;
+    text-transform: uppercase;
+}
+
+.rc-code-copy {
+    padding: 4rpx 14rpx;
+    border-radius: 8rpx;
+    background: rgba(59, 130, 246, 0.14);
+    color: #93C5FD;
+    font-size: 22rpx;
+    font-weight: 600;
+}
+
+.rc-code-copied {
+    background: rgba(52, 211, 153, 0.16);
+    color: #34D399;
+}
+
+.rc-code-body {
+    display: flex;
+    align-items: stretch;
+    background: #0F172A;
+}
+
+.rc-gutter {
+    flex-shrink: 0;
+    padding: 18rpx 14rpx 18rpx 18rpx;
+    border-right: 1rpx solid #1E293B;
+    background: #0F172A;
+    text-align: right;
+    user-select: none;
+}
+
+.rc-ln-row {
+    height: 38rpx;
+    line-height: 38rpx;
+    color: #64748B;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 24rpx;
+}
+
+.rc-code-scroll {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.rc-code-inner {
+    display: inline-block;
+    min-width: 100%;
+    padding: 18rpx 22rpx;
+    box-sizing: border-box;
+}
+
+.rc-code-row {
+    height: 38rpx;
+    line-height: 38rpx;
+    white-space: pre;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 24rpx;
+}
+
+.rc-tok {
+    white-space: pre;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 24rpx;
+}
+
+.rc-tok-plain { color: #F1F5F9; }
+.rc-tok-kw { color: #7DD3FC; font-weight: 600; }
+.rc-tok-type { color: #67E8F9; }
+.rc-tok-lit { color: #FDBA74; }
+.rc-tok-num { color: #FCD34D; }
+.rc-tok-str { color: #6EE7B7; }
+.rc-tok-cmt { color: #94A3B8; font-style: italic; }

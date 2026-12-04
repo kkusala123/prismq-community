@@ -1,11 +1,16 @@
 <view wx:if="{{authState === 'checking'}}" class="auth-state">
-  <text class="auth-state-text">正在检查登录状态…</text>
+  <text wx:if="{{entering}}" class="auth-state-text">{{enterTip}}</text>
+  <text wx:else class="auth-state-text">正在检查登录状态…</text>
 </view>
 <login-panel wx:elif="{{authState === 'signed-out'}}" bind:signedin="onSignedIn" />
 <block wx:else>
-<view class="page-wrap">
-    <view class="card share-card">
-        <text class="title-md">通过分享码加入题库</text>
+<view wx:if="{{entering}}" class="auth-state">
+  <text class="auth-state-text">{{enterTip}}</text>
+</view>
+<view wx:else class="page-wrap">
+    <view class="card share-card" wx:if="{{!autoEnter || !preview}}">
+        <text wx:if="{{autoEnter}}" class="title-md">换个分享码试试</text>
+        <text wx:else class="title-md">通过分享码加入题库</text>
         <text class="share-desc">输入组织者提供的分享码，加入后即可在手机上刷题；支持带访问口令的私密分享。</text>
         <input
             class="share-input"
@@ -25,6 +30,7 @@
         <text class="preview-meta">{{preview.category}} · {{preview.ownerName}} · {{preview.questionCount}} 题</text>
         <text class="preview-desc" wx:if="{{preview.description}}">{{preview.description}}</text>
         <text class="share-tip" wx:if="{{tipText}}">{{tipText}}</text>
+        <text class="share-error" wx:if="{{autoEnter && errorText}}">{{errorText}}</text>
         <input
             wx:if="{{requiresPassword}}"
             class="share-input"
@@ -33,8 +39,10 @@
             placeholder-class="ph"
             value="{{password}}"
             bindinput="onPasswordInput"
+            bindconfirm="join"
         />
         <button wx:if="{{preview.alreadyAccessible}}" class="btn btn-primary btn-block mt24" bindtap="openBank">打开题库</button>
+        <button wx:elif="{{autoEnter && requiresPassword}}" class="btn btn-primary btn-block mt24" loading="{{joining}}" disabled="{{joining}}" bindtap="join">输入口令后进入</button>
         <button wx:else class="btn btn-primary btn-block mt24" loading="{{joining}}" disabled="{{joining}}" bindtap="join">加入并打开</button>
     </view>
 

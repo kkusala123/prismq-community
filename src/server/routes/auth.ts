@@ -6,7 +6,35 @@ import { getAppConfig } from '../config.js';
 import { createAuthMiddlewares, signAuthToken } from '../middleware/auth.js';
 import { createRateLimiter, validateAiBaseUrlSync } from '../middleware/security.js';
 import { getSystemAIConfig, maskApiKey } from '../services/deepseek.js';
+import {
+  isDeliverableEmail,
+  isMailEnabled,
+  issueEmailVerificationCode,
+  verifyAndConsumeEmailCode,
+  type EmailCodePurpose,
+} from '../services/mailer.js';
+import { countSharedBankUpdates } from '../services/bankShare.js';
 import { isPresent, sanitizeDisplayName, type PublicUser, type SystemPolicy, type UserRole, type UserSettings } from '../../shared/types.js';
+
+const HEARTBEAT_DEDUP_TTL_MS = 5 * 60 * 1000;
+const recentHeartbeatEvents = new Map<string, number>();
+
+function checkAndMarkHeartbeatEvent(userId: string, clientEventId: string): boolean {
+  if (!clientEventId) return false;
+  const now = Date.now();
+  if (recentHeartbeatEvents.size > 500) {
+    for (const [key, exp] of recentHeartbeatEvents.entries()) {
+      if (exp <= now) recentHeartbeatEvents.delete(key);
+    }
+  }
+  const cacheKey = `${userId}:${clientEventId}`;
+  const exp = recentHeartbeatEvents.get(cacheKey);
+  if (exp && exp > now) {
+    return true;
+  }
+  recentHeartbeatEvents.set(cacheKey, now + HEARTBEAT_DEDUP_TTL_MS);
+  return false;
+}
 
 interface UserDbRow {
   id: string;
@@ -33,13 +61,26 @@ export async function getSystemPolicy(db: DbClient): Promise<SystemPolicy> {
     );
     const val = rows[0]?.value;
     if (!val || typeof val !== 'object') {
-      return { allowRegistration: true };
+      return {
+        allowRegistration: true,
+        allowWechatAutoRegister: true,
+        requireEmailVerificationOnRegister: false,
+        enableExamResultEmailNotifications: false,
+      };
     }
     return {
       allowRegistration: val.allowRegistration !== false,
+      allowWechatAutoRegister: val.allowWechatAutoRegister !== false,
+      requireEmailVerificationOnRegister: Boolean(val.requireEmailVerificationOnRegister),
+      enableExamResultEmailNotifications: Boolean(val.enableExamResultEmailNotifications),
     };
   } catch {
-    return { allowRegistration: true };
+    return {
+      allowRegistration: true,
+      allowWechatAutoRegister: true,
+      requireEmailVerificationOnRegister: false,
+      enableExamResultEmailNotifications: false,
+    };
   }
 }
 
@@ -66,10 +107,13 @@ function toPublicUser(
   const personalAi = settings.aiConfig;
   const hasPersonalAiKey = Boolean(personalAi?.apiKey && personalAi.apiKey.trim());
 
+  const visibleEmail =
+    row.email && row.email.endsWith('@noemail.invalid') ? '' : row.email;
+
   return {
     id: row.id,
     username: row.username,
-    email: row.email,
+    email: visibleEmail,
     nickname: sanitizeDisplayName(row.nickname, row.username),
     role: row.role,
     isDisabled: Boolean(row.is_disabled),
@@ -80,6 +124,7 @@ function toPublicUser(
       autoNextOnCorrect: settings.autoNextOnCorrect !== false,
       autoNextDelayMs: clampNumber(settings.autoNextDelayMs, 150, 2500, 650),
       switchAnimationMs: clampNumber(settings.switchAnimationMs, 0, 600, 260),
+      emailNotificationsEnabled: Boolean(settings.emailNotificationsEnabled),
       aiConfig: personalAi
         ? {
             baseUrl: personalAi.baseUrl || 'https://api.deepseek.com/v1',
@@ -176,20 +221,35 @@ export function createAuthRouter(db: DbClient): Router {
     keyPrefix: 'auth:wechat-login',
     message: '微信登录尝试过于频繁，请 15 分钟后再试',
   });
+  const emailCodeLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 15,
+    keyPrefix: 'auth:email-code',
+    message: '请求验证码过于频繁，请 15 分钟后再试',
+  });
 
   router.get('/bootstrap-status', async (_req, res) => {
     try {
-      const [{ rows }, policy] = await Promise.all([
+      const [{ rows }, policy, emailEnabled] = await Promise.all([
         db.query<{ cnt: string | number }>('SELECT COUNT(*) AS cnt FROM users'),
         getSystemPolicy(db),
+        isMailEnabled(db),
       ]);
       const needsSetup = Number(rows[0]?.cnt ?? 0) === 0;
       const cfg = getAppConfig();
       res.json({
         needsSetup,
         allowRegistration: needsSetup ? true : policy.allowRegistration,
+        allowWechatAutoRegister: needsSetup ? true : policy.allowWechatAutoRegister,
         // 小程序据此决定是否显示「微信一键登录」按钮，避免展示一个必然失败的入口
         wechatLoginEnabled: Boolean(cfg.wechatAppId && cfg.wechatAppSecret),
+        emailEnabled,
+        requireEmailVerificationOnRegister: needsSetup
+          ? false
+          : Boolean(policy.requireEmailVerificationOnRegister && emailEnabled),
+        examResultEmailNotificationsEnabled: needsSetup
+          ? false
+          : Boolean(policy.enableExamResultEmailNotifications && emailEnabled),
       });
     } catch (err) {
       console.error('[bootstrap-status]', err);
@@ -197,29 +257,171 @@ export function createAuthRouter(db: DbClient): Router {
     }
   });
 
-  router.post('/register', registerLimiter, async (req, res) => {
+  router.post('/email-code/send', emailCodeLimiter, async (req, res) => {
     try {
-      const { rows: countRows } = await db.query<{ cnt: string | number }>('SELECT COUNT(*) AS cnt FROM users');
-      const existingUsers = Number(countRows[0]?.cnt ?? 0);
-      if (existingUsers > 0) {
-        const policy = await getSystemPolicy(db);
-        if (!policy.allowRegistration) {
-          res.status(403).json({ error: '系统已关闭自助注册，请联系管理员开通账号' });
+      const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const rawPurpose = String(req.body?.purpose ?? '').trim();
+      const purpose: EmailCodePurpose | null =
+        rawPurpose === 'register' || rawPurpose === 'reset_password' || rawPurpose === 'bind_email'
+          ? rawPurpose
+          : null;
+
+      if (!purpose) {
+        res.status(400).json({ error: '无效的验证码用途（需为 register、reset_password 或 bind_email）' });
+        return;
+      }
+      if (!isDeliverableEmail(email)) {
+        res.status(400).json({ error: '请输入真实有效的邮箱地址' });
+        return;
+      }
+
+      if (purpose === 'register' || purpose === 'bind_email') {
+        if (purpose === 'register') {
+          const [{ rows: countRows }, policy] = await Promise.all([
+            db.query<{ cnt: string | number }>('SELECT COUNT(*) AS cnt FROM users'),
+            getSystemPolicy(db),
+          ]);
+          if (Number(countRows[0]?.cnt ?? 0) > 0 && !policy.allowRegistration) {
+            res.status(403).json({ error: '系统已关闭自助注册，请联系管理员开通账号' });
+            return;
+          }
+        }
+        const { rows: dupRows } = await db.query<{ id: string }>(
+          'SELECT id FROM users WHERE email = $1 LIMIT 1',
+          [email]
+        );
+        if (dupRows.length > 0) {
+          res.status(409).json({
+            error:
+              purpose === 'bind_email'
+                ? '该邮箱已被其他账号绑定，请更换邮箱'
+                : '该邮箱已被注册，可直接登录或使用忘记密码',
+          });
+          return;
+        }
+      } else {
+        const { rows: userRows } = await db.query<{ id: string; is_disabled?: boolean }>(
+          'SELECT id, is_disabled FROM users WHERE email = $1 LIMIT 1',
+          [email]
+        );
+        if (userRows.length === 0) {
+          res.status(404).json({ error: '该邮箱未注册账号，请核对邮箱或重新注册' });
+          return;
+        }
+        if (userRows[0].is_disabled) {
+          res.status(403).json({ error: '该账号已被禁用，请联系管理员处理' });
           return;
         }
       }
 
-      const username = String(req.body?.username ?? '').trim();
+      const issued = await issueEmailVerificationCode(db, {
+        email,
+        purpose,
+        requestIp: req.ip || '',
+      });
+      res.json({
+        ok: true,
+        cooldownSeconds: issued.cooldownSeconds,
+        expiresInMinutes: issued.expiresInMinutes,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '发送验证码失败';
+      const status = msg.includes('频繁') || msg.includes('上限')
+        ? 429
+        : msg.includes('尚未启用')
+          ? 503
+          : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  router.post('/password/reset', loginLimiter, async (req, res) => {
+    try {
       const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const code = String(req.body?.code ?? req.body?.emailCode ?? '').trim();
+      const newPassword = String(req.body?.newPassword ?? req.body?.password ?? '');
+
+      if (
+        !email ||
+        !email.includes('@') ||
+        email.endsWith('@wechat.invalid') ||
+        email.endsWith('@noemail.invalid')
+      ) {
+        res.status(400).json({ error: '请输入有效的邮箱地址' });
+        return;
+      }
+      if (newPassword.length < 6) {
+        res.status(400).json({ error: '新密码长度不能少于 6 位' });
+        return;
+      }
+
+      const { rows } = await db.query<{ id: string; is_disabled?: boolean }>(
+        'SELECT id, is_disabled FROM users WHERE email = $1 LIMIT 1',
+        [email]
+      );
+      if (rows.length === 0) {
+        res.status(404).json({ error: '该邮箱未注册账号' });
+        return;
+      }
+      if (rows[0].is_disabled) {
+        res.status(403).json({ error: '该账号已被禁用，请联系管理员处理' });
+        return;
+      }
+
+      const verified = await verifyAndConsumeEmailCode(db, {
+        email,
+        purpose: 'reset_password',
+        code,
+      });
+      if (!verified.ok) {
+        res.status(400).json({ error: verified.error });
+        return;
+      }
+
+      const passwordHash = await bcrypt.hash(newPassword, 10);
+      await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [passwordHash, rows[0].id]);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[password reset]', err);
+      res.status(500).json({ error: '重置密码失败，请稍后重试' });
+    }
+  });
+
+  router.post('/register', registerLimiter, async (req, res) => {
+    try {
+      const { rows: countRows } = await db.query<{ cnt: string | number }>('SELECT COUNT(*) AS cnt FROM users');
+      const existingUsers = Number(countRows[0]?.cnt ?? 0);
+      let requireEmailCode = false;
+      if (existingUsers > 0) {
+        const [policy, mailEnabled] = await Promise.all([getSystemPolicy(db), isMailEnabled(db)]);
+        if (!policy.allowRegistration) {
+          res.status(403).json({ error: '系统已关闭自助注册，请联系管理员开通账号' });
+          return;
+        }
+        requireEmailCode = Boolean(policy.requireEmailVerificationOnRegister && mailEnabled);
+      }
+
+      const username = String(req.body?.username ?? '').trim();
+      const rawEmail = String(req.body?.email ?? '').trim().toLowerCase();
       const password = String(req.body?.password ?? '');
+      const emailCode = String(req.body?.emailCode ?? '').trim();
       const nickname = sanitizeDisplayName(req.body?.nickname, username);
 
       if (!/^[a-zA-Z0-9_\-]{3,32}$/.test(username)) {
         res.status(400).json({ error: '用户名需为 3~32 位字母、数字、下划线或短横线' });
         return;
       }
-      if (!email || !email.includes('@')) {
-        res.status(400).json({ error: '请输入有效的邮箱地址' });
+      if (
+        rawEmail &&
+        (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) ||
+          rawEmail.endsWith('@wechat.invalid') ||
+          rawEmail.endsWith('@noemail.invalid'))
+      ) {
+        res.status(400).json({ error: '若填写邮箱，请输入真实有效的邮箱地址' });
+        return;
+      }
+      if (requireEmailCode && !rawEmail) {
+        res.status(400).json({ error: '当前系统已开启注册邮箱验证，请先填写邮箱并获取验证码' });
         return;
       }
       if (password.length < 6) {
@@ -227,13 +429,29 @@ export function createAuthRouter(db: DbClient): Router {
         return;
       }
 
+      const emailToStore = rawEmail || `noemail_${crypto.randomBytes(8).toString('hex')}@noemail.invalid`;
+
       const { rows: dupRows } = await db.query<{ id: string }>(
-        'SELECT id FROM users WHERE username = $1 OR email = $2',
-        [username, email]
+        rawEmail
+          ? 'SELECT id FROM users WHERE username = $1 OR email = $2'
+          : 'SELECT id FROM users WHERE username = $1',
+        rawEmail ? [username, rawEmail] : [username]
       );
       if (dupRows.length > 0) {
-        res.status(409).json({ error: '用户名或邮箱已被注册' });
+        res.status(409).json({ error: rawEmail ? '用户名或邮箱已被注册' : '用户名已被占用' });
         return;
+      }
+
+      if (requireEmailCode) {
+        const verified = await verifyAndConsumeEmailCode(db, {
+          email: rawEmail,
+          purpose: 'register',
+          code: emailCode,
+        });
+        if (!verified.ok) {
+          res.status(400).json({ error: verified.error });
+          return;
+        }
       }
 
       const role: UserRole = existingUsers === 0 ? 'admin' : 'member';
@@ -245,7 +463,7 @@ export function createAuthRouter(db: DbClient): Router {
          RETURNING *`,
         [
           username,
-          email,
+          emailToStore,
           passwordHash,
           nickname,
           role,
@@ -343,8 +561,8 @@ export function createAuthRouter(db: DbClient): Router {
         const existingUsers = Number(countRows[0]?.cnt ?? 0);
         if (existingUsers > 0) {
           const policy = await getSystemPolicy(db);
-          if (!policy.allowRegistration) {
-            res.status(403).json({ error: '系统已关闭自助注册，请联系管理员开通账号' });
+          if (!policy.allowWechatAutoRegister) {
+            res.status(403).json({ error: '系统已关闭微信自动建号，请联系管理员开通账号' });
             return;
           }
         }
@@ -409,42 +627,102 @@ export function createAuthRouter(db: DbClient): Router {
 
   router.post('/heartbeat', requireAuth, async (req, res) => {
     try {
-      const rawDelta = req.body?.deltaSeconds;
-      const numDelta = rawDelta !== undefined ? Number(rawDelta) : NaN;
-      const delta = Number.isFinite(numDelta)
-        ? Math.min(120, Math.max(1, Math.round(numDelta)))
-        : 30;
-      const rawMode = String(req.body?.mode ?? 'general').trim();
-      const mode = rawMode === 'practice' || rawMode === 'exam' ? rawMode : 'general';
-      const practiceDelta = mode === 'practice' ? delta : 0;
-      const examDelta = mode === 'exam' ? delta : 0;
+      const userId = req.user!.userId;
       const usageDate = getChinaDateString();
+      const clientEventId = String(req.body?.clientEventId ?? '').trim().slice(0, 80);
+      const isDuplicate = clientEventId ? checkAndMarkHeartbeatEvent(userId, clientEventId) : false;
+
+      let totalDelta = 0;
+      let practiceDelta = 0;
+      let examDelta = 0;
+
+      if (!isDuplicate) {
+        const rawBuckets = req.body?.buckets;
+        if (rawBuckets && typeof rawBuckets === 'object' && !Array.isArray(rawBuckets)) {
+          const b = rawBuckets as Record<string, unknown>;
+          const clampBucket = (v: unknown) => {
+            const n = Number(v ?? 0);
+            return Number.isFinite(n) && n > 0 ? Math.min(180, Math.round(n)) : 0;
+          };
+          const generalSec = clampBucket(b.general);
+          practiceDelta = clampBucket(b.practice);
+          examDelta = clampBucket(b.exam);
+          totalDelta = Math.min(180, generalSec + practiceDelta + examDelta);
+          if (totalDelta > 0 && practiceDelta + examDelta > totalDelta) {
+            const scale = totalDelta / (practiceDelta + examDelta);
+            practiceDelta = Math.floor(practiceDelta * scale);
+            examDelta = Math.min(totalDelta - practiceDelta, Math.floor(examDelta * scale));
+          }
+        } else {
+          const rawDelta = req.body?.deltaSeconds;
+          const numDelta = rawDelta !== undefined ? Number(rawDelta) : NaN;
+          totalDelta = Number.isFinite(numDelta)
+            ? Math.min(180, Math.max(0, Math.round(numDelta)))
+            : 30;
+          const rawMode = String(req.body?.mode ?? 'general').trim();
+          if (rawMode === 'practice') practiceDelta = totalDelta;
+          else if (rawMode === 'exam') examDelta = totalDelta;
+        }
+      }
+
       const cleanPath = String(req.body?.path ?? '').trim().slice(0, 120);
 
-      await db.query(
-        `INSERT INTO user_usage_daily (
-           user_id, usage_date, active_seconds, practice_seconds, exam_seconds, heartbeat_count, last_path, updated_at
-         )
-         VALUES ($1, $2, $3, $4, $5, 1, $6, NOW())
-         ON CONFLICT (user_id, usage_date) DO UPDATE SET
-           active_seconds = user_usage_daily.active_seconds + EXCLUDED.active_seconds,
-           practice_seconds = user_usage_daily.practice_seconds + EXCLUDED.practice_seconds,
-           exam_seconds = user_usage_daily.exam_seconds + EXCLUDED.exam_seconds,
-           heartbeat_count = user_usage_daily.heartbeat_count + 1,
-           last_path = CASE WHEN EXCLUDED.last_path <> '' THEN EXCLUDED.last_path ELSE user_usage_daily.last_path END,
-           updated_at = NOW()`,
-        [req.user!.userId, usageDate, delta, practiceDelta, examDelta, cleanPath]
-      );
+      if (totalDelta > 0) {
+        await db.query(
+          `INSERT INTO user_usage_daily (
+             user_id, usage_date, active_seconds, practice_seconds, exam_seconds, heartbeat_count, last_path, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, 1, $6, NOW())
+           ON CONFLICT (user_id, usage_date) DO UPDATE SET
+             active_seconds = user_usage_daily.active_seconds + EXCLUDED.active_seconds,
+             practice_seconds = user_usage_daily.practice_seconds + EXCLUDED.practice_seconds,
+             exam_seconds = user_usage_daily.exam_seconds + EXCLUDED.exam_seconds,
+             heartbeat_count = user_usage_daily.heartbeat_count + 1,
+             last_path = CASE WHEN EXCLUDED.last_path <> '' THEN EXCLUDED.last_path ELSE user_usage_daily.last_path END,
+             updated_at = NOW()`,
+          [userId, usageDate, totalDelta, practiceDelta, examDelta, cleanPath]
+        );
 
-      await db.query(
-        `UPDATE users
-         SET total_active_seconds = COALESCE(total_active_seconds, 0) + $1,
-             last_active_at = NOW()
-         WHERE id = $2`,
-        [delta, req.user!.userId]
-      );
+        await db.query(
+          `UPDATE users
+           SET total_active_seconds = COALESCE(total_active_seconds, 0) + $1,
+               last_active_at = NOW()
+           WHERE id = $2`,
+          [totalDelta, userId]
+        );
+      }
 
-      res.json({ ok: true, usageDate, addedSeconds: delta });
+      const [dailyRes, userRes, sharedBankUpdateCount] = await Promise.all([
+        db.query<{
+          active_seconds: number | string;
+          practice_seconds: number | string;
+          exam_seconds: number | string;
+        }>(
+          `SELECT active_seconds, practice_seconds, exam_seconds
+           FROM user_usage_daily
+           WHERE user_id = $1 AND usage_date = $2
+           LIMIT 1`,
+          [userId, usageDate]
+        ),
+        db.query<{ total_active_seconds: number | string }>(
+          'SELECT COALESCE(total_active_seconds, 0) AS total_active_seconds FROM users WHERE id = $1',
+          [userId]
+        ),
+        countSharedBankUpdates(db, userId),
+      ]);
+
+      const d = dailyRes.rows[0];
+      res.json({
+        ok: true,
+        usageDate,
+        addedSeconds: totalDelta,
+        deduplicated: isDuplicate,
+        todayActiveSeconds: Number(d?.active_seconds ?? 0),
+        todayPracticeSeconds: Number(d?.practice_seconds ?? 0),
+        todayExamSeconds: Number(d?.exam_seconds ?? 0),
+        totalActiveSeconds: Number(userRes.rows[0]?.total_active_seconds ?? 0),
+        sharedBankUpdateCount,
+      });
     } catch (err) {
       console.error('[heartbeat]', err);
       res.status(500).json({ error: '记录使用时长失败' });
@@ -458,8 +736,21 @@ export function createAuthRouter(db: DbClient): Router {
         res.status(404).json({ error: '用户不存在' });
         return;
       }
-      const sysAi = await getSystemAIConfig(db);
-      res.json({ user: toPublicUser(rows[0], sysAi) });
+      const usageDate = getChinaDateString();
+      const [sysAi, dailyRes] = await Promise.all([
+        getSystemAIConfig(db),
+        db.query<{ active_seconds: number | string; practice_seconds: number | string }>(
+          `SELECT active_seconds, practice_seconds
+           FROM user_usage_daily
+           WHERE user_id = $1 AND usage_date = $2
+           LIMIT 1`,
+          [req.user!.userId, usageDate]
+        ),
+      ]);
+      const publicUser = toPublicUser(rows[0], sysAi);
+      publicUser.todayActiveSeconds = Number(dailyRes.rows[0]?.active_seconds ?? 0);
+      publicUser.todayPracticeSeconds = Number(dailyRes.rows[0]?.practice_seconds ?? 0);
+      res.json({ user: publicUser });
     } catch (err) {
       console.error('[me]', err);
       res.status(500).json({ error: '获取用户信息失败' });
@@ -495,6 +786,9 @@ export function createAuthRouter(db: DbClient): Router {
       const switchAnimationMs = isPresent(req.body?.switchAnimationMs)
         ? clampNumber(req.body.switchAnimationMs, 0, 600, 260)
         : clampNumber(existingSettings.switchAnimationMs, 0, 600, 260);
+      const emailNotificationsEnabled = isPresent(req.body?.emailNotificationsEnabled)
+        ? Boolean(req.body.emailNotificationsEnabled)
+        : Boolean(existingSettings.emailNotificationsEnabled);
 
       let nextAiConfig = existingSettings.aiConfig;
       if (req.body?.clearPersonalAiKey) {
@@ -533,6 +827,7 @@ export function createAuthRouter(db: DbClient): Router {
         autoNextOnCorrect,
         autoNextDelayMs,
         switchAnimationMs,
+        emailNotificationsEnabled,
         ...(nextAiConfig ? { aiConfig: nextAiConfig } : {}),
       };
 
@@ -573,6 +868,51 @@ export function createAuthRouter(db: DbClient): Router {
     } catch (err) {
       console.error('[change password]', err);
       res.status(500).json({ error: '修改密码失败' });
+    }
+  });
+
+  router.put('/email', requireAuth, async (req, res) => {
+    try {
+      const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const code = String(req.body?.emailCode ?? req.body?.code ?? '').trim();
+
+      if (!isDeliverableEmail(email)) {
+        res.status(400).json({ error: '请输入真实有效的邮箱地址' });
+        return;
+      }
+
+      const { rows: dupRows } = await db.query<{ id: string }>(
+        'SELECT id FROM users WHERE email = $1 AND id <> $2 LIMIT 1',
+        [email, req.user!.userId]
+      );
+      if (dupRows.length > 0) {
+        res.status(409).json({ error: '该邮箱已被其他账号绑定' });
+        return;
+      }
+
+      const verified = await verifyAndConsumeEmailCode(db, {
+        email,
+        purpose: 'bind_email',
+        code,
+      });
+      if (!verified.ok) {
+        res.status(400).json({ error: verified.error });
+        return;
+      }
+
+      const { rows: updated } = await db.query<UserDbRow>(
+        'UPDATE users SET email = $1 WHERE id = $2 RETURNING *',
+        [email, req.user!.userId]
+      );
+      if (updated.length === 0) {
+        res.status(404).json({ error: '用户不存在' });
+        return;
+      }
+      const sysAi = await getSystemAIConfig(db);
+      res.json({ ok: true, user: toPublicUser(updated[0], sysAi) });
+    } catch (err) {
+      console.error('[bind email]', err);
+      res.status(500).json({ error: '绑定邮箱失败，请稍后重试' });
     }
   });
 

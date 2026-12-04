@@ -4,6 +4,15 @@ import type { DbClient } from '../db/client.js';
 import { createAuthMiddlewares, type AuthTokenPayload } from '../middleware/auth.js';
 import { getChinaDateString, getSystemPolicy } from './auth.js';
 import {
+  applyBankAnswerAuditFixes,
+  runBankAnswerAuditBatch,
+} from '../services/bankAnswerAudit.js';
+import {
+  getMaskedMailConfig,
+  saveMailConfig,
+  sendMail,
+} from '../services/mailer.js';
+import {
   isPresent,
   sanitizeDisplayName,
   type AdminAiJobItem,
@@ -15,6 +24,8 @@ import {
   type AdminUsageResponse,
   type AdminUsageUserRank,
   type AdminUserItem,
+  type QuestionOption,
+  type QuestionType,
   type UserRole,
 } from '../../shared/types.js';
 
@@ -961,6 +972,99 @@ export function createAdminRouter(db: DbClient): Router {
     }
   });
 
+  // 管理端：针对任意题库发起分批全局 AI 答案校验
+  router.post('/banks/:id/ai-audit-answers', async (req, res) => {
+    try {
+      const bankId = String(req.params.id || '');
+      if (!isUuid(bankId)) {
+        res.status(404).json({ error: '题库不存在' });
+        return;
+      }
+
+      const { rows: bankRows } = await db.query<{ id: string; title: string }>(
+        'SELECT id, title FROM question_banks WHERE id = $1',
+        [bankId]
+      );
+      if (bankRows.length === 0) {
+        res.status(404).json({ error: '题库不存在' });
+        return;
+      }
+      const bankTitle = String(bankRows[0].title);
+
+      const offset = Math.max(0, Math.floor(Number(req.body?.offset ?? 0) || 0));
+      const limit = Math.min(30, Math.max(1, Math.floor(Number(req.body?.limit ?? 12) || 12)));
+      const autoApplyHighConfidence = Boolean(req.body?.autoApplyHighConfidence);
+
+      const result = await runBankAnswerAuditBatch(db, {
+        bankId,
+        bankTitle,
+        userId: req.user!.userId,
+        offset,
+        limit,
+        autoApplyHighConfidence,
+      });
+
+      if (result.processedCount > 0) {
+        await writeAuditLog(db, req.user!, 'audit_bank_answers', 'bank', bankId, bankTitle, {
+          offset,
+          processedCount: result.processedCount,
+          totalQuestions: result.totalQuestions,
+          ...result.summary,
+          autoApplyHighConfidence,
+        });
+      }
+
+      res.json(result);
+    } catch (err) {
+      console.error('[admin ai-audit-answers]', err);
+      const msg = err instanceof Error ? err.message : 'AI 全局答案校验失败';
+      const status = msg.includes('API Key') ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // 管理端：采纳 AI 答案校验修正并落库
+  router.post('/banks/:id/ai-audit-answers/apply', async (req, res) => {
+    try {
+      const bankId = String(req.params.id || '');
+      if (!isUuid(bankId)) {
+        res.status(404).json({ error: '题库不存在' });
+        return;
+      }
+
+      const rawFixes = Array.isArray(req.body?.fixes)
+        ? (req.body.fixes as Array<Record<string, unknown>>)
+        : [];
+      if (rawFixes.length === 0) {
+        res.status(400).json({ error: '请至少选择 1 道需要修正的题目' });
+        return;
+      }
+
+      const { rows: bankRows } = await db.query<{ id: string; title: string }>(
+        'SELECT id, title FROM question_banks WHERE id = $1',
+        [bankId]
+      );
+      if (bankRows.length === 0) {
+        res.status(404).json({ error: '题库不存在' });
+        return;
+      }
+      const bankTitle = String(bankRows[0].title);
+
+      const { appliedCount, skippedCount } = await applyBankAnswerAuditFixes(db, bankId, rawFixes);
+
+      await writeAuditLog(db, req.user!, 'apply_ai_answer_audit', 'bank', bankId, bankTitle, {
+        requestedCount: rawFixes.length,
+        appliedCount,
+        skippedCount,
+      });
+
+      res.json({ ok: true, appliedCount, skippedCount });
+    } catch (err) {
+      console.error('[admin apply ai-audit-answers]', err);
+      res.status(500).json({ error: '应用答案修正失败' });
+    }
+  });
+
   /* -------------------- 5. 全站考场与 AI 任务管理 -------------------- */
   router.get('/exams', async (_req, res) => {
     try {
@@ -1167,6 +1271,15 @@ export function createAdminRouter(db: DbClient): Router {
         allowRegistration: isPresent(req.body?.allowRegistration)
           ? Boolean(req.body.allowRegistration)
           : current.allowRegistration,
+        allowWechatAutoRegister: isPresent(req.body?.allowWechatAutoRegister)
+          ? Boolean(req.body.allowWechatAutoRegister)
+          : current.allowWechatAutoRegister,
+        requireEmailVerificationOnRegister: isPresent(req.body?.requireEmailVerificationOnRegister)
+          ? Boolean(req.body.requireEmailVerificationOnRegister)
+          : Boolean(current.requireEmailVerificationOnRegister),
+        enableExamResultEmailNotifications: isPresent(req.body?.enableExamResultEmailNotifications)
+          ? Boolean(req.body.enableExamResultEmailNotifications)
+          : Boolean(current.enableExamResultEmailNotifications),
       };
       await db.query(
         `INSERT INTO system_settings (key, value, updated_at)
@@ -1179,6 +1292,65 @@ export function createAdminRouter(db: DbClient): Router {
     } catch (err) {
       console.error('[admin put policy]', err);
       res.status(500).json({ error: '更新系统策略失败' });
+    }
+  });
+
+  router.get('/mail-config', async (_req, res) => {
+    try {
+      const config = await getMaskedMailConfig(db);
+      res.json({ config });
+    } catch (err) {
+      console.error('[admin get mail-config]', err);
+      res.status(500).json({ error: '读取系统邮件配置失败' });
+    }
+  });
+
+  router.put('/mail-config', async (req, res) => {
+    try {
+      const config = await saveMailConfig(db, {
+        provider: req.body?.provider,
+        fromName: req.body?.fromName,
+        fromEmail: req.body?.fromEmail,
+        smtpHost: req.body?.smtpHost,
+        smtpPort: req.body?.smtpPort !== undefined ? Number(req.body.smtpPort) : undefined,
+        smtpSecure: req.body?.smtpSecure !== undefined ? Boolean(req.body.smtpSecure) : undefined,
+        smtpUser: req.body?.smtpUser,
+        smtpPass: typeof req.body?.smtpPass === 'string' ? req.body.smtpPass : undefined,
+        clearSmtpPass: Boolean(req.body?.clearSmtpPass),
+        resendApiKey: typeof req.body?.resendApiKey === 'string' ? req.body.resendApiKey : undefined,
+        clearResendApiKey: Boolean(req.body?.clearResendApiKey),
+      });
+      await writeAuditLog(db, req.user!, 'update_mail_config', 'mail', 'mail_config', '邮件发信配置', {
+        provider: config.provider,
+        fromEmail: config.fromEmail,
+        smtpHost: config.smtpHost,
+        smtpPort: config.smtpPort,
+        enabled: config.enabled,
+      });
+      res.json({ config });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存邮件配置失败';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  router.post('/mail-config/test', async (req, res) => {
+    try {
+      const to = String(req.body?.to ?? '').trim();
+      if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+        res.status(400).json({ error: '请输入有效的测试收件邮箱地址' });
+        return;
+      }
+      const { messageId, latencyMs } = await sendMail(db, {
+        to,
+        subject: '【棱题 · PrismQ】邮件服务连通性测试',
+        text: '您好，这是一封来自「棱题 · PrismQ」管理后台的测试邮件。如果您收到本邮件，说明系统邮件发送通道（验证码 / 找回密码）已配置成功！',
+        html: `<div style="font-family:sans-serif;padding:24px;background:#F7F8FA;"><div style="max-width:480px;margin:0 auto;background:#fff;border:1px solid #E6E9EF;border-radius:14px;padding:24px;color:#1E293B;"><div style="font-weight:700;color:#2554A8;margin-bottom:8px;">棱题 · PrismQ</div><h3 style="margin:0 0 12px;">邮件服务测试成功</h3><p style="font-size:14px;line-height:1.6;color:#475569;margin:0;">您好，如果您收到这封邮件，说明系统邮件发信服务已配置正常，可用于注册邮箱验证码、找回密码与通知发送。</p></div></div>`,
+      });
+      res.json({ ok: true, latencyMs, messageId: messageId || '' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '发送测试邮件失败';
+      res.status(400).json({ error: msg });
     }
   });
 

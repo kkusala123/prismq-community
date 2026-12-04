@@ -2,6 +2,7 @@ import { getAppConfig } from './config.js';
 import { createDbClient } from './db/client.js';
 import { createApp } from './app.js';
 import { getAiJobManager } from './services/aiJobs.js';
+import { getBankAuditJobManager } from './services/bankAuditJobs.js';
 import { startAppUpdatePoller, stopAppUpdatePoller } from './services/appUpdate.js';
 
 const WEAK_JWT_SECRETS = new Set([
@@ -25,6 +26,12 @@ async function bootstrap() {
   if (recovered.recoveredFailed > 0 || recovered.requeued > 0) {
     console.log(
       `[棱题 · PrismQ] AI 后台任务恢复：标记中断 ${recovered.recoveredFailed} 个，重新入队 ${recovered.requeued} 个`
+    );
+  }
+  const recoveredAudits = await getBankAuditJobManager(db).recoverInterruptedJobs();
+  if (recoveredAudits.recoveredFailed > 0 || recoveredAudits.requeued > 0) {
+    console.log(
+      `[棱题 · PrismQ] 题库 AI 校题任务恢复：标记中断 ${recoveredAudits.recoveredFailed} 个，重新入队 ${recoveredAudits.requeued} 个`
     );
   }
 

@@ -1,6 +1,7 @@
 {
   "navigationBarTitleText": "考试中",
   "usingComponents": {
-    "login-panel": "../../components/login-panel/login-panel"
+    "login-panel": "../../components/login-panel/login-panel",
+    "rich-content": "../../components/rich-content/rich-content"
   }
 }

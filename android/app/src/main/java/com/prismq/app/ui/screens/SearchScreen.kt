@@ -60,6 +60,7 @@ import com.prismq.app.ui.components.KsbCard
 import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
 import kotlinx.coroutines.launch
 
@@ -77,6 +78,7 @@ fun SearchScreen(
     var results by remember { mutableStateOf<List<QuestionItem>>(emptyList()) }
     var hasSearched by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
@@ -86,14 +88,15 @@ fun SearchScreen(
         }
     }
 
-    fun doSearch() {
+    fun doSearch(fromPull: Boolean = false) {
         val kw = query.trim()
         if (kw.isBlank()) {
-            errorMsg = "请输入题干、选项或解析关键词"
+            isRefreshing = false
+            if (!fromPull) errorMsg = "请输入题干、选项或解析关键词"
             return
         }
         scope.launch {
-            loading = true
+            if (fromPull) isRefreshing = true else loading = true
             errorMsg = null
             hasSearched = true
             try {
@@ -105,6 +108,7 @@ fun SearchScreen(
                 errorMsg = ApiClient.parseError(e)
             } finally {
                 loading = false
+                isRefreshing = false
             }
         }
     }
@@ -204,31 +208,48 @@ fun SearchScreen(
                     KsbBanner(text = errorMsg ?: "", isError = true)
                 }
 
-                if (loading) {
+                if (loading && results.isEmpty()) {
                     KsbLoadingView("正在全库检索...")
-                } else if (!hasSearched) {
-                    KsbEmptyView(
-                        icon = Icons.Default.Search,
-                        title = "极速搜题",
-                        subtitle = "输入任意题目片段即可即时检索题库答案与解析"
-                    )
-                } else if (results.isEmpty()) {
-                    KsbEmptyView(
-                        icon = Icons.Default.Search,
-                        title = "未找到匹配试题",
-                        subtitle = "试试更换更短的关键词或切换题库范围"
-                    )
                 } else {
-                    Text(
-                        text = "共检索到 ${results.size} 道相关试题",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary
-                    )
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 16.dp)
+                    KsbPullRefreshBox(
+                        isRefreshing = isRefreshing,
+                        onRefresh = { doSearch(fromPull = true) },
+                        modifier = Modifier.fillMaxSize()
                     ) {
-                        items(results, key = { it.id }) { q ->
+                        if (!hasSearched) {
+                            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                item {
+                                    KsbEmptyView(
+                                        icon = Icons.Default.Search,
+                                        title = "极速搜题",
+                                        subtitle = "输入任意题目片段即可即时检索题库答案与解析"
+                                    )
+                                }
+                            }
+                        } else if (results.isEmpty()) {
+                            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                item {
+                                    KsbEmptyView(
+                                        icon = Icons.Default.Search,
+                                        title = "未找到匹配试题",
+                                        subtitle = "试试更换更短的关键词或切换题库范围"
+                                    )
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(bottom = 16.dp)
+                            ) {
+                                item {
+                                    Text(
+                                        text = "共检索到 ${results.size} 道相关试题",
+                                        fontSize = 12.sp,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                                items(results, key = { it.id }) { q ->
                             val isFav = q.record?.isFavorited == true
                             KsbCard(contentPadding = PaddingValues(14.dp)) {
                                 Row(
@@ -340,6 +361,8 @@ fun SearchScreen(
                                         lineHeight = 18.sp
                                     )
                                 }
+                            }
+                        }
                             }
                         }
                     }

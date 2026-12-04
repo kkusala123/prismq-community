@@ -79,6 +79,38 @@ class AppPreferences(private val context: Context) {
         }
     }
 
+    suspend fun readResourcePackState(): Pair<Int, String> {
+        val prefs = context.dataStore.data.first()
+        val code = (prefs[KEY_RESOURCE_PACK_VERSION] ?: 0).coerceAtLeast(0)
+        val name = prefs[KEY_RESOURCE_PACK_NAME] ?: ""
+        return code to name
+    }
+
+    suspend fun saveResourcePackState(versionCode: Int, versionName: String, sha256: String) {
+        context.dataStore.edit {
+            it[KEY_RESOURCE_PACK_VERSION] = versionCode.coerceAtLeast(0)
+            it[KEY_RESOURCE_PACK_NAME] = versionName
+            it[KEY_RESOURCE_PACK_SHA256] = sha256
+        }
+    }
+
+    suspend fun clearResourcePackState() {
+        context.dataStore.edit {
+            it.remove(KEY_RESOURCE_PACK_VERSION)
+            it.remove(KEY_RESOURCE_PACK_NAME)
+            it.remove(KEY_RESOURCE_PACK_SHA256)
+        }
+    }
+
+    suspend fun readDismissedNoticeId(): String {
+        val prefs = context.dataStore.data.first()
+        return prefs[KEY_DISMISSED_NOTICE_ID] ?: ""
+    }
+
+    suspend fun saveDismissedNoticeId(id: String) {
+        context.dataStore.edit { it[KEY_DISMISSED_NOTICE_ID] = id }
+    }
+
     fun clearUserTempCaches() {
         runCatching {
             val sharesDir = File(context.cacheDir, "shares")
@@ -95,6 +127,10 @@ class AppPreferences(private val context: Context) {
 
         private val KEY_AUTH_TOKEN = stringPreferencesKey("auth_token")
         private val KEY_ACTIVE_USER_ID = stringPreferencesKey("active_user_id")
+        private val KEY_RESOURCE_PACK_VERSION = intPreferencesKey("resource_pack_version_code")
+        private val KEY_RESOURCE_PACK_NAME = stringPreferencesKey("resource_pack_version_name")
+        private val KEY_RESOURCE_PACK_SHA256 = stringPreferencesKey("resource_pack_sha256")
+        private val KEY_DISMISSED_NOTICE_ID = stringPreferencesKey("dismissed_notice_id")
 
         fun userScopePrefix(userId: String): String {
             val clean = userId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_")

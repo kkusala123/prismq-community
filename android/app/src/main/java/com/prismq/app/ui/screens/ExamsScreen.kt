@@ -62,13 +62,17 @@ import com.prismq.app.data.model.CreateExamRequest
 import com.prismq.app.data.model.DifficultyRatioDto
 import com.prismq.app.data.model.ExamAssemblyPreviewRequest
 import com.prismq.app.data.model.ExamAssemblyPreviewResponse
+import com.prismq.app.data.model.ExamLeaderboardResponse
+import com.prismq.app.data.model.ExamQuickPresetDto
 import com.prismq.app.data.model.ExamSubmissionItem
 import com.prismq.app.data.model.ExamSummary
 import com.prismq.app.data.model.QuestionBankSummary
+import com.prismq.app.data.model.QuickCreateExamRequest
 import com.prismq.app.data.model.ShareQrInfoResponse
 import com.prismq.app.data.model.assemblyStrategyLabel
 import com.prismq.app.data.remote.ApiClient
 import com.prismq.app.ui.MainViewModel
+import com.prismq.app.ui.components.BuiltInShareDialog
 import com.prismq.app.ui.components.SelfTestBuilderDialog
 import com.prismq.app.ui.components.KsbBadge
 import com.prismq.app.ui.components.KsbBanner
@@ -77,9 +81,11 @@ import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.components.KsbSegmentedControl
 import com.prismq.app.ui.theme.KsbTheme
 import com.prismq.app.util.QrShareUtil
+import com.prismq.app.util.ShareCodeParser
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -138,9 +144,18 @@ fun ExamsScreen(
     var banks by remember { mutableStateOf<List<QuestionBankSummary>>(emptyList()) }
 
     var loading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var shareCodeInput by remember { mutableStateOf("") }
+
+    var quickPresets by remember { mutableStateOf<List<ExamQuickPresetDto>>(viewModel.effectiveExamPresets()) }
+    var quickBankId by remember { mutableStateOf("all") }
+    var quickBankMenuOpen by remember { mutableStateOf(false) }
+    var quickCreatingKey by remember { mutableStateOf<String?>(null) }
+    var quickCreatedShareCode by remember { mutableStateOf<String?>(null) }
+    var leaderboardModal by remember { mutableStateOf<ExamLeaderboardResponse?>(null) }
+    var leaderboardLoading by remember { mutableStateOf(false) }
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var showSelfTestDialog by remember { mutableStateOf(false) }
@@ -148,10 +163,10 @@ fun ExamsScreen(
     val customTypeCounts = remember {
         mutableStateMapOf("single" to "10", "multiple" to "4", "boolean" to "4", "fill" to "2", "short" to "0")
     }
-    var selectedBankId by remember { mutableStateOf("") }
+    var selectedBankId by remember { mutableStateOf("all") }
     var bankMenuOpen by remember { mutableStateOf(false) }
     var examTitle by remember { mutableStateOf("") }
-    var examType by remember { mutableStateOf("published") }
+    var examType by remember { mutableStateOf("global") }
     var totalQuestionsText by remember { mutableStateOf("20") }
     var durationText by remember { mutableStateOf("45") }
     var endWindowOpt by remember { mutableIntStateOf(0) }
@@ -174,9 +189,10 @@ fun ExamsScreen(
     var qrModalInfo by remember { mutableStateOf<ShareQrInfoResponse?>(null) }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
-    fun loadAll() {
+    fun loadAll(fromPull: Boolean = false) {
         scope.launch {
-            loading = true
+            if (fromPull) isRefreshing = true
+            else if (exams.isEmpty()) loading = true
             errorMsg = null
             try {
                 val res = viewModel.api().listExams()
@@ -184,13 +200,20 @@ fun ExamsScreen(
                 submissions = res.submissions
                 val bankRes = viewModel.api().listBanks(scope = "all")
                 banks = bankRes.banks
-                if (selectedBankId.isEmpty() && banks.isNotEmpty()) {
-                    selectedBankId = banks.first().id
+                val presetRes = runCatching { viewModel.api().getExamPresets() }.getOrNull()
+                if (presetRes != null && presetRes.presets.isNotEmpty()) {
+                    quickPresets = presetRes.presets
+                } else {
+                    quickPresets = viewModel.effectiveExamPresets()
+                }
+                if (selectedBankId.isEmpty()) {
+                    selectedBankId = if (examType == "global") "all" else (banks.firstOrNull()?.id ?: "")
                 }
             } catch (e: Exception) {
                 errorMsg = ApiClient.parseError(e)
             } finally {
                 loading = false
+                isRefreshing = false
             }
         }
     }
@@ -237,13 +260,127 @@ fun ExamsScreen(
                 return@Column
             }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            KsbPullRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = { loadAll(fromPull = true) },
+                modifier = Modifier.fillMaxSize()
             ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 if (errorMsg != null) item { KsbBanner(text = errorMsg!!, isError = true) }
                 if (statusMsg != null) item { KsbBanner(text = statusMsg!!, isError = false) }
+
+                item {
+                    KsbCard(containerColor = palette.brandSoft.copy(alpha = 0.45f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("全服考试 · 一键开考", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                Text("最多按一下，自动配好题量、时长与全服排行榜", fontSize = 11.sp, color = palette.textSecondary)
+                            }
+                            KsbBadge(text = "一键直发")
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val quickBankLabel = if (quickBankId == "all") "自动选全服公共题池" else (banks.firstOrNull { it.id == quickBankId }?.title ?: "自动选全服公共题池")
+                        ExposedDropdownMenuBox(
+                            expanded = quickBankMenuOpen,
+                            onExpandedChange = { quickBankMenuOpen = !quickBankMenuOpen }
+                        ) {
+                            OutlinedTextField(
+                                value = quickBankLabel,
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("抽题范围（默认全服题池）", fontSize = 11.sp) },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = quickBankMenuOpen) },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                            )
+                            ExposedDropdownMenu(
+                                expanded = quickBankMenuOpen,
+                                onDismissRequest = { quickBankMenuOpen = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("自动选全服公共题池") },
+                                    onClick = { quickBankId = "all"; quickBankMenuOpen = false }
+                                )
+                                banks.forEach { b ->
+                                    DropdownMenuItem(
+                                        text = { Text("${b.title} (${b.questionCount}题)") },
+                                        onClick = { quickBankId = b.id; quickBankMenuOpen = false }
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            quickPresets.chunked(2).forEach { rowPresets ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    rowPresets.forEach { preset ->
+                                        val isBusy = quickCreatingKey == preset.key
+                                        val btnText = if (isBusy) "组卷中..." else "${preset.label}\n${preset.subtitle}"
+                                        KsbOutlineButton(
+                                            text = if (isBusy) "生成中..." else preset.label,
+                                            enabled = quickCreatingKey == null,
+                                            borderColor = if (preset.examType == "global") palette.brand else palette.warning,
+                                            contentColor = if (preset.examType == "global") palette.brand else palette.warning,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                quickCreatingKey = preset.key
+                                                errorMsg = null
+                                                statusMsg = null
+                                                quickCreatedShareCode = null
+                                                scope.launch {
+                                                    try {
+                                                        val res = viewModel.api().quickCreateExam(
+                                                            QuickCreateExamRequest(
+                                                                preset = preset.key,
+                                                                bankId = quickBankId.takeIf { it.isNotBlank() && it != "all" }
+                                                            )
+                                                        )
+                                                        if (res.examType == "mock") {
+                                                            loadAll()
+                                                            onTakeExam(res.shareCode)
+                                                        } else {
+                                                            quickCreatedShareCode = res.shareCode
+                                                            statusMsg = "已一键发布全服考试「${res.title}」(${res.questionCount}题·${res.durationMinutes}分)，分享码：${res.shareCode}"
+                                                            loadAll()
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        errorMsg = ApiClient.parseError(e)
+                                                    } finally {
+                                                        quickCreatingKey = null
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+                                    if (rowPresets.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                        quickCreatedShareCode?.let { createdCode ->
+                            Spacer(modifier = Modifier.height(8.dp))
+                            KsbPrimaryButton(
+                                text = "立即进入刚发布的全服考试 ($createdCode)",
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { onTakeExam(createdCode) }
+                            )
+                        }
+                    }
+                }
 
                 item {
                     KsbCard {
@@ -276,15 +413,18 @@ fun ExamsScreen(
                         ) {
                             OutlinedTextField(
                                 value = shareCodeInput,
-                                onValueChange = { shareCodeInput = it.uppercase() },
-                                placeholder = { Text("输入 8 位考场分享码", fontSize = 13.sp) },
+                                onValueChange = { shareCodeInput = it },
+                                placeholder = { Text("输入或粘贴分享码/链接/文案", fontSize = 13.sp) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
                             KsbPrimaryButton(
                                 text = "进入考场",
-                                enabled = shareCodeInput.trim().isNotEmpty(),
-                                onClick = { onTakeExam(shareCodeInput.trim().uppercase()) }
+                                enabled = ShareCodeParser.extractCode(shareCodeInput).isNotEmpty(),
+                                onClick = {
+                                    val code = ShareCodeParser.extractCode(shareCodeInput)
+                                    if (code.isNotEmpty()) onTakeExam(code)
+                                }
                             )
                         }
                     }
@@ -314,7 +454,14 @@ fun ExamsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        KsbBadge(text = if (exam.examType == "published") "组织考试" else "模拟测验")
+                                        val isGlobalExam = exam.isGlobal || exam.examType == "global"
+                                        KsbBadge(
+                                            text = when {
+                                                isGlobalExam -> "全服考试"
+                                                exam.examType == "published" -> "组织考试"
+                                                else -> "模拟测验"
+                                            }
+                                        )
                                         KsbBadge(
                                             text = "码 ${exam.shareCode}",
                                             containerColor = palette.cardElevated,
@@ -380,7 +527,8 @@ fun ExamsScreen(
                                                         qrContent = qr.shareUrl,
                                                         title = qr.title,
                                                         shareCode = qr.shareCode,
-                                                        subtitle = "微信扫一扫或输入分享码参加考试"
+                                                        subtitle = "微信扫码或长按识别 · 直达小程序参试",
+                                                        wxacodeDataUrl = qr.wxacodeDataUrl
                                                     )
                                                     qrModalInfo = qr
                                                 } catch (e: Exception) {
@@ -390,20 +538,42 @@ fun ExamsScreen(
                                         }
                                     )
                                 }
-                                if (isCreator) {
+                                if (exam.isGlobal || exam.examType == "global" || isCreator) {
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        KsbOutlineButton(
-                                            text = "查看成绩与考情",
-                                            borderColor = palette.ai,
-                                            contentColor = palette.ai,
-                                            modifier = Modifier.weight(1f),
-                                            onClick = { onOpenAnalytics(exam.id) }
-                                        )
-                                        if (exam.status == "active") {
+                                        if (exam.isGlobal || exam.examType == "global") {
+                                            KsbOutlineButton(
+                                                text = if (leaderboardLoading) "加载榜..." else "全服排行榜",
+                                                borderColor = palette.warning,
+                                                contentColor = palette.warning,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    leaderboardLoading = true
+                                                    scope.launch {
+                                                        try {
+                                                            leaderboardModal = viewModel.api().getExamLeaderboard(exam.id)
+                                                        } catch (e: Exception) {
+                                                            errorMsg = ApiClient.parseError(e)
+                                                        } finally {
+                                                            leaderboardLoading = false
+                                                        }
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        if (isCreator) {
+                                            KsbOutlineButton(
+                                                text = "考情分析",
+                                                borderColor = palette.ai,
+                                                contentColor = palette.ai,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = { onOpenAnalytics(exam.id) }
+                                            )
+                                        }
+                                        if (isCreator && exam.status == "active") {
                                             KsbOutlineButton(
                                                 text = "终结考试",
                                                 borderColor = palette.error,
@@ -467,6 +637,7 @@ fun ExamsScreen(
                     }
                 }
             }
+            }
         }
     }
 
@@ -487,20 +658,73 @@ fun ExamsScreen(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = examType == "global",
+                            onClick = {
+                                examType = "global"
+                                if (selectedBankId.isBlank()) selectedBankId = "all"
+                            },
+                            label = { Text("全服公开考试", fontSize = 11.sp) }
+                        )
                         FilterChip(
                             selected = examType == "published",
-                            onClick = { examType = "published" },
+                            onClick = {
+                                examType = "published"
+                                if (selectedBankId == "all" && banks.isNotEmpty()) selectedBankId = banks.first().id
+                            },
                             label = { Text("组织发布考试", fontSize = 11.sp) }
                         )
                         FilterChip(
                             selected = examType == "mock",
-                            onClick = { examType = "mock" },
+                            onClick = {
+                                examType = "mock"
+                                if (selectedBankId == "all" && banks.isNotEmpty()) selectedBankId = banks.first().id
+                            },
                             label = { Text("个人模拟测验", fontSize = 11.sp) }
                         )
                     }
 
-                    val chosenTitle = banks.firstOrNull { it.id == selectedBankId }?.title ?: "请选择题库"
+                    Text("一键填充预设（点一下即配置全套参数）", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.brand)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        quickPresets.forEach { preset ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    examType = preset.examType
+                                    if (preset.examType == "global") {
+                                        selectedBankId = "all"
+                                    } else if (selectedBankId == "all" && banks.isNotEmpty()) {
+                                        selectedBankId = banks.first().id
+                                    }
+                                    val cal = Calendar.getInstance()
+                                    val dateStr = "${cal.get(Calendar.MONTH) + 1}月${cal.get(Calendar.DAY_OF_MONTH)}日"
+                                    examTitle = if (preset.examType == "global") {
+                                        "全服统考 · $dateStr ${preset.label.removePrefix("全服")}"
+                                    } else {
+                                        "$dateStr ${preset.label}"
+                                    }
+                                    useCustomCounts = false
+                                    totalQuestionsText = preset.totalQuestions.toString()
+                                    durationText = preset.durationMinutes.toString()
+                                    strategy = preset.strategy
+                                    maxTabText = preset.maxTabSwitches.toString()
+                                    strictAntiCheat = preset.strictAntiCheat
+                                    blockEmulator = preset.blockEmulator
+                                    previewData = null
+                                },
+                                label = { Text(preset.label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+
+                    val chosenTitle = if (selectedBankId == "all") "全服公共题池（聚合全部公开题库）" else (banks.firstOrNull { it.id == selectedBankId }?.title ?: "请选择题库")
                     ExposedDropdownMenuBox(
                         expanded = bankMenuOpen,
                         onExpandedChange = { bankMenuOpen = !bankMenuOpen }
@@ -519,6 +743,17 @@ fun ExamsScreen(
                             expanded = bankMenuOpen,
                             onDismissRequest = { bankMenuOpen = false }
                         ) {
+                            if (examType == "global") {
+                                DropdownMenuItem(
+                                    text = { Text("全服公共题池（聚合全部公开题库）") },
+                                    onClick = {
+                                        selectedBankId = "all"
+                                        if (examTitle.isBlank()) examTitle = "全服在线综合统考"
+                                        previewData = null
+                                        bankMenuOpen = false
+                                    }
+                                )
+                            }
                             banks.forEach { b ->
                                 DropdownMenuItem(
                                     text = { Text("${b.title} (${b.questionCount}题)") },
@@ -719,6 +954,8 @@ fun ExamsScreen(
                                     previewData = viewModel.api().previewExamAssembly(
                                         ExamAssemblyPreviewRequest(
                                             bankId = selectedBankId,
+                                            examType = examType,
+                                            isGlobal = examType == "global",
                                             totalQuestions = targetTotal,
                                             counts = customCountsMap,
                                             strategy = strategy,
@@ -746,9 +983,13 @@ fun ExamsScreen(
             },
             confirmButton = {
                 KsbPrimaryButton(
-                    text = if (examType == "published") "发布考试" else "生成并开考",
+                    text = when (examType) {
+                        "global" -> "发布全服考试"
+                        "published" -> "发布考试"
+                        else -> "生成并开考"
+                    },
                     loading = creating,
-                    enabled = selectedBankId.isNotBlank() && examTitle.trim().isNotEmpty(),
+                    enabled = (examType == "global" || selectedBankId.isNotBlank()) && examTitle.trim().isNotEmpty(),
                     onClick = {
                         creating = true
                         scope.launch {
@@ -762,6 +1003,7 @@ fun ExamsScreen(
                                         bankId = selectedBankId,
                                         title = examTitle.trim(),
                                         examType = examType,
+                                        isGlobal = examType == "global",
                                         totalQuestions = targetTotal,
                                         counts = customCountsMap,
                                         durationMinutes = durationText.toIntOrNull()?.coerceIn(1, 600) ?: 45,
@@ -837,80 +1079,17 @@ fun ExamsScreen(
         )
     }
 
-    val qrInfo = qrModalInfo
-    val posterBmp = qrBitmap
-    if (qrInfo != null && posterBmp != null) {
-        AlertDialog(
-            onDismissRequest = { qrModalInfo = null },
-            containerColor = palette.card,
-            title = { Text("考场二维码与微信分享", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Image(
-                        bitmap = posterBmp.asImageBitmap(),
-                        contentDescription = "考场二维码海报",
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(290.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                    )
-                    Text(
-                        text = "分享码：${qrInfo.shareCode}",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.brand
-                    )
-                    KsbPrimaryButton(
-                        text = "转发二维码给微信好友",
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            QrShareUtil.sharePosterToWeChatOrChooser(
-                                context = context,
-                                poster = posterBmp,
-                                shareText = "【PrismQ 棱题考试】${qrInfo.title}\n分享码：${qrInfo.shareCode}\n${qrInfo.shareUrl}",
-                                preferWeChat = true
-                            )
-                        }
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        KsbOutlineButton(
-                            text = "保存相册",
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                QrShareUtil.saveBitmapToGallery(
-                                    context,
-                                    posterBmp,
-                                    "PrismQ_Exam_${qrInfo.shareCode}.png"
-                                )
-                                statusMsg = "已保存考场二维码图片到相册"
-                                qrModalInfo = null
-                            }
-                        )
-                        KsbOutlineButton(
-                            text = "复制文案",
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                clipboard.setText(
-                                    AnnotatedString("【PrismQ 棱题考试】${qrInfo.title}\n分享码：${qrInfo.shareCode}\n链接：${qrInfo.shareUrl}")
-                                )
-                                statusMsg = "已复制考场分享链接与口令"
-                                qrModalInfo = null
-                            }
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { qrModalInfo = null }) { Text("关闭") }
-            }
-        )
-    }
+    BuiltInShareDialog(
+        visible = qrModalInfo != null && qrBitmap != null,
+        dialogTitle = "考场内置分享 · 微信 / 小程序 / 系统分享",
+        kindLabel = "考试",
+        loading = false,
+        info = qrModalInfo,
+        posterBitmap = qrBitmap,
+        saveFilePrefix = "PrismQ_Exam",
+        onDismiss = { qrModalInfo = null },
+        onFeedback = { statusMsg = it }
+    )
 
     if (showSelfTestDialog) {
         SelfTestBuilderDialog(
@@ -920,6 +1099,82 @@ fun ExamsScreen(
             onCreated = { code ->
                 loadAll()
                 onTakeExam(code)
+            }
+        )
+    }
+
+    leaderboardModal?.let { lb ->
+        AlertDialog(
+            onDismissRequest = { leaderboardModal = null },
+            containerColor = palette.card,
+            title = {
+                Text(
+                    "全服排行榜 · ${lb.examTitle}",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "共 ${lb.totalParticipants} 人完成 · 满分 ${lb.totalScore.toInt()} · 及格线 ${lb.passScore.toInt()}" +
+                            (lb.myRank?.let { " · 我的排名：第 $it 名" } ?: ""),
+                        fontSize = 12.sp,
+                        color = palette.brand,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (lb.entries.isEmpty()) {
+                        Text(
+                            "暂无交卷记录，快来抢占全服第一名！",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                    } else {
+                        lb.entries.forEach { row ->
+                            KsbCard(
+                                containerColor = if (row.isMe) palette.brandSoft.copy(alpha = 0.6f) else palette.cardElevated,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "#${row.rank}  ${row.participantName}" + if (row.isMe) " (我)" else "",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.textPrimary
+                                        )
+                                        Text(
+                                            text = "正确率 ${row.accuracy}% · 用时 ${row.durationSeconds / 60}m${row.durationSeconds % 60}s",
+                                            fontSize = 11.sp,
+                                            color = palette.textSecondary
+                                        )
+                                    }
+                                    Text(
+                                        text = "${row.score} 分",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = if (row.isPassed) palette.success else palette.error
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { leaderboardModal = null }) {
+                    Text("关闭")
+                }
             }
         )
     }

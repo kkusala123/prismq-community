@@ -14,7 +14,11 @@ import {
   Moon,
   Sun,
   ShieldCheck,
+  BellRing,
+  RefreshCw,
+  X,
 } from 'lucide-react';
+import type { SharedBankUpdateItem } from '../../shared/types.js';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useTheme } from '../lib/theme';
@@ -47,10 +51,13 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const [quickQuery, setQuickQuery] = useState('');
   const [pwaHint, setPwaHint] = useState('');
   const [activeAiJobs, setActiveAiJobs] = useState(0);
+  const [sharedUpdates, setSharedUpdates] = useState<SharedBankUpdateItem[]>([]);
+  const [updatesDismissed, setUpdatesDismissed] = useState(false);
 
   useEffect(() => {
     if (!user) {
       setActiveAiJobs(0);
+      setSharedUpdates([]);
       return;
     }
     let cancelled = false;
@@ -62,14 +69,43 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         .catch(() => undefined);
     };
 
+    const pollSharedUpdates = (reopen = false) => {
+      void apiFetch<{ updates: SharedBankUpdateItem[] }>('/api/banks/shared-updates')
+        .then((res) => {
+          if (!cancelled) {
+            const list = res.updates || [];
+            setSharedUpdates(list);
+            if (reopen && list.length > 0) {
+              setUpdatesDismissed(false);
+            }
+          }
+        })
+        .catch(() => undefined);
+    };
+
     pollCount();
+    pollSharedUpdates(true);
     const onJobsUpdated = () => pollCount();
+    const onSharedBankUpdates = () => pollSharedUpdates(true);
     window.addEventListener('ksb:ai-jobs-updated', onJobsUpdated);
+    window.addEventListener('ksb:shared-bank-updates', onSharedBankUpdates);
     return () => {
       cancelled = true;
       window.removeEventListener('ksb:ai-jobs-updated', onJobsUpdated);
+      window.removeEventListener('ksb:shared-bank-updates', onSharedBankUpdates);
     };
   }, [user?.id]);
+
+  const handleAckAllSharedUpdates = async () => {
+    const current = [...sharedUpdates];
+    setSharedUpdates([]);
+    setUpdatesDismissed(true);
+    await Promise.all(
+      current.map((u) =>
+        apiFetch(`/api/banks/${u.bankId}/ack-update`, { method: 'POST' }).catch(() => undefined)
+      )
+    );
+  };
 
   useEffect(() => {
     if (!user || activeAiJobs <= 0) return;
@@ -311,6 +347,16 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   <span>转换中 {activeAiJobs}</span>
                 </Link>
               )}
+              {sharedUpdates.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setUpdatesDismissed(false)}
+                  className="ml-1 inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800 ring-1 ring-amber-200 transition hover:bg-amber-100"
+                >
+                  <BellRing className="h-3.5 w-3.5 text-amber-600" />
+                  <span>原题库更新 {sharedUpdates.length}</span>
+                </button>
+              )}
             </nav>
 
             <div className="flex items-center gap-2 text-xs text-[#909399]">
@@ -335,6 +381,64 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
       {/* 主内容居中大画布 */}
       <main className="mx-auto max-w-[1200px] px-3 py-3.5 pb-24 sm:px-6 sm:py-5 md:pb-10">{children}</main>
+
+      {/* 共享题库实时更新弹窗通知（快捷方式动态同步提示） */}
+      {sharedUpdates.length > 0 && !updatesDismissed && (
+        <div className="no-print fixed bottom-20 right-4 z-40 w-[calc(100%-2rem)] max-w-sm rounded-2xl border border-indigo-200 bg-white p-4 shadow-xl ring-1 ring-slate-900/5 md:bottom-6">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                <RefreshCw className="h-4 w-4" />
+              </span>
+              <span>共享题库有新内容同步 ({sharedUpdates.length})</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUpdatesDismissed(true)}
+              aria-label="稍后提醒"
+              className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <p className="mt-1 text-[11px] text-slate-500">
+            您加入的共享题库为「实时快捷方式」，原作者修改后已自动同步，无需重新复制：
+          </p>
+          <div className="mt-2.5 max-h-40 space-y-2 overflow-y-auto">
+            {sharedUpdates.slice(0, 3).map((u) => (
+              <div
+                key={u.bankId}
+                className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2 font-semibold text-slate-800">
+                  <span className="truncate">{u.title}</span>
+                  <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                    +{u.versionDelta} 更新
+                  </span>
+                </div>
+                <div className="mt-0.5 truncate text-[11px] text-slate-500">
+                  {u.ownerName}：{u.lastChangeSummary || '更新了题目或章节内容'}
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="mt-3 flex items-center justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => void handleAckAllSharedUpdates()}>
+              知道了
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                const target = sharedUpdates[0];
+                setUpdatesDismissed(true);
+                if (target) navigate(`/banks/${target.bankId}`);
+              }}
+            >
+              立即查看最新题目
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* 移动端底部安全区导航栏 */}
       <nav className="no-print pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-[#E4E7ED] bg-white/95 backdrop-blur-md md:hidden">

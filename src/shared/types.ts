@@ -19,6 +19,7 @@ export interface UserSettings {
   autoNextOnCorrect: boolean;
   autoNextDelayMs?: number;
   switchAnimationMs?: number;
+  emailNotificationsEnabled?: boolean;
   aiConfig?: {
     baseUrl?: string;
     apiKey?: string;
@@ -35,11 +36,15 @@ export interface PublicUser {
   isDisabled?: boolean;
   lastActiveAt?: string | null;
   totalActiveSeconds?: number;
+  todayActiveSeconds?: number;
+  todayPracticeSeconds?: number;
   settings: UserSettings;
   hasPersonalAiKey: boolean;
   systemAiAvailable: boolean;
   createdAt: string;
 }
+
+export type BankShareRole = 'viewer' | 'editor';
 
 export interface QuestionBankSummary {
   id: string;
@@ -57,10 +62,31 @@ export interface QuestionBankSummary {
   masteredCount: number;
   lastProgressIndex?: number;
   sharedWithMe?: boolean;
+  shareRole?: 'owner' | 'admin' | 'editor' | 'viewer' | null;
+  canEdit?: boolean;
+  canManageShare?: boolean;
+  allowedChapterIds?: string[];
   sharedUserCount?: number;
   shareEnabled?: boolean;
+  contentVersion?: number;
+  lastChangeSummary?: string;
+  lastContentUpdatedAt?: string;
+  hasUpdate?: boolean;
+  updateCount?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SharedBankUpdateItem {
+  bankId: string;
+  title: string;
+  ownerName: string;
+  category: string;
+  contentVersion: number;
+  lastSeenVersion: number;
+  versionDelta: number;
+  lastChangeSummary: string;
+  lastContentUpdatedAt: string;
 }
 
 export interface BankShareMember {
@@ -68,7 +94,30 @@ export interface BankShareMember {
   username: string;
   email: string;
   nickname: string;
-  via: 'direct' | 'code';
+  via: 'direct' | 'code' | 'subscribe';
+  role: BankShareRole;
+  allowedChapterIds: string[];
+  linkId?: string | null;
+  linkLabel?: string;
+  createdAt: string;
+}
+
+export interface BankShareLinkItem {
+  id: string;
+  bankId: string;
+  code: string;
+  label: string;
+  role: BankShareRole;
+  hasPassword: boolean;
+  expiresAt: string | null;
+  maxUses: number | null;
+  usedCount: number;
+  remainingUses: number | null;
+  isExpired: boolean;
+  isFull: boolean;
+  chapterIds: string[];
+  chapterNames: string[];
+  isActive: boolean;
   createdAt: string;
 }
 
@@ -77,7 +126,35 @@ export interface BankShareSettings {
   shareEnabled: boolean;
   shareCode: string;
   hasSharePassword: boolean;
+  shareExpiresAt: string | null;
+  shareMaxUses: number | null;
+  mainLinkUsedCount: number;
+  links: BankShareLinkItem[];
   members: BankShareMember[];
+}
+
+export interface SharedBankPreview {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  ownerName: string;
+  visibility: 'private' | 'public';
+  questionCount: number;
+  requiresPassword: boolean;
+  alreadyAccessible: boolean;
+  requiresAuth: boolean;
+  shareRole: BankShareRole;
+  expiresAt: string | null;
+  maxUses: number | null;
+  usedCount: number;
+  remainingUses: number | null;
+  isExpired: boolean;
+  isFull: boolean;
+  isOneTime: boolean;
+  linkLabel: string;
+  chapterIds: string[];
+  chapterNames: string[];
 }
 
 export interface ChapterItem {
@@ -278,7 +355,9 @@ export interface ExamSummary {
   bankTitle?: string;
   title: string;
   description: string;
-  examType: 'mock' | 'published';
+  examType: 'mock' | 'published' | 'global';
+  isGlobal?: boolean;
+  presetKey?: string;
   shareCode: string;
   hasPassword: boolean;
   allowGuest: boolean;
@@ -383,6 +462,26 @@ export const DIFFICULTY_TIER_LABELS: Record<DifficultyTier, string> = {
 
 export interface SystemPolicy {
   allowRegistration: boolean;
+  allowWechatAutoRegister: boolean;
+  requireEmailVerificationOnRegister?: boolean;
+  enableExamResultEmailNotifications?: boolean;
+}
+
+export type MailProvider = 'disabled' | 'smtp' | 'resend';
+
+export interface MailConfigView {
+  provider: MailProvider;
+  fromName: string;
+  fromEmail: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPassMasked: string;
+  hasSmtpPass: boolean;
+  resendApiKeyMasked: string;
+  hasResendApiKey: boolean;
+  enabled: boolean;
 }
 
 export interface AdminUsageDailyPoint {
@@ -592,6 +691,136 @@ export interface AppUpdateSyncResult {
   pushedClients: number;
   latest: AppUpdateReleaseInfo | null;
   error?: string;
+}
+
+export type BankAuditJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface BankAuditResultItem {
+  questionId: string;
+  type: QuestionType;
+  stem: string;
+  options: QuestionOption[];
+  verdict: 'correct' | 'suspect' | 'incorrect';
+  currentAnswer: string;
+  suggestedAnswer: string;
+  confidence: number;
+  reason: string;
+  suggestedExplanation: string;
+  applied: boolean;
+}
+
+export interface BankAuditJobSummary {
+  id: string;
+  bankId: string;
+  userId: string;
+  status: BankAuditJobStatus;
+  totalQuestions: number;
+  processedCount: number;
+  correctCount: number;
+  suspectCount: number;
+  incorrectCount: number;
+  appliedCount: number;
+  autoApplyHighConfidence: boolean;
+  progressPct: number;
+  progressMessage: string;
+  modelUsed: string;
+  errorMessage: string;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string;
+}
+
+export interface BankAuditJobDetail extends BankAuditJobSummary {
+  items: BankAuditResultItem[];
+}
+
+export interface ExamLeaderboardEntry {
+  rank: number;
+  userId: string | null;
+  participantName: string;
+  score: number;
+  totalScore: number;
+  accuracy: number;
+  correctCount: number;
+  totalQuestions: number;
+  durationSeconds: number;
+  isPassed: boolean;
+  submittedAt: string;
+  isMe?: boolean;
+}
+
+export interface ExamLeaderboardResponse {
+  examId: string;
+  examTitle: string;
+  isGlobal: boolean;
+  totalScore: number;
+  passScore: number;
+  totalParticipants: number;
+  myRank: number | null;
+  entries: ExamLeaderboardEntry[];
+}
+
+export type ExamQuickPresetKey =
+  | 'global_standard'
+  | 'global_sprint'
+  | 'global_hard'
+  | 'mock_quick';
+
+export interface ExamQuickPresetConfig {
+  key: string;
+  label: string;
+  subtitle: string;
+  examType: 'global' | 'mock';
+  totalQuestions: number;
+  durationMinutes: number;
+  strategy: ExamAssemblyStrategy;
+  passScorePercent: number;
+  maxTabSwitches: number;
+  strictAntiCheat: boolean;
+  blockEmulator: boolean;
+}
+
+export interface ResourcePackNoticeBanner {
+  id: string;
+  title: string;
+  message: string;
+  tone: 'info' | 'brand' | 'warning';
+  dismissible: boolean;
+  enabled: boolean;
+}
+
+export interface ResourcePackConfigPayload {
+  schemaVersion: number;
+  noticeBanner?: ResourcePackNoticeBanner | null;
+  examPresets?: ExamQuickPresetConfig[];
+  strings?: Record<string, string>;
+  themeOverrides?: {
+    brandHex?: string;
+    accentHex?: string;
+  };
+  featureFlags?: Record<string, boolean>;
+}
+
+export interface ResourcePackInfo {
+  versionCode: number;
+  versionName: string;
+  releaseNotes: string;
+  minAppVersionCode: number;
+  silentUpdate: boolean;
+  fileName: string;
+  fileSize: number;
+  sha256: string;
+  downloadUrl: string;
+  publishedAt: string;
+  configPreview?: ResourcePackConfigPayload;
+}
+
+export interface ResourcePackCheckResponse {
+  hasUpdate: boolean;
+  currentPackVersion: number;
+  appVersionCode: number;
+  latest: ResourcePackInfo | null;
 }
 
 export function isPresent(value: unknown): boolean {

@@ -71,18 +71,7 @@
             </view>
 
             <view class="rich-wrap q-stem">
-                <block wx:for="{{stemSegments}}" wx:key="index">
-                    <text wx:if="{{item.type === 'text'}}" class="rich-text" user-select="true">{{item.content}}</text>
-                    <view wx:else class="code-card" catchtouchmove="noop">
-                        <view class="code-card-head">
-                            <text class="code-lang">{{item.lang}}</text>
-                            <text class="code-copy" data-code="{{item.content}}" bindtap="copyCodeBlock">复制</text>
-                        </view>
-                        <scroll-view class="code-scroll" scroll-x="true">
-                            <text class="code-pre" user-select="true">{{item.content}}</text>
-                        </scroll-view>
-                    </view>
-                </block>
+                <rich-content segments="{{stemSegments}}" />
             </view>
 
             <!-- 选择题选项 -->
@@ -153,18 +142,7 @@
             <view class="explain-block">
                 <text class="explain-label">解析</text>
                 <view class="rich-wrap explain-text">
-                    <block wx:for="{{explainSegments}}" wx:key="index">
-                        <text wx:if="{{item.type === 'text'}}" class="rich-text" user-select="true">{{item.content}}</text>
-                        <view wx:else class="code-card" catchtouchmove="noop">
-                            <view class="code-card-head">
-                                <text class="code-lang">{{item.lang}}</text>
-                                <text class="code-copy" data-code="{{item.content}}" bindtap="copyCodeBlock">复制</text>
-                            </view>
-                            <scroll-view class="code-scroll" scroll-x="true">
-                                <text class="code-pre" user-select="true">{{item.content}}</text>
-                            </scroll-view>
-                        </view>
-                    </block>
+                    <rich-content segments="{{explainSegments}}" variant="explain" />
                 </view>
             </view>
 
@@ -197,18 +175,7 @@
                 <view wx:if="{{currentAiExplain.analysis}}" class="ai-field">
                     <text class="ai-field-lbl">深度解析：</text>
                     <view class="rich-wrap explain-text">
-                        <block wx:for="{{currentAiAnalysisSegments}}" wx:for-item="seg" wx:key="index">
-                            <text wx:if="{{seg.type === 'text'}}" class="rich-text" user-select="true">{{seg.content}}</text>
-                            <view wx:else class="code-card" catchtouchmove="noop">
-                                <view class="code-card-head">
-                                    <text class="code-lang">{{seg.lang}}</text>
-                                    <text class="code-copy" data-code="{{seg.content}}" bindtap="copyCodeBlock">复制</text>
-                                </view>
-                                <scroll-view class="code-scroll" scroll-x="true">
-                                    <text class="code-pre" user-select="true">{{seg.content}}</text>
-                                </scroll-view>
-                            </view>
-                        </block>
+                        <rich-content segments="{{currentAiAnalysisSegments}}" variant="explain" />
                     </view>
                 </view>
                 <view wx:if="{{currentAiExplain.mnemonic}}" class="ai-mnemonic">

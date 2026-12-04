@@ -7,6 +7,7 @@ import { fixMulterFilename } from './import.js';
 import {
   buildUpdateCheckResponse,
   getAdminUpdateConfigView,
+  getConnectedUpdateClientCount,
   getStoredUpdateState,
   isReleaseNewer,
   publishUploadedApk,
@@ -15,10 +16,25 @@ import {
   subscribeAppUpdateEvents,
   updateAdminUpdateConfig,
 } from '../services/appUpdate.js';
+import {
+  buildResourcePackCheckResponse,
+  DEFAULT_EXAM_QUICK_PRESETS,
+  getStoredResourcePackState,
+  isResourcePackCompatible,
+  publishResourcePackConfig,
+  publishUploadedResourcePackZip,
+  resolveCachedResourcePackPath,
+  subscribeResourcePackEvents,
+} from '../services/resourcePack.js';
 
 const apkUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 200 * 1024 * 1024 },
+});
+
+const resourcePackUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 30 * 1024 * 1024 },
 });
 
 export function createAppUpdateRouter(db: DbClient): Router {
@@ -38,10 +54,11 @@ export function createAppUpdateRouter(db: DbClient): Router {
     }
   });
 
-  // 客户端实时更新推送 SSE 长连接
+  // 客户端实时更新推送 SSE 长连接（支持 APK 与资源包双通道热推送）
   router.get('/stream', async (req, res) => {
     const currentVersion = String(req.query.currentVersion || '').trim();
     const currentVersionCode = Math.max(0, Number(req.query.currentVersionCode || 0) || 0);
+    const currentPackVersion = Math.max(0, Number(req.query.currentPackVersion || 0) || 0);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -59,6 +76,7 @@ export function createAppUpdateRouter(db: DbClient): Router {
       ok: true,
       currentVersion,
       currentVersionCode,
+      currentPackVersion,
       timestamp: new Date().toISOString(),
     });
 
@@ -67,6 +85,14 @@ export function createAppUpdateRouter(db: DbClient): Router {
       if (check.hasUpdate && check.latest) {
         writeEvent('update', check.latest);
       }
+      const packCheck = await buildResourcePackCheckResponse(
+        db,
+        currentPackVersion,
+        currentVersionCode
+      );
+      if (packCheck.hasUpdate && packCheck.latest) {
+        writeEvent('resource_pack', packCheck.latest);
+      }
     } catch {
       // ignore initial check errors on stream connect
     }
@@ -74,6 +100,11 @@ export function createAppUpdateRouter(db: DbClient): Router {
     const unsubscribe = subscribeAppUpdateEvents((release) => {
       if (isReleaseNewer(release, currentVersion, currentVersionCode)) {
         writeEvent('update', release);
+      }
+    });
+    const unsubscribePack = subscribeResourcePackEvents((pack) => {
+      if (isResourcePackCompatible(pack, currentPackVersion, currentVersionCode)) {
+        writeEvent('resource_pack', pack);
       }
     });
 
@@ -88,6 +119,7 @@ export function createAppUpdateRouter(db: DbClient): Router {
       closed = true;
       clearInterval(keepaliveTimer);
       unsubscribe();
+      unsubscribePack();
     });
   });
 
@@ -203,6 +235,117 @@ export function createAppUpdateRouter(db: DbClient): Router {
       res.status(500).json({ error: err instanceof Error ? err.message : '扫描服务器安装包失败' });
     }
   });
+
+  // 客户端检查资源包热更新（免重装 APK，防止高频安装触发系统风控）
+  router.get('/resource-pack/latest', async (req, res) => {
+    try {
+      const currentPackVersion = Math.max(0, Number(req.query.currentPackVersion || 0) || 0);
+      const appVersionCode = Math.max(0, Number(req.query.appVersionCode || 0) || 0);
+      const data = await buildResourcePackCheckResponse(db, currentPackVersion, appVersionCode);
+      res.json(data);
+    } catch (err) {
+      console.error('[resource-pack latest]', err);
+      res.status(500).json({ error: '检查资源包热更新失败' });
+    }
+  });
+
+  // 下载最新资源热更新压缩包 (.zip)
+  router.get('/resource-pack/download', async (_req, res) => {
+    try {
+      const state = await getStoredResourcePackState(db);
+      if (!state.latest) {
+        res.status(404).json({ error: '尚未发布任何资源热更新包' });
+        return;
+      }
+      const packPath = resolveCachedResourcePackPath(state.latest);
+      if (!packPath || !fs.existsSync(packPath)) {
+        res.status(404).json({ error: '资源热更新包文件不存在' });
+        return;
+      }
+      const stat = fs.statSync(packPath);
+      const encodedName = encodeURIComponent(state.latest.fileName || 'resource-pack.zip');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
+      res.setHeader('X-Pack-Version', String(state.latest.versionCode));
+      res.setHeader('X-Pack-SHA256', state.latest.sha256);
+
+      const stream = fs.createReadStream(packPath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: '读取资源包失败' });
+        }
+      });
+      stream.pipe(res);
+    } catch (err) {
+      console.error('[resource-pack download]', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: '下载资源包失败' });
+      }
+    }
+  });
+
+  // 管理员：获取当前资源热更新包状态与默认预设
+  router.get('/admin/resource-pack', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const state = await getStoredResourcePackState(db);
+      res.json({
+        latest: state.latest,
+        defaultPresets: DEFAULT_EXAM_QUICK_PRESETS,
+        connectedClients: getConnectedUpdateClientCount(),
+      });
+    } catch (err) {
+      console.error('[resource-pack admin get]', err);
+      res.status(500).json({ error: '读取资源包配置失败' });
+    }
+  });
+
+  // 管理员：在线编辑公告/预设/配置并自动打包为 .zip 资源包实时推送
+  router.post('/admin/resource-pack/publish-config', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const result = await publishResourcePackConfig(db, {
+        versionName: req.body?.versionName ? String(req.body.versionName) : undefined,
+        releaseNotes: req.body?.releaseNotes ? String(req.body.releaseNotes) : undefined,
+        minAppVersionCode:
+          req.body?.minAppVersionCode !== undefined ? Number(req.body.minAppVersionCode) : undefined,
+        silentUpdate: req.body?.silentUpdate !== false,
+        config: req.body?.config,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '打包发布资源包失败' });
+    }
+  });
+
+  // 管理员：上传自定义 .zip 资源热更新包并热推送给在线客户端
+  router.post(
+    '/admin/resource-pack/upload',
+    requireAuth,
+    requireAdmin,
+    resourcePackUpload.single('file'),
+    async (req, res) => {
+      try {
+        if (!req.file) {
+          res.status(400).json({ error: '请选择要上传的 .zip 资源热更新包' });
+          return;
+        }
+        const originalFileName = fixMulterFilename(req.file.originalname);
+        const result = await publishUploadedResourcePackZip(db, {
+          buffer: req.file.buffer,
+          originalFileName,
+          versionCode: req.body?.versionCode ? Number(req.body.versionCode) : undefined,
+          versionName: req.body?.versionName ? String(req.body.versionName) : undefined,
+          releaseNotes: req.body?.releaseNotes ? String(req.body.releaseNotes) : undefined,
+          minAppVersionCode:
+            req.body?.minAppVersionCode !== undefined ? Number(req.body.minAppVersionCode) : undefined,
+          silentUpdate: String(req.body?.silentUpdate ?? 'true') !== 'false',
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : '上传资源热更新包失败' });
+      }
+    }
+  );
 
   return router;
 }

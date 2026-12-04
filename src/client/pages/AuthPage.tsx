@@ -8,6 +8,7 @@ import {
   UserCheck,
   Moon,
   Sun,
+  Mail,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -21,22 +22,36 @@ export const AuthPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
-  const [tab, setTab] = useState<'login' | 'register'>('login');
+  const [tab, setTab] = useState<'login' | 'register' | 'reset'>('login');
   const [needsSetup, setNeedsSetup] = useState(false);
   const [allowRegistration, setAllowRegistration] = useState(true);
+  const [emailEnabled, setEmailEnabled] = useState(false);
+  const [requireEmailVerification, setRequireEmailVerification] = useState(false);
   const [checkingSetup, setCheckingSetup] = useState(true);
 
   const [account, setAccount] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
+  const [emailCode, setEmailCode] = useState('');
   const [nickname, setNickname] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const [sendingCode, setSendingCode] = useState(false);
+  const [cooldownSec, setCooldownSec] = useState(0);
+
   useEffect(() => {
-    apiFetch<{ needsSetup: boolean; allowRegistration?: boolean }>('/api/auth/bootstrap-status')
+    apiFetch<{
+      needsSetup: boolean;
+      allowRegistration?: boolean;
+      emailEnabled?: boolean;
+      requireEmailVerificationOnRegister?: boolean;
+    }>('/api/auth/bootstrap-status')
       .then((res) => {
+        setEmailEnabled(Boolean(res.emailEnabled));
+        setRequireEmailVerification(Boolean(res.requireEmailVerificationOnRegister));
         if (res.needsSetup) {
           setNeedsSetup(true);
           setAllowRegistration(true);
@@ -51,15 +66,72 @@ export const AuthPage: React.FC = () => {
       .finally(() => setCheckingSetup(false));
   }, []);
 
+  useEffect(() => {
+    if (cooldownSec <= 0) return;
+    const timer = window.setTimeout(() => setCooldownSec((prev) => Math.max(0, prev - 1)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [cooldownSec]);
+
+  const handleSendEmailCode = async (purpose: 'register' | 'reset_password') => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setError('请先填写有效的邮箱地址');
+      return;
+    }
+    setError('');
+    setNotice('');
+    setSendingCode(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        cooldownSeconds: number;
+        expiresInMinutes: number;
+      }>('/api/auth/email-code/send', {
+        method: 'POST',
+        json: { email: cleanEmail, purpose },
+      });
+      setCooldownSec(res.cooldownSeconds || 60);
+      setNotice(`验证码已发送至 ${cleanEmail}，${res.expiresInMinutes || 10} 分钟内有效。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '发送验证码失败');
+    } finally {
+      setSendingCode(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     setSubmitting(true);
     try {
+      if (tab === 'reset') {
+        await apiFetch<{ ok: boolean }>('/api/auth/password/reset', {
+          method: 'POST',
+          json: {
+            email: email.trim(),
+            code: emailCode.trim(),
+            newPassword: password,
+          },
+        });
+        setPassword('');
+        setEmailCode('');
+        setTab('login');
+        setAccount(email.trim());
+        setNotice('密码重置成功，请使用新密码登录。');
+        return;
+      }
+
       if (tab === 'login') {
         await login(account, password);
       } else {
-        await register({ username, email, password, nickname });
+        await register({
+          username,
+          email,
+          password,
+          nickname,
+          ...(requireEmailVerification ? { emailCode: emailCode.trim() } : {}),
+        });
       }
       const rawRedirect = searchParams.get('redirect') || '';
       const safeTarget =
@@ -134,13 +206,14 @@ export const AuthPage: React.FC = () => {
             </Alert>
           )}
 
-          {!needsSetup && allowRegistration && (
+          {!needsSetup && allowRegistration && tab !== 'reset' && (
             <div className="mb-6 flex rounded-xl border border-slate-200 bg-slate-100 p-1">
               <button
                 type="button"
                 onClick={() => {
                   setTab('login');
                   setError('');
+                  setNotice('');
                 }}
                 className={`flex-1 rounded-lg py-2 text-xs font-semibold transition ${
                   tab === 'login' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
@@ -153,6 +226,7 @@ export const AuthPage: React.FC = () => {
                 onClick={() => {
                   setTab('register');
                   setError('');
+                  setNotice('');
                 }}
                 className={`flex-1 rounded-lg py-2 text-xs font-semibold transition ${
                   tab === 'register' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
@@ -163,7 +237,27 @@ export const AuthPage: React.FC = () => {
             </div>
           )}
 
-          {!needsSetup && !allowRegistration && !checkingSetup && (
+          {tab === 'reset' && (
+            <div className="mb-5 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <Mail className="h-4 w-4 text-brand-600" />
+                <span>通过注册邮箱重置密码</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('login');
+                  setError('');
+                  setNotice('');
+                }}
+                className="text-xs font-semibold text-brand-600 hover:underline"
+              >
+                返回登录
+              </button>
+            </div>
+          )}
+
+          {!needsSetup && !allowRegistration && !checkingSetup && tab !== 'reset' && (
             <Alert tone="info" className="mb-5">
               系统管理员已关闭公开自助注册，请使用已分配账号登录，或联系管理员开通新账号。
             </Alert>
@@ -182,7 +276,7 @@ export const AuthPage: React.FC = () => {
                   className={INPUT_CLS}
                 />
               </div>
-            ) : (
+            ) : tab === 'register' ? (
               <>
                 <div>
                   <label className={LABEL_CLS}>用户名（3~32 位字母、数字、下划线或短横线）</label>
@@ -197,13 +291,12 @@ export const AuthPage: React.FC = () => {
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
-                    <label className={LABEL_CLS}>邮箱地址</label>
+                    <label className={LABEL_CLS}>邮箱地址（选填，用于找回密码）</label>
                     <input
                       type="email"
-                      required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
-                      placeholder="name@example.com"
+                      placeholder="选填：name@example.com"
                       className={INPUT_CLS}
                     />
                   </div>
@@ -218,22 +311,110 @@ export const AuthPage: React.FC = () => {
                     />
                   </div>
                 </div>
+                <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] leading-relaxed text-amber-800">
+                  提示：注册无需接收验证码；但<strong>「忘记密码」仅支持通过注册邮箱验证码找回</strong>，若未填写邮箱将无法自助找回密码。
+                </div>
+                {requireEmailVerification && (
+                  <div>
+                    <label className={LABEL_CLS}>邮箱验证码（6 位数字）</label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        required
+                        maxLength={6}
+                        value={emailCode}
+                        onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="请输入 6 位验证码"
+                        className={INPUT_CLS}
+                      />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={sendingCode || cooldownSec > 0 || !email.includes('@')}
+                        loading={sendingCode}
+                        onClick={() => void handleSendEmailCode('register')}
+                        className="shrink-0 whitespace-nowrap"
+                      >
+                        {cooldownSec > 0 ? `${cooldownSec}s 后重发` : '获取验证码'}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div>
+                  <label className={LABEL_CLS}>注册邮箱地址</label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="请输入您注册账号时填写的邮箱"
+                    className={INPUT_CLS}
+                  />
+                </div>
+                <div>
+                  <label className={LABEL_CLS}>邮箱验证码（6 位数字）</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      required
+                      maxLength={6}
+                      value={emailCode}
+                      onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="请输入 6 位验证码"
+                      className={INPUT_CLS}
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={sendingCode || cooldownSec > 0 || !email.includes('@')}
+                      loading={sendingCode}
+                      onClick={() => void handleSendEmailCode('reset_password')}
+                      className="shrink-0 whitespace-nowrap"
+                    >
+                      {cooldownSec > 0 ? `${cooldownSec}s 后重发` : '获取验证码'}
+                    </Button>
+                  </div>
+                </div>
               </>
             )}
 
             <div>
-              <label className={LABEL_CLS}>登录密码（至少 6 位）</label>
+              <div className="flex items-center justify-between">
+                <label className={LABEL_CLS}>
+                  {tab === 'reset' ? '设置新密码（至少 6 位）' : '登录密码（至少 6 位）'}
+                </label>
+                {tab === 'login' && emailEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('reset');
+                      if (account.includes('@')) setEmail(account.trim());
+                      setPassword('');
+                      setEmailCode('');
+                      setError('');
+                      setNotice('');
+                    }}
+                    className="mb-1 text-xs font-semibold text-brand-600 hover:underline"
+                  >
+                    忘记密码？
+                  </button>
+                )}
+              </div>
               <input
                 type="password"
                 required
                 minLength={6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="请输入密码"
+                placeholder={tab === 'reset' ? '请输入新密码' : '请输入密码'}
                 className={INPUT_CLS}
               />
             </div>
 
+            {notice && <Alert tone="success">{notice}</Alert>}
             {error && <Alert tone="error">{error}</Alert>}
 
             <Button
@@ -243,11 +424,13 @@ export const AuthPage: React.FC = () => {
               className="w-full"
               icon={!submitting ? <ArrowRight className="h-4 w-4" /> : undefined}
             >
-              {tab === 'login'
-                ? '立即登录'
-                : needsSetup
-                  ? '创建系统管理员账号'
-                  : '注册并登录'}
+              {tab === 'reset'
+                ? '确认重置密码'
+                : tab === 'login'
+                  ? '立即登录'
+                  : needsSetup
+                    ? '创建系统管理员账号'
+                    : '注册并登录'}
             </Button>
           </form>
         </div>

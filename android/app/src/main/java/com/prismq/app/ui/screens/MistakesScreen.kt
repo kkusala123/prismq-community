@@ -63,6 +63,7 @@ import com.prismq.app.ui.components.KsbCard
 import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.components.KsbSegmentedControl
 import com.prismq.app.ui.theme.KsbTheme
 import kotlinx.coroutines.launch
@@ -80,13 +81,14 @@ fun MistakesScreen(
     var items by remember { mutableStateOf<List<QuestionItem>>(emptyList()) }
     var removeThreshold by remember { mutableStateOf(3) }
     var loading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var editingNoteItem by remember { mutableStateOf<QuestionItem?>(null) }
     var editingNoteText by remember { mutableStateOf("") }
 
-    fun load() {
+    fun load(fromPull: Boolean = false) {
         scope.launch {
-            loading = true
+            if (fromPull) isRefreshing = true else loading = true
             errorMsg = null
             try {
                 val res = viewModel.api().listMistakes(
@@ -99,6 +101,7 @@ fun MistakesScreen(
                 errorMsg = ApiClient.parseError(e)
             } finally {
                 loading = false
+                isRefreshing = false
             }
         }
     }
@@ -194,26 +197,37 @@ fun MistakesScreen(
                 KsbBanner(text = errorMsg ?: "", isError = true)
             }
 
-            if (loading) {
+            if (loading && items.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     KsbLoadingView("正在加载记录...")
                 }
-            } else if (items.isEmpty()) {
-                val emptyTitle = when (activeTab) {
-                    "mistakes" -> "暂无错题记录"
-                    "favorites" -> "暂无收藏试题"
-                    else -> "暂无学习笔记"
-                }
-                KsbEmptyView(
-                    icon = Icons.Default.ErrorOutline,
-                    title = emptyTitle,
-                    subtitle = "刷题时的错题、收藏或笔记会在这里自动归集"
-                )
             } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp)
+                KsbPullRefreshBox(
+                    isRefreshing = isRefreshing,
+                    onRefresh = { load(fromPull = true) },
+                    modifier = Modifier.fillMaxSize()
                 ) {
+                    if (items.isEmpty()) {
+                        val emptyTitle = when (activeTab) {
+                            "mistakes" -> "暂无错题记录"
+                            "favorites" -> "暂无收藏试题"
+                            else -> "暂无学习笔记"
+                        }
+                        LazyColumn(modifier = Modifier.fillMaxSize()) {
+                            item {
+                                KsbEmptyView(
+                                    icon = Icons.Default.ErrorOutline,
+                                    title = emptyTitle,
+                                    subtitle = "刷题时的错题、收藏或笔记会在这里自动归集"
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 16.dp)
+                        ) {
                     items(items, key = { it.id }) { q ->
                         val rec = q.record
                         val isFav = rec?.isFavorited == true
@@ -378,6 +392,8 @@ fun MistakesScreen(
                                     }
                                 }
                             }
+                        }
+                    }
                         }
                     }
                 }

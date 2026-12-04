@@ -1,6 +1,7 @@
 import type { DbClient } from '../db/client.js';
 import { normalizeCodeInText } from '../../shared/codeFormatter.js';
 import { normalizeAndValidateDraft } from '../../shared/questionSchema.js';
+import { bumpBankContentVersion } from './bankShare.js';
 
 export interface InvalidImportItem {
   index: number;
@@ -133,7 +134,7 @@ export async function batchInsertQuestionsToBank(
       count += 1;
     }
 
-    await tx.query('UPDATE question_banks SET updated_at = NOW() WHERE id = $1', [bankId]);
+    await bumpBankContentVersion(tx, bankId, `批量导入了 ${count} 道题目`);
     return count;
   });
 

@@ -18,6 +18,7 @@ import com.prismq.app.MainActivity
 import com.prismq.app.R
 import com.prismq.app.data.local.AppPreferences
 import com.prismq.app.data.model.AppUpdateReleaseDto
+import com.prismq.app.data.model.ResourcePackInfoDto
 import com.prismq.app.data.remote.ApiClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -242,17 +243,20 @@ object AppUpdateManager {
     suspend fun observeUpdateStream(
         currentVersion: String,
         currentVersionCode: Int,
-        onUpdateReceived: (AppUpdateReleaseDto) -> Unit
+        getCurrentPackVersion: () -> Int = { 0 },
+        onUpdateReceived: (AppUpdateReleaseDto) -> Unit,
+        onResourcePackReceived: (ResourcePackInfoDto) -> Unit = {}
     ) {
         var backoffMs = 3_000L
         val encodedVersion = withContext(Dispatchers.IO) {
             URLEncoder.encode(currentVersion, "UTF-8")
         }
-        val streamUrl =
-            "${AppPreferences.FIXED_SERVER_URL.trimEnd('/')}/api/app-update/stream?currentVersion=$encodedVersion&currentVersionCode=$currentVersionCode"
 
         while (currentCoroutineContext().isActive) {
             try {
+                val packVer = getCurrentPackVersion().coerceAtLeast(0)
+                val streamUrl =
+                    "${AppPreferences.FIXED_SERVER_URL.trimEnd('/')}/api/app-update/stream?currentVersion=$encodedVersion&currentVersionCode=$currentVersionCode&currentPackVersion=$packVer"
                 withContext(Dispatchers.IO) {
                     val request = Request.Builder()
                         .url(streamUrl)
@@ -271,19 +275,31 @@ object AppUpdateManager {
                             val line = source.readUtf8Line() ?: break
                             when {
                                 line.isEmpty() -> {
-                                    if (eventName == "update" && dataBuilder.isNotEmpty()) {
+                                    if (dataBuilder.isNotEmpty()) {
                                         val payload = dataBuilder.toString().trim()
-                                        runCatching {
-                                            ApiClient.json.decodeFromString<AppUpdateReleaseDto>(payload)
-                                        }.onSuccess { dto ->
-                                            if (isNewerVersion(
-                                                    latestVersion = dto.versionName,
-                                                    latestCode = dto.versionCode,
-                                                    currentVersion = currentVersion,
-                                                    currentCode = currentVersionCode
-                                                )
-                                            ) {
-                                                onUpdateReceived(dto)
+                                        if (eventName == "update") {
+                                            runCatching {
+                                                ApiClient.json.decodeFromString<AppUpdateReleaseDto>(payload)
+                                            }.onSuccess { dto ->
+                                                if (isNewerVersion(
+                                                        latestVersion = dto.versionName,
+                                                        latestCode = dto.versionCode,
+                                                        currentVersion = currentVersion,
+                                                        currentCode = currentVersionCode
+                                                    )
+                                                ) {
+                                                    onUpdateReceived(dto)
+                                                }
+                                            }
+                                        } else if (eventName == "resource_pack") {
+                                            runCatching {
+                                                ApiClient.json.decodeFromString<ResourcePackInfoDto>(payload)
+                                            }.onSuccess { pack ->
+                                                if (pack.versionCode > getCurrentPackVersion() &&
+                                                    (pack.minAppVersionCode <= 0 || currentVersionCode >= pack.minAppVersionCode)
+                                                ) {
+                                                    onResourcePackReceived(pack)
+                                                }
                                             }
                                         }
                                     }

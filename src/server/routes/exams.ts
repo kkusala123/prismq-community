@@ -11,12 +11,24 @@ import {
   generateQrSvg,
   resolveShareOrigin,
 } from '../services/qrcode.js';
+import {
+  generateWechatUrlLink,
+  generateWechatWxaCodeDataUrl,
+  isWechatMiniProgramConfigured,
+} from '../services/wechat.js';
+import { sendExamResultNotification } from '../services/mailer.js';
+import { getEffectiveExamPresets } from '../services/resourcePack.js';
+import {
+  generatePrefixedShareCode,
+  shareCodeLookupCandidates,
+} from '../../shared/shareCode.js';
 import type {
   ActiveExamSessionItem,
   CheatEventItem,
   ExamAssemblyMeta,
   ExamAssemblyStrategy,
   ExamDeviceInfo,
+  ExamLeaderboardEntry,
   ExamQuestionSnapshot,
   ExamSubmissionItem,
   ExamSummary,
@@ -106,14 +118,216 @@ async function loadAccessibleExamPool(
   return { status: 200, pool: poolRows };
 }
 
-function generateShareCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = '';
-  const bytes = crypto.randomBytes(8);
-  for (let i = 0; i < 8; i += 1) {
-    out += chars[bytes[i] % chars.length];
+async function loadGlobalExamPool(
+  db: DbClient,
+  userId: string
+): Promise<{ status: number; error?: string; pool?: PoolQuestionRow[] }> {
+  const { rows: publicRows } = await db.query<PoolQuestionRow>(
+    `SELECT q.id, q.type, q.stem, q.options, q.answer, q.explanation,
+            q.difficulty, q.star_rating, c.title AS chapter_title, q.tags
+     FROM questions q
+     JOIN question_banks b ON b.id = q.bank_id
+     LEFT JOIN chapters c ON c.id = q.chapter_id
+     WHERE b.visibility = 'public'
+     ORDER BY q.sort_order ASC, q.created_at ASC
+     LIMIT 2000`
+  );
+  if (publicRows.length > 0) {
+    return { status: 200, pool: publicRows };
   }
-  return out;
+
+  // 若全站暂无公开题库，回退至当前用户可访问的自有/共享题库
+  const { rows: accessibleRows } = await db.query<PoolQuestionRow>(
+    `SELECT q.id, q.type, q.stem, q.options, q.answer, q.explanation,
+            q.difficulty, q.star_rating, c.title AS chapter_title, q.tags
+     FROM questions q
+     JOIN question_banks b ON b.id = q.bank_id
+     LEFT JOIN chapters c ON c.id = q.chapter_id
+     WHERE b.owner_id = $1
+        OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1)
+     ORDER BY q.sort_order ASC, q.created_at ASC
+     LIMIT 2000`,
+    [userId]
+  );
+  if (accessibleRows.length === 0) {
+    return { status: 400, error: '暂无可用于全服组卷的公开或自有题目，请先导入或公开题库' };
+  }
+  return { status: 200, pool: accessibleRows };
+}
+
+function generateShareCode(): string {
+  return generatePrefixedShareCode('EX', (n) => crypto.randomBytes(n));
+}
+
+async function insertAssembledExam(
+  db: DbClient,
+  opts: {
+    creatorId: string;
+    bankId: string | null;
+    title: string;
+    description: string;
+    examType: 'mock' | 'published' | 'global';
+    isGlobal: boolean;
+    presetKey: string;
+    pool: PoolQuestionRow[];
+    strategy: ExamAssemblyStrategy;
+    difficultyRatio?: { easy?: number; medium?: number; hard?: number };
+    minStarRating: number;
+    counts?: Partial<Record<QuestionType, number>>;
+    totalQuestions: number;
+    questionScores?: Partial<Record<QuestionType, unknown>>;
+    targetTotalScore: number;
+    passScorePercent: number;
+    durationMinutes: number;
+    shuffleQuestions: boolean;
+    shuffleOptions: boolean;
+    maxTabSwitches: number;
+    maxAttempts: number;
+    allowGuest: boolean;
+    accessPassword: string;
+    startsAt: Date | null;
+    endsAt: Date | null;
+    blockEmulator: boolean;
+    strictAntiCheat: boolean;
+    autoSubmitOnCheat: boolean;
+  }
+) {
+  const { picked, meta, warnings } = assembleExamQuestions(opts.pool, {
+    strategy: opts.strategy,
+    difficultyRatio: opts.difficultyRatio,
+    minStarRating: opts.minStarRating,
+    counts: opts.counts,
+    totalQuestions: opts.totalQuestions,
+  });
+
+  if (picked.length === 0) {
+    return {
+      errorStatus: 400,
+      error: warnings[0] || '按当前题型配比或星级门槛未能抽取到题目，请调整条件后重试',
+    };
+  }
+
+  const customScoreMap: Partial<Record<QuestionType, number>> = {};
+  if (opts.questionScores && typeof opts.questionScores === 'object') {
+    for (const t of ['single', 'multiple', 'boolean', 'fill', 'short'] as const) {
+      const val = Number(opts.questionScores[t]);
+      if (Number.isFinite(val) && val > 0) {
+        customScoreMap[t] = Number(Math.min(100, val).toFixed(1));
+      }
+    }
+  }
+  const usePerTypeScores = Object.keys(customScoreMap).length > 0;
+
+  const targetTotal = Math.max(10, Number(opts.targetTotalScore || 100));
+  const basePerQ = Math.floor((targetTotal / picked.length) * 10) / 10;
+  const remainder = Number((targetTotal - basePerQ * picked.length).toFixed(1));
+
+  const snapshot: ExamQuestionSnapshot[] = picked.map((q, idx) => {
+    const bonus = idx === picked.length - 1 ? remainder : 0;
+    const score = usePerTypeScores
+      ? customScoreMap[q.type] ?? 1
+      : Number((basePerQ + bonus).toFixed(1));
+    return {
+      questionId: q.id,
+      type: q.type,
+      stem: q.stem,
+      options: q.options || [],
+      answer: q.answer,
+      explanation: q.explanation || '',
+      difficulty: Number(q.difficulty ?? 2),
+      starRating: Number(q.star_rating ?? 0),
+      score,
+      chapterTitle: q.chapter_title || '',
+      tags: Array.isArray(q.tags) ? q.tags : [],
+    };
+  });
+
+  const typeBreakdown: Record<QuestionType, number> = {
+    single: 0,
+    multiple: 0,
+    boolean: 0,
+    fill: 0,
+    short: 0,
+  };
+  for (const item of snapshot) {
+    typeBreakdown[item.type] = (typeBreakdown[item.type] || 0) + 1;
+  }
+
+  const actualTotal = Number(snapshot.reduce((acc, q) => acc + q.score, 0).toFixed(1));
+  const passScore = Number(((actualTotal * opts.passScorePercent) / 100).toFixed(1));
+
+  let shareCode = generateShareCode();
+  for (let tries = 0; tries < 5; tries += 1) {
+    const { rows: dup } = await db.query('SELECT id FROM exams WHERE share_code = $1', [shareCode]);
+    if (dup.length === 0) break;
+    shareCode = generateShareCode();
+  }
+
+  const { rows: inserted } = await db.query<{ id: string }>(
+    `INSERT INTO exams (
+       creator_id, bank_id, title, description, exam_type, is_global, preset_key, share_code, access_password,
+       allow_guest, duration_minutes, starts_at, ends_at,
+       total_score, pass_score, shuffle_questions, shuffle_options,
+       max_tab_switches, max_attempts, block_emulator, strict_anti_cheat, auto_submit_on_cheat,
+       status, questions_snapshot, assembly_meta
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, $7, $8, $9,
+       $10, $11, $12, $13,
+       $14, $15, $16, $17,
+       $18, $19, $20, $21, $22,
+       'active', $23::jsonb, $24::jsonb
+     )
+     RETURNING id`,
+    [
+      opts.creatorId,
+      opts.bankId,
+      opts.title,
+      opts.description,
+      opts.examType,
+      opts.isGlobal,
+      opts.presetKey,
+      shareCode,
+      opts.accessPassword,
+      opts.allowGuest,
+      opts.durationMinutes,
+      opts.startsAt ? opts.startsAt.toISOString() : null,
+      opts.endsAt ? opts.endsAt.toISOString() : null,
+      actualTotal,
+      passScore,
+      opts.shuffleQuestions,
+      opts.shuffleOptions,
+      opts.maxTabSwitches,
+      opts.maxAttempts,
+      opts.blockEmulator,
+      opts.strictAntiCheat,
+      opts.autoSubmitOnCheat,
+      JSON.stringify(snapshot),
+      JSON.stringify(meta),
+    ]
+  );
+
+  return {
+    data: {
+      id: inserted[0].id,
+      title: opts.title,
+      examType: opts.examType,
+      isGlobal: opts.isGlobal,
+      presetKey: opts.presetKey,
+      shareCode,
+      durationMinutes: opts.durationMinutes,
+      totalScore: actualTotal,
+      passScore,
+      questionCount: snapshot.length,
+      typeBreakdown,
+      startsAt: opts.startsAt ? opts.startsAt.toISOString() : null,
+      endsAt: opts.endsAt ? opts.endsAt.toISOString() : null,
+      blockEmulator: opts.blockEmulator,
+      strictAntiCheat: opts.strictAntiCheat,
+      autoSubmitOnCheat: opts.autoSubmitOnCheat,
+      assemblyMeta: meta,
+      warnings,
+    },
+  };
 }
 
 function parseAssemblyMeta(raw: unknown): ExamAssemblyMeta | undefined {
@@ -458,22 +672,26 @@ export function createExamsRouter(db: DbClient): Router {
          FROM exams e
          LEFT JOIN question_banks b ON b.id = e.bank_id
          JOIN users u ON u.id = e.creator_id
-         WHERE e.creator_id = $1 OR (e.exam_type = 'published' AND e.status = 'active')
-         ORDER BY e.created_at DESC`,
+         WHERE e.creator_id = $1
+            OR ((e.is_global = TRUE OR e.exam_type IN ('published', 'global')) AND e.status = 'active')
+         ORDER BY e.is_global DESC, e.created_at DESC`,
         [userId]
       );
 
       const exams: ExamSummary[] = examRows.map((e) => {
         const snapshot = Array.isArray(e.questions_snapshot) ? e.questions_snapshot : [];
+        const isGlobal = Boolean(e.is_global) || e.exam_type === 'global';
         return {
           id: String(e.id),
           creatorId: String(e.creator_id),
           creatorName: String(e.creator_name || ''),
           bankId: e.bank_id ? String(e.bank_id) : null,
-          bankTitle: e.bank_title ? String(e.bank_title) : '',
+          bankTitle: e.bank_title ? String(e.bank_title) : isGlobal ? '全服公共题池' : '',
           title: String(e.title),
           description: String(e.description || ''),
-          examType: e.exam_type as 'mock' | 'published',
+          examType: isGlobal ? 'global' : (e.exam_type as 'mock' | 'published'),
+          isGlobal,
+          presetKey: String(e.preset_key || ''),
           shareCode: String(e.share_code),
           hasPassword: Boolean(String(e.access_password || '').trim()),
           allowGuest: Boolean(e.allow_guest),
@@ -524,23 +742,128 @@ export function createExamsRouter(db: DbClient): Router {
     }
   });
 
+  // 获取一键开考预设配置（优先同步资源包动态配置）
+  router.get('/presets', requireAuth, async (_req, res) => {
+    try {
+      const presets = await getEffectiveExamPresets(db);
+      res.json({ presets });
+    } catch (err) {
+      console.error('[exam presets]', err);
+      res.status(500).json({ error: '获取考试预设失败' });
+    }
+  });
+
+  // 真正「最多按一下」一键开考 / 发布全服考试（所有参数均有智能默认值）
+  router.post('/quick-create', requireAuth, async (req, res) => {
+    try {
+      const presets = await getEffectiveExamPresets(db);
+      const requestedPresetKey = String(req.body?.preset ?? 'global_standard').trim();
+      const preset =
+        presets.find((p) => p.key === requestedPresetKey) ||
+        presets[0];
+
+      const requestedBankId = String(req.body?.bankId ?? '').trim();
+      let resolvedBankId: string | null = null;
+      let resolvedBankTitle = '全服公共题池';
+      let poolRes: { status: number; error?: string; pool?: PoolQuestionRow[] };
+
+      if (requestedBankId && requestedBankId !== 'all') {
+        const { rows: bankMeta } = await db.query<{ title: string }>(
+          'SELECT title FROM question_banks WHERE id = $1 LIMIT 1',
+          [requestedBankId]
+        );
+        resolvedBankId = requestedBankId;
+        resolvedBankTitle = bankMeta[0]?.title || '';
+        poolRes = await loadAccessibleExamPool(
+          db,
+          requestedBankId,
+          req.user!.userId,
+          req.user!.role,
+          []
+        );
+      } else {
+        poolRes = await loadGlobalExamPool(db, req.user!.userId);
+      }
+
+      if (!poolRes.pool) {
+        res.status(poolRes.status).json({ error: poolRes.error || '加载题库失败' });
+        return;
+      }
+
+      const pool = poolRes.pool;
+      const now = new Date();
+      const dateLabel = `${now.getMonth() + 1}月${now.getDate()}日`;
+      const customTitle = String(req.body?.title ?? '').trim();
+      const autoTitle =
+        customTitle ||
+        (preset.examType === 'global'
+          ? `全服统考 · ${dateLabel} ${preset.label.replace(/^全服/, '')}`
+          : `${resolvedBankTitle ? resolvedBankTitle + ' · ' : ''}${dateLabel} 模拟考`);
+
+      const totalQuestions = Math.min(preset.totalQuestions, pool.length);
+      const isGlobal = preset.examType === 'global';
+      const result = await insertAssembledExam(db, {
+        creatorId: req.user!.userId,
+        bankId: resolvedBankId,
+        title: autoTitle,
+        description: `${preset.label}（${preset.subtitle}）一键组卷发布`,
+        examType: isGlobal ? 'global' : 'mock',
+        isGlobal,
+        presetKey: preset.key,
+        pool,
+        strategy: preset.strategy,
+        minStarRating: 0,
+        totalQuestions,
+        targetTotalScore: 100,
+        passScorePercent: preset.passScorePercent,
+        durationMinutes: preset.durationMinutes,
+        shuffleQuestions: true,
+        shuffleOptions: true,
+        maxTabSwitches: preset.maxTabSwitches,
+        maxAttempts: isGlobal ? 5 : 99,
+        allowGuest: true,
+        accessPassword: '',
+        startsAt: null,
+        endsAt: null,
+        blockEmulator: preset.blockEmulator,
+        strictAntiCheat: preset.strictAntiCheat,
+        autoSubmitOnCheat: isGlobal && preset.strictAntiCheat,
+      });
+
+      if ('errorStatus' in result) {
+        res.status(result.errorStatus ?? 400).json({ error: result.error || '一键开考失败' });
+        return;
+      }
+
+      res.status(201).json(result.data);
+    } catch (err) {
+      console.error('[quick create exam]', err);
+      res.status(500).json({ error: '一键创建考试失败' });
+    }
+  });
+
   // 无副作用动态组卷预演（返回题池统计与预计难度分布）
   router.post('/preview-assembly', requireAuth, async (req, res) => {
     try {
       const bankId = String(req.body?.bankId ?? '').trim();
       const chapterIds = Array.isArray(req.body?.chapterIds) ? req.body.chapterIds.map(String) : [];
-      if (!bankId) {
+      const isGlobalMode = Boolean(req.body?.isGlobal) || req.body?.examType === 'global';
+
+      let poolRes: { status: number; error?: string; pool?: PoolQuestionRow[] };
+      if ((!bankId || bankId === 'all') && isGlobalMode) {
+        poolRes = await loadGlobalExamPool(db, req.user!.userId);
+      } else if (!bankId || bankId === 'all') {
         res.status(400).json({ error: '请先选择来源题库' });
         return;
+      } else {
+        poolRes = await loadAccessibleExamPool(
+          db,
+          bankId,
+          req.user!.userId,
+          req.user!.role,
+          chapterIds
+        );
       }
-
-      const poolRes = await loadAccessibleExamPool(
-        db,
-        bankId,
-        req.user!.userId,
-        req.user!.role,
-        chapterIds
-      );
       if (!poolRes.pool) {
         res.status(poolRes.status).json({ error: poolRes.error || '加载题库失败' });
         return;
@@ -612,10 +935,16 @@ export function createExamsRouter(db: DbClient): Router {
 
   router.post('/', requireAuth, async (req, res) => {
     try {
-      const bankId = String(req.body?.bankId ?? '').trim();
+      const bankIdRaw = String(req.body?.bankId ?? '').trim();
       const title = String(req.body?.title ?? '').trim();
       const description = String(req.body?.description ?? '').trim();
-      const examType = req.body?.examType === 'published' ? 'published' : 'mock';
+      const rawType = String(req.body?.examType ?? 'mock').trim();
+      const isGlobal = Boolean(req.body?.isGlobal) || rawType === 'global';
+      const examType: 'mock' | 'published' | 'global' = isGlobal
+        ? 'global'
+        : rawType === 'published'
+          ? 'published'
+          : 'mock';
       const isMock = examType === 'mock';
       const durationMinutes = Math.min(600, Math.max(1, Number(req.body?.durationMinutes ?? 60) || 60));
       const passPercent = Math.min(100, Math.max(1, Number(req.body?.passScorePercent ?? 60) || 60));
@@ -644,7 +973,7 @@ export function createExamsRouter(db: DbClient): Router {
       const endsAt = parseIsoOrNull(req.body?.endsAt);
       const chapterIds = Array.isArray(req.body?.chapterIds) ? req.body.chapterIds.map(String) : [];
 
-      if (!bankId || !title) {
+      if (!title || (!isGlobal && (!bankIdRaw || bankIdRaw === 'all'))) {
         res.status(400).json({ error: '请选择来源题库并填写考试标题' });
         return;
       }
@@ -653,13 +982,16 @@ export function createExamsRouter(db: DbClient): Router {
         return;
       }
 
-      const poolRes = await loadAccessibleExamPool(
-        db,
-        bankId,
-        req.user!.userId,
-        req.user!.role,
-        chapterIds
-      );
+      const useGlobalPool = isGlobal && (!bankIdRaw || bankIdRaw === 'all');
+      const poolRes = useGlobalPool
+        ? await loadGlobalExamPool(db, req.user!.userId)
+        : await loadAccessibleExamPool(
+            db,
+            bankIdRaw,
+            req.user!.userId,
+            req.user!.role,
+            chapterIds
+          );
       if (!poolRes.pool) {
         res.status(poolRes.status).json({ error: poolRes.error || '加载来源题库失败' });
         return;
@@ -672,136 +1004,46 @@ export function createExamsRouter(db: DbClient): Router {
         | { easy?: number; medium?: number; hard?: number }
         | undefined;
       const totalQuestions = Number(req.body?.totalQuestions ?? 20) || 20;
+      const rawScores = req.body?.questionScores as Partial<Record<QuestionType, unknown>> | undefined;
+      const targetTotalScore = Math.max(10, Number(req.body?.totalScore ?? 100) || 100);
 
-      const { picked, meta, warnings } = assembleExamQuestions(poolRes.pool, {
+      const created = await insertAssembledExam(db, {
+        creatorId: req.user!.userId,
+        bankId: useGlobalPool ? null : bankIdRaw,
+        title,
+        description,
+        examType,
+        isGlobal,
+        presetKey: String(req.body?.presetKey ?? '').trim(),
+        pool: poolRes.pool,
         strategy,
         difficultyRatio,
         minStarRating,
         counts,
         totalQuestions,
-      });
-
-      if (picked.length === 0) {
-        res.status(400).json({
-          error: warnings[0] || '按当前题型配比或星级门槛未能抽取到题目，请调整条件后重试',
-        });
-        return;
-      }
-
-      const rawScores = req.body?.questionScores as Partial<Record<QuestionType, unknown>> | undefined;
-      const customScoreMap: Partial<Record<QuestionType, number>> = {};
-      if (rawScores && typeof rawScores === 'object') {
-        for (const t of ['single', 'multiple', 'boolean', 'fill', 'short'] as const) {
-          const val = Number(rawScores[t]);
-          if (Number.isFinite(val) && val > 0) {
-            customScoreMap[t] = Number(Math.min(100, val).toFixed(1));
-          }
-        }
-      }
-      const usePerTypeScores = Object.keys(customScoreMap).length > 0;
-
-      const targetTotal = Math.max(10, Number(req.body?.totalScore ?? 100) || 100);
-      const basePerQ = Math.floor((targetTotal / picked.length) * 10) / 10;
-      const remainder = Number((targetTotal - basePerQ * picked.length).toFixed(1));
-
-      const snapshot: ExamQuestionSnapshot[] = picked.map((q, idx) => {
-        const bonus = idx === picked.length - 1 ? remainder : 0;
-        const score = usePerTypeScores
-          ? customScoreMap[q.type] ?? 1
-          : Number((basePerQ + bonus).toFixed(1));
-        return {
-          questionId: q.id,
-          type: q.type,
-          stem: q.stem,
-          options: q.options || [],
-          answer: q.answer,
-          explanation: q.explanation || '',
-          difficulty: Number(q.difficulty ?? 2),
-          starRating: Number(q.star_rating ?? 0),
-          score,
-          chapterTitle: q.chapter_title || '',
-          tags: Array.isArray(q.tags) ? q.tags : [],
-        };
-      });
-
-      const typeBreakdown: Record<QuestionType, number> = {
-        single: 0,
-        multiple: 0,
-        boolean: 0,
-        fill: 0,
-        short: 0,
-      };
-      for (const item of snapshot) {
-        typeBreakdown[item.type] = (typeBreakdown[item.type] || 0) + 1;
-      }
-
-      const actualTotal = Number(snapshot.reduce((acc, q) => acc + q.score, 0).toFixed(1));
-      const passScore = Number(((actualTotal * passPercent) / 100).toFixed(1));
-
-      let shareCode = generateShareCode();
-      for (let tries = 0; tries < 5; tries += 1) {
-        const { rows: dup } = await db.query('SELECT id FROM exams WHERE share_code = $1', [shareCode]);
-        if (dup.length === 0) break;
-        shareCode = generateShareCode();
-      }
-
-      const { rows: inserted } = await db.query<{ id: string }>(
-        `INSERT INTO exams (
-           creator_id, bank_id, title, description, exam_type, share_code, access_password,
-           allow_guest, duration_minutes, starts_at, ends_at,
-           total_score, pass_score, shuffle_questions, shuffle_options,
-           max_tab_switches, max_attempts, block_emulator, strict_anti_cheat, auto_submit_on_cheat,
-           status, questions_snapshot, assembly_meta
-         ) VALUES (
-           $1, $2, $3, $4, $5, $6, $7,
-           $8, $9, $10, $11,
-           $12, $13, $14, $15,
-           $16, $17, $18, $19, $20,
-           'active', $21::jsonb, $22::jsonb
-         )
-         RETURNING id`,
-        [
-          req.user!.userId,
-          bankId,
-          title,
-          description,
-          examType,
-          shareCode,
-          accessPassword,
-          allowGuest,
-          durationMinutes,
-          startsAt ? startsAt.toISOString() : null,
-          endsAt ? endsAt.toISOString() : null,
-          actualTotal,
-          passScore,
-          shuffleQuestions,
-          shuffleOptions,
-          maxTabSwitches,
-          maxAttempts,
-          blockEmulator,
-          strictAntiCheat,
-          autoSubmitOnCheat,
-          JSON.stringify(snapshot),
-          JSON.stringify(meta),
-        ]
-      );
-
-      res.status(201).json({
-        id: inserted[0].id,
-        examType,
-        shareCode,
-        totalScore: actualTotal,
-        passScore,
-        questionCount: snapshot.length,
-        typeBreakdown,
-        startsAt: startsAt ? startsAt.toISOString() : null,
-        endsAt: endsAt ? endsAt.toISOString() : null,
+        questionScores: rawScores,
+        targetTotalScore,
+        passScorePercent: passPercent,
+        durationMinutes,
+        shuffleQuestions,
+        shuffleOptions,
+        maxTabSwitches,
+        maxAttempts,
+        allowGuest,
+        accessPassword,
+        startsAt,
+        endsAt,
         blockEmulator,
         strictAntiCheat,
         autoSubmitOnCheat,
-        assemblyMeta: meta,
-        warnings,
       });
+
+      if ('errorStatus' in created) {
+        res.status(created.errorStatus ?? 400).json({ error: created.error });
+        return;
+      }
+
+      res.status(201).json(created.data);
     } catch (err) {
       console.error('[create exam]', err);
       res.status(500).json({ error: '创建考试失败' });
@@ -918,6 +1160,10 @@ export function createExamsRouter(db: DbClient): Router {
         );
 
         let terminatedCount = 0;
+        const notifyQueue: Array<{
+          userId: string;
+          submission: ExamSubmissionItem;
+        }> = [];
         for (const sess of activeSessions) {
           const startedAt = parseIsoOrNull(sess.started_at) || new Date();
           const durationSeconds = Math.max(
@@ -930,7 +1176,7 @@ export function createExamsRouter(db: DbClient): Router {
           const tabSwitchCount = Number(sess.tab_switch_count ?? 0);
           const riskFlags = deriveRiskFlags(deviceInfo, cheatEvents, tabSwitchCount, sess.risk_flags);
 
-          await gradeAndInsertSubmission(tx, exam, {
+          const sub = await gradeAndInsertSubmission(tx, exam, {
             userId: sess.user_id ? String(sess.user_id) : null,
             participantName: String(sess.participant_name || '考生'),
             participantIdentifier: String(sess.participant_identifier || ''),
@@ -944,14 +1190,28 @@ export function createExamsRouter(db: DbClient): Router {
             terminatedByCreator: true,
             sessionId: String(sess.id),
           });
+          if (sub.userId) {
+            notifyQueue.push({ userId: sub.userId, submission: sub });
+          }
           terminatedCount += 1;
         }
 
         return {
           endedAt: new Date(String(updatedExam[0].ended_at)).toISOString(),
           terminatedCount,
+          notifyQueue,
         };
       });
+
+      for (const item of result.notifyQueue) {
+        void sendExamResultNotification(db, {
+          userId: item.userId,
+          submission: item.submission,
+          examTitle: String(exam.title || item.submission.examTitle || ''),
+          examType: String(exam.exam_type || 'published'),
+          terminatedByCreator: true,
+        });
+      }
 
       res.json({
         ok: true,
@@ -1047,8 +1307,10 @@ export function createExamsRouter(db: DbClient): Router {
 
       const cfg = getAppConfig();
       const origin = resolveShareOrigin(req, cfg);
-      const shareUrl = `${origin}/exam/join/${exam.share_code}`;
-      const miniProgramPath = `/pages/exam-take/exam-take?shareCode=${exam.share_code}`;
+      const encodedCode = encodeURIComponent(exam.share_code);
+      const shareUrl = `${origin}/s/${encodedCode}`;
+      const wxacodeUrl = `${origin}/api/share/${encodedCode}/wxacode.png`;
+      const miniProgramPath = `/pages/share-entry/share-entry?code=${encodedCode}`;
       const format = String(req.query.format || 'json').trim().toLowerCase();
 
       if (format === 'png') {
@@ -1066,7 +1328,18 @@ export function createExamsRouter(db: DbClient): Router {
         return;
       }
 
-      const qrDataUrl = await generateQrDataUrl(shareUrl, 420);
+      const [qrDataUrl, wxacodeDataUrl, wxaUrlLink] = await Promise.all([
+        generateQrDataUrl(shareUrl, 420),
+        generateWechatWxaCodeDataUrl({
+          scene: exam.share_code,
+          page: 'pages/share-entry/share-entry',
+          width: 440,
+        }),
+        generateWechatUrlLink({
+          path: 'pages/exam-take/exam-take',
+          query: `shareCode=${exam.share_code}`,
+        }),
+      ]);
       res.json({
         examId: exam.id,
         title: exam.title,
@@ -1075,7 +1348,11 @@ export function createExamsRouter(db: DbClient): Router {
         durationMinutes: Number(exam.duration_minutes ?? 60),
         shareUrl,
         miniProgramPath,
+        wxaUrlLink,
         qrDataUrl,
+        wxacodeUrl,
+        wxacodeDataUrl,
+        wxacodeAvailable: Boolean(wxacodeDataUrl) || isWechatMiniProgramConfigured(cfg),
       });
     } catch (err) {
       console.error('[exam qrcode]', err);
@@ -1086,15 +1363,19 @@ export function createExamsRouter(db: DbClient): Router {
   // 考生端拉取脱敏试卷（严禁返回 answer 与 explanation）
   router.get('/join/:shareCode', optionalAuth, async (req, res) => {
     try {
-      const shareCode = String(req.params.shareCode || '').trim().toUpperCase();
+      const cands = shareCodeLookupCandidates(String(req.params.shareCode || ''));
       const providedPwd = String(req.query.password || '').trim();
+      if (cands.length === 0) {
+        res.status(404).json({ error: '未找到该分享码对应的考试' });
+        return;
+      }
 
       const { rows } = await db.query<Record<string, unknown>>(
         `SELECT e.*, u.nickname AS creator_name
          FROM exams e
          JOIN users u ON u.id = e.creator_id
-         WHERE e.share_code = $1`,
-        [shareCode]
+         WHERE UPPER(e.share_code) IN ($1, $2)`,
+        [cands[0], cands[1] || cands[0]]
       );
       if (rows.length === 0) {
         res.status(404).json({ error: '未找到该分享码对应的考试' });
@@ -1189,10 +1470,14 @@ export function createExamsRouter(db: DbClient): Router {
   // 考生正式开考：校验时间窗口与虚拟机/模拟器风控，创建实时监考会话
   router.post('/join/:shareCode/start', optionalAuth, async (req, res) => {
     try {
-      const shareCode = String(req.params.shareCode || '').trim().toUpperCase();
+      const cands = shareCodeLookupCandidates(String(req.params.shareCode || ''));
+      if (cands.length === 0) {
+        res.status(404).json({ error: '考试不存在' });
+        return;
+      }
       const { rows } = await db.query<Record<string, unknown>>(
-        'SELECT * FROM exams WHERE share_code = $1',
-        [shareCode]
+        'SELECT * FROM exams WHERE UPPER(share_code) IN ($1, $2)',
+        [cands[0], cands[1] || cands[0]]
       );
       if (rows.length === 0) {
         res.status(404).json({ error: '考试不存在' });
@@ -1311,16 +1596,20 @@ export function createExamsRouter(db: DbClient): Router {
   // 考生实时心跳：同步作答草稿与风控告警，同时检测发起者是否已主动终结考试
   router.post('/join/:shareCode/heartbeat', optionalAuth, async (req, res) => {
     try {
-      const shareCode = String(req.params.shareCode || '').trim().toUpperCase();
+      const cands = shareCodeLookupCandidates(String(req.params.shareCode || ''));
       const sessionId = String(req.body?.sessionId ?? '').trim();
       if (!sessionId) {
         res.status(400).json({ error: '缺少监考会话 ID' });
         return;
       }
+      if (cands.length === 0) {
+        res.status(404).json({ error: '考试不存在' });
+        return;
+      }
 
       const { rows: examRows } = await db.query<Record<string, unknown>>(
-        'SELECT * FROM exams WHERE share_code = $1',
-        [shareCode]
+        'SELECT * FROM exams WHERE UPPER(share_code) IN ($1, $2)',
+        [cands[0], cands[1] || cands[0]]
       );
       if (examRows.length === 0) {
         res.status(404).json({ error: '考试不存在' });
@@ -1450,12 +1739,16 @@ export function createExamsRouter(db: DbClient): Router {
 
   router.post('/join/:shareCode/submit', optionalAuth, async (req, res) => {
     try {
-      const shareCode = String(req.params.shareCode || '').trim().toUpperCase();
+      const cands = shareCodeLookupCandidates(String(req.params.shareCode || ''));
       const sessionId = req.body?.sessionId ? String(req.body.sessionId).trim() : null;
+      if (cands.length === 0) {
+        res.status(404).json({ error: '考试不存在' });
+        return;
+      }
 
       const { rows } = await db.query<Record<string, unknown>>(
-        'SELECT * FROM exams WHERE share_code = $1',
-        [shareCode]
+        'SELECT * FROM exams WHERE UPPER(share_code) IN ($1, $2)',
+        [cands[0], cands[1] || cands[0]]
       );
       if (rows.length === 0) {
         res.status(404).json({ error: '考试不存在' });
@@ -1568,6 +1861,16 @@ export function createExamsRouter(db: DbClient): Router {
         })
       );
 
+      if (submission.userId) {
+        void sendExamResultNotification(db, {
+          userId: submission.userId,
+          submission,
+          examTitle: String(exam.title || submission.examTitle || ''),
+          examType: String(exam.exam_type || 'published'),
+          terminatedByCreator: false,
+        });
+      }
+
       res.status(201).json({ submission });
     } catch (err) {
       console.error('[submit exam]', err);
@@ -1601,6 +1904,97 @@ export function createExamsRouter(db: DbClient): Router {
     } catch (err) {
       console.error('[get submission]', err);
       res.status(500).json({ error: '获取成绩报告失败' });
+    }
+  });
+
+  // 全服考试公开排行榜（按最高分优先、用时更短优先、每人取最高一次记录）
+  router.get('/:id/leaderboard', requireAuth, async (req, res) => {
+    try {
+      const { rows: examRows } = await db.query<Record<string, unknown>>(
+        'SELECT id, title, creator_id, exam_type, is_global, total_score, pass_score FROM exams WHERE id = $1',
+        [req.params.id]
+      );
+      if (examRows.length === 0) {
+        res.status(404).json({ error: '考试不存在' });
+        return;
+      }
+      const exam = examRows[0];
+      const isGlobal = Boolean(exam.is_global) || exam.exam_type === 'global';
+      if (
+        !isGlobal &&
+        exam.creator_id !== req.user!.userId &&
+        req.user!.role !== 'admin'
+      ) {
+        res.status(403).json({ error: '非全服考试仅发起者或管理员可查看排行' });
+        return;
+      }
+
+      const { rows: subRows } = await db.query<Record<string, unknown>>(
+        `SELECT user_id, participant_name, participant_identifier, score, accuracy,
+                correct_count, total_questions, duration_seconds, is_passed, submitted_at
+         FROM exam_submissions
+         WHERE exam_id = $1
+         ORDER BY score DESC, duration_seconds ASC, submitted_at ASC`,
+        [exam.id]
+      );
+
+      const seenParticipants = new Set<string>();
+      const entries: ExamLeaderboardEntry[] = [];
+      let myRank: number | null = null;
+
+      for (const row of subRows) {
+        const uid = row.user_id ? String(row.user_id) : null;
+        const pName = String(row.participant_name || '考生');
+        const pId = String(row.participant_identifier || '');
+        const dedupeKey = uid ? `u:${uid}` : `g:${pName}::${pId}`;
+        if (seenParticipants.has(dedupeKey)) continue;
+        seenParticipants.add(dedupeKey);
+
+        const rank = entries.length + 1;
+        const isMe = uid !== null && uid === req.user!.userId;
+        if (isMe && myRank === null) myRank = rank;
+
+        const totalQ = Number(row.total_questions ?? 0);
+        const correctCnt = Number(row.correct_count ?? 0);
+        const rawAcc = Number(row.accuracy ?? 0);
+        const accuracy =
+          rawAcc > 0
+            ? rawAcc
+            : totalQ > 0
+              ? Number(((correctCnt / totalQ) * 100).toFixed(1))
+              : 0;
+
+        if (entries.length < 100) {
+          entries.push({
+            rank,
+            userId: uid,
+            participantName: pName,
+            score: Number(row.score ?? 0),
+            totalScore: Number(exam.total_score ?? 100),
+            accuracy,
+            correctCount: correctCnt,
+            totalQuestions: totalQ,
+            durationSeconds: Number(row.duration_seconds ?? 0),
+            isPassed: Boolean(row.is_passed),
+            submittedAt: new Date(String(row.submitted_at)).toISOString(),
+            isMe,
+          });
+        }
+      }
+
+      res.json({
+        examId: String(exam.id),
+        examTitle: String(exam.title),
+        isGlobal,
+        totalScore: Number(exam.total_score ?? 100),
+        passScore: Number(exam.pass_score ?? 60),
+        totalParticipants: seenParticipants.size,
+        myRank,
+        entries,
+      });
+    } catch (err) {
+      console.error('[exam leaderboard]', err);
+      res.status(500).json({ error: '获取全服排行榜失败' });
     }
   });
 

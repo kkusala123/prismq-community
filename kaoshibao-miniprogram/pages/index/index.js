@@ -127,35 +127,39 @@ Page({
     },
 
     joinExam() {
-        const code = String(this.data.joinCode || '').trim().toUpperCase();
+        const code = util.extractShareCode(this.data.joinCode);
         if (!code) {
-            wx.showToast({ title: '请输入 8 位考场分享码', icon: 'none' });
+            wx.showToast({ title: '请输入分享码或粘贴分享文案', icon: 'none' });
             return;
         }
 
-        wx.showLoading({ title: '查找考场' });
+        wx.showLoading({ title: '正在识别分享' });
         service
-            .fetchExams()
-            .then((data) => {
+            .resolveShareTarget(code)
+            .then((res) => {
                 wx.hideLoading();
-                const list = (data && data.exams) || [];
-                const hit = list.filter(function (e) {
-                    return String(e.shareCode || '').toUpperCase() === code;
-                })[0];
-
-                if (hit) {
+                const finalCode = encodeURIComponent((res && res.code) || code);
+                if (res && res.kind === 'bank') {
                     wx.navigateTo({
-                        url: '/pages/exam-take/exam-take?examId=' + hit.id + '&shareCode=' + hit.shareCode,
+                        url: '/pages/bank-share/bank-share?code=' + finalCode,
                     });
-                    return;
+                } else {
+                    wx.navigateTo({
+                        url: '/pages/exam-take/exam-take?shareCode=' + finalCode,
+                    });
                 }
-                wx.navigateTo({
-                    url: '/pages/exam-take/exam-take?shareCode=' + encodeURIComponent(code),
-                });
             })
-            .catch((err) => {
+            .catch(() => {
                 wx.hideLoading();
-                wx.showToast({ title: (err && err.message) || '查找失败', icon: 'none' });
+                if (code.indexOf('BK-') === 0) {
+                    wx.navigateTo({
+                        url: '/pages/bank-share/bank-share?code=' + encodeURIComponent(code),
+                    });
+                } else {
+                    wx.navigateTo({
+                        url: '/pages/exam-take/exam-take?shareCode=' + encodeURIComponent(code),
+                    });
+                }
             });
     },
 

@@ -1,6 +1,7 @@
 package com.prismq.app.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -11,17 +12,26 @@ import androidx.lifecycle.viewModelScope
 import com.prismq.app.BuildConfig
 import com.prismq.app.data.local.AppPreferences
 import com.prismq.app.data.model.AppUpdateReleaseDto
+import com.prismq.app.data.model.ExamQuickPresetDto
 import com.prismq.app.data.model.HeartbeatRequest
 import com.prismq.app.data.model.LoginRequest
 import com.prismq.app.data.model.PublicUser
 import com.prismq.app.data.model.RegisterRequest
+import com.prismq.app.data.model.ResourcePackConfigDto
+import com.prismq.app.data.model.ResourcePackInfoDto
+import com.prismq.app.data.model.ResourcePackNoticeBannerDto
+import com.prismq.app.data.model.SharedBankUpdateItem
 import com.prismq.app.data.remote.ApiClient
 import com.prismq.app.data.remote.KaoshibaoApi
 import com.prismq.app.util.ApkInstallResult
 import com.prismq.app.util.AppUpdateManager
+import com.prismq.app.util.ResourcePackManager
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import retrofit2.HttpException
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 data class PracticeLaunchParams(
@@ -94,8 +104,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var downloadedApkFile by mutableStateOf<File?>(null)
         private set
     private var dismissedVersionTag: String = ""
+
+    // 资源包热更新（免重装 APK 防风控）
+    var activePackVersionCode by mutableIntStateOf(0)
+        private set
+    var activePackVersionName by mutableStateOf("")
+        private set
+    var activeResourceConfig by mutableStateOf<ResourcePackConfigDto>(ResourcePackManager.builtinConfig())
+        private set
+    var availableResourcePack by mutableStateOf<ResourcePackInfoDto?>(null)
+        private set
+    var isCheckingResourcePack by mutableStateOf(false)
+        private set
+    var isApplyingResourcePack by mutableStateOf(false)
+        private set
+    var resourcePackProgress by mutableFloatStateOf(0f)
+        private set
+    var resourcePackStatusMessage by mutableStateOf<String?>(null)
+        private set
+    private var dismissedNoticeBannerId by mutableStateOf("")
     var practiceLaunchParams by mutableStateOf(PracticeLaunchParams())
         private set
+    var pendingShareCode by mutableStateOf<String?>(null)
+        private set
+    var sharedBankUpdates by mutableStateOf<List<SharedBankUpdateItem>>(emptyList())
+        private set
+    var sharedBankUpdatesDialogVisible by mutableStateOf(false)
+        private set
+    private var lastPromptedUpdateSignature: String = ""
+    private var lastActivityElapsedMs: Long = SystemClock.elapsedRealtime()
+    private val bufferedUsageBuckets = mutableMapOf("general" to 0, "practice" to 0, "exam" to 0)
+
+    fun enqueuePendingShareCode(raw: String?) {
+        val code = com.prismq.app.util.ShareCodeParser.extractCode(raw.orEmpty())
+        if (code.isNotEmpty()) {
+            pendingShareCode = code
+        }
+    }
+
+    fun clearPendingShareCode() {
+        pendingShareCode = null
+    }
 
     fun setPracticeLaunchParams(
         bankId: String,
@@ -120,6 +169,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            val (packVer, packName) = prefs.readResourcePackState()
+            activePackVersionCode = packVer
+            activePackVersionName = packName
+            activeResourceConfig = ResourcePackManager.loadActiveConfig(getApplication(), packVer)
+            dismissedNoticeBannerId = prefs.readDismissedNoticeId()
+
             val (token, storedUserId) = prefs.readSession()
             if (storedUserId.isNotBlank()) {
                 val cached = prefs.readUserPrefs(storedUserId)
@@ -141,13 +196,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             isInitializing = false
             checkAppUpdate(manual = false)
-        }
-        viewModelScope.launch {
-            AppUpdateManager.observeUpdateStream(
-                currentVersion = BuildConfig.VERSION_NAME,
-                currentVersionCode = BuildConfig.VERSION_CODE
-            ) { release ->
-                onUpdateDiscovered(release, fromPush = true)
+            checkResourcePackUpdate(manual = false)
+            viewModelScope.launch {
+                AppUpdateManager.observeUpdateStream(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    getCurrentPackVersion = { activePackVersionCode },
+                    onUpdateReceived = { release ->
+                        onUpdateDiscovered(release, fromPush = true)
+                    },
+                    onResourcePackReceived = { pack ->
+                        onResourcePackDiscovered(pack)
+                    }
+                )
             }
         }
     }
@@ -190,7 +251,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateDialogVisible = false
     }
 
-    fun checkAppUpdate(manual: Boolean, onResult: ((String) -> Unit)? = null) {
+    fun checkAppUpdate(
+        manual: Boolean,
+        onResult: ((String) -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ) {
         if (isCheckingUpdate) return
         viewModelScope.launch {
             isCheckingUpdate = true
@@ -200,16 +265,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     currentVersionCode = BuildConfig.VERSION_CODE
                 )
                 val latest = res.latest
-                if (res.hasUpdate && latest != null) {
+                val hasNewer = res.hasUpdate && latest != null && AppUpdateManager.isNewerVersion(
+                    latestVersion = latest.versionName,
+                    latestCode = latest.versionCode,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    currentCode = BuildConfig.VERSION_CODE
+                )
+                if (hasNewer && latest != null) {
                     dismissedVersionTag = ""
                     onUpdateDiscovered(latest, fromPush = false)
                     onResult?.invoke("发现新版本 v${AppUpdateManager.normalizeVersion(latest.versionName)}")
-                } else if (manual) {
-                    onResult?.invoke("当前已是最新版本 (v${BuildConfig.VERSION_NAME})")
+                } else {
+                    availableUpdate = null
+                    if (manual) {
+                        onResult?.invoke("当前已是最新版本 (v${BuildConfig.VERSION_NAME})")
+                    }
                 }
             } catch (e: Exception) {
                 if (manual) {
-                    onResult?.invoke(ApiClient.parseError(e))
+                    val errText = ApiClient.parseError(e)
+                    if (onError != null) {
+                        onError.invoke(errText)
+                    } else {
+                        onResult?.invoke(errText)
+                    }
                 }
             } finally {
                 isCheckingUpdate = false
@@ -284,6 +363,128 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun effectiveExamPresets(): List<ExamQuickPresetDto> {
+        val list = activeResourceConfig.examPresets
+        return list.ifEmpty { ResourcePackManager.BUILTIN_EXAM_PRESETS }
+    }
+
+    fun activeNoticeBanner(): ResourcePackNoticeBannerDto? {
+        val banner = activeResourceConfig.noticeBanner ?: return null
+        if (!banner.enabled) return null
+        if (banner.id.isNotBlank() && banner.id == dismissedNoticeBannerId) return null
+        if (banner.title.isBlank() && banner.message.isBlank()) return null
+        return banner
+    }
+
+    fun dismissNoticeBanner(id: String) {
+        dismissedNoticeBannerId = id
+        viewModelScope.launch {
+            prefs.saveDismissedNoticeId(id)
+        }
+    }
+
+    private fun onResourcePackDiscovered(pack: ResourcePackInfoDto) {
+        if (pack.versionCode <= activePackVersionCode) return
+        if (pack.minAppVersionCode > 0 && BuildConfig.VERSION_CODE < pack.minAppVersionCode) return
+        availableResourcePack = pack
+        if (pack.silentUpdate && !isApplyingResourcePack) {
+            applyAvailableResourcePack(silent = true)
+        }
+    }
+
+    fun checkResourcePackUpdate(
+        manual: Boolean,
+        onResult: ((String) -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ) {
+        if (isCheckingResourcePack) return
+        viewModelScope.launch {
+            isCheckingResourcePack = true
+            try {
+                val res = api().getLatestResourcePack(
+                    currentPackVersion = activePackVersionCode,
+                    appVersionCode = BuildConfig.VERSION_CODE
+                )
+                val latest = res.latest
+                if (res.hasUpdate && latest != null && latest.versionCode > activePackVersionCode) {
+                    availableResourcePack = latest
+                    if (latest.silentUpdate && !isApplyingResourcePack) {
+                        applyAvailableResourcePack(
+                            silent = true,
+                            onResult = onResult,
+                            onError = onError
+                        )
+                    } else if (manual) {
+                        onResult?.invoke("发现新资源包 #${latest.versionCode} (v${latest.versionName})，可一键热更生效")
+                    }
+                } else {
+                    availableResourcePack = null
+                    if (manual) {
+                        val verText = if (activePackVersionCode > 0) "#$activePackVersionCode" else "内置默认"
+                        onResult?.invoke("资源包已是最新（当前 $verText）")
+                    }
+                }
+            } catch (e: Exception) {
+                if (manual) {
+                    val errText = ApiClient.parseError(e)
+                    onError?.invoke(errText) ?: onResult?.invoke(errText)
+                }
+            } finally {
+                isCheckingResourcePack = false
+            }
+        }
+    }
+
+    fun applyAvailableResourcePack(
+        silent: Boolean = false,
+        onResult: ((String) -> Unit)? = null,
+        onError: ((String) -> Unit)? = null
+    ) {
+        val pack = availableResourcePack ?: return
+        if (isApplyingResourcePack) return
+        viewModelScope.launch {
+            isApplyingResourcePack = true
+            resourcePackProgress = 0f
+            if (!silent) {
+                resourcePackStatusMessage = "正在下载并校验资源热更新包..."
+            }
+            try {
+                val config = ResourcePackManager.downloadAndApplyPack(
+                    context = getApplication(),
+                    pack = pack,
+                    onProgress = { p -> resourcePackProgress = p }
+                )
+                prefs.saveResourcePackState(pack.versionCode, pack.versionName, pack.sha256)
+                activePackVersionCode = pack.versionCode
+                activePackVersionName = pack.versionName
+                activeResourceConfig = config
+                availableResourcePack = null
+                val msg = "资源包 #${pack.versionCode} 已热更新生效（免重装 APK）"
+                resourcePackStatusMessage = if (silent) null else msg
+                onResult?.invoke(msg)
+            } catch (e: Exception) {
+                val err = e.localizedMessage ?: "资源包热更新失败"
+                if (!silent) resourcePackStatusMessage = err
+                onError?.invoke(err)
+            } finally {
+                isApplyingResourcePack = false
+            }
+        }
+    }
+
+    fun resetResourcePack(onResult: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            ResourcePackManager.clearAllPacks(getApplication())
+            prefs.clearResourcePackState()
+            activePackVersionCode = 0
+            activePackVersionName = ""
+            activeResourceConfig = ResourcePackManager.builtinConfig()
+            availableResourcePack = null
+            resourcePackStatusMessage = "已恢复内置默认资源包"
+            onResult?.invoke("已重置为内置默认资源")
+        }
+    }
+
     fun api(): KaoshibaoApi = ApiClient.getApi()
 
     private suspend fun activateUserSession(user: PublicUser, token: String? = null) {
@@ -315,6 +516,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoNextDelayMs = 650
         switchAnimationMs = 260
         practiceLaunchParams = PracticeLaunchParams()
+        sharedBankUpdates = emptyList()
+        sharedBankUpdatesDialogVisible = false
+        lastPromptedUpdateSignature = ""
+        bufferedUsageBuckets.keys.forEach { bufferedUsageBuckets[it] = 0 }
         authBannerError = errorBanner
     }
 
@@ -332,7 +537,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         username: String,
         email: String,
         password: String,
-        nickname: String
+        nickname: String,
+        emailCode: String = ""
     ): Result<PublicUser> {
         return try {
             val res = api().register(
@@ -340,11 +546,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     username = username.trim(),
                     email = email.trim(),
                     password = password,
-                    nickname = nickname.trim()
+                    nickname = nickname.trim(),
+                    emailCode = emailCode.trim()
                 )
             )
             activateUserSession(res.user, res.token)
             Result.success(res.user)
+        } catch (e: Exception) {
+            Result.failure(Exception(ApiClient.parseError(e)))
+        }
+    }
+
+    suspend fun sendEmailCode(email: String, purpose: String): Result<com.prismq.app.data.model.SendEmailCodeResponse> {
+        return try {
+            val res = api().sendEmailCode(
+                com.prismq.app.data.model.SendEmailCodeRequest(
+                    email = email.trim(),
+                    purpose = purpose
+                )
+            )
+            Result.success(res)
+        } catch (e: Exception) {
+            Result.failure(Exception(ApiClient.parseError(e)))
+        }
+    }
+
+    suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit> {
+        return try {
+            api().resetPassword(
+                com.prismq.app.data.model.ResetPasswordRequest(
+                    email = email.trim(),
+                    code = code.trim(),
+                    newPassword = newPassword
+                )
+            )
+            Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(Exception(ApiClient.parseError(e)))
         }
@@ -406,26 +642,175 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun reportHeartbeat(deltaSeconds: Int, mode: String, path: String) {
-        if (currentUser == null || deltaSeconds <= 0) return
-        try {
-            api().heartbeat(
-                HeartbeatRequest(
-                    deltaSeconds = deltaSeconds.coerceIn(1, 120),
-                    mode = mode,
-                    path = path.take(120)
-                )
-            )
-        } catch (e: Exception) {
-            if (e is HttpException && (e.code() == 401 || e.code() == 403)) {
-                clearSessionState(ApiClient.parseError(e))
+    fun touchUsageActivity() {
+        lastActivityElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    fun isUsageIdle(limitMs: Long): Boolean {
+        return (SystemClock.elapsedRealtime() - lastActivityElapsedMs) > limitMs
+    }
+
+    fun addUsageSecond(mode: String, seconds: Int = 1): Int {
+        if (currentUser == null || seconds <= 0) return 0
+        val key = if (mode == "practice" || mode == "exam") mode else "general"
+        synchronized(bufferedUsageBuckets) {
+            bufferedUsageBuckets[key] = ((bufferedUsageBuckets[key] ?: 0) + seconds).coerceAtMost(120)
+            return bufferedUsageBuckets.values.sum()
+        }
+    }
+
+    fun pendingUsageTotalSeconds(): Int = synchronized(bufferedUsageBuckets) {
+        bufferedUsageBuckets.values.sum()
+    }
+
+    fun flushUsageBuckets(mode: String, path: String) {
+        if (currentUser == null) return
+        val snapshot: Map<String, Int>
+        synchronized(bufferedUsageBuckets) {
+            val g = (bufferedUsageBuckets["general"] ?: 0).coerceIn(0, 180)
+            val p = (bufferedUsageBuckets["practice"] ?: 0).coerceIn(0, 180)
+            val e = (bufferedUsageBuckets["exam"] ?: 0).coerceIn(0, 180)
+            if (g + p + e <= 0) return
+            snapshot = mapOf("general" to g, "practice" to p, "exam" to e)
+            bufferedUsageBuckets["general"] = 0
+            bufferedUsageBuckets["practice"] = 0
+            bufferedUsageBuckets["exam"] = 0
+        }
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                reportHeartbeatInternal(snapshot, mode, path)
             }
         }
     }
 
-    fun logout() {
+    private suspend fun reportHeartbeatInternal(
+        snapshot: Map<String, Int>,
+        mode: String,
+        path: String
+    ) {
+        if (currentUser == null) return
+        val total = snapshot.values.sum().coerceIn(0, 180)
+        if (total <= 0) return
+        try {
+            val res = api().heartbeat(
+                HeartbeatRequest(
+                    deltaSeconds = total,
+                    mode = mode,
+                    path = path.take(120),
+                    buckets = snapshot,
+                    clientEventId = UUID.randomUUID().toString()
+                )
+            )
+            currentUser = currentUser?.copy(
+                totalActiveSeconds = res.totalActiveSeconds.coerceAtLeast(currentUser?.totalActiveSeconds ?: 0L),
+                todayActiveSeconds = res.todayActiveSeconds.coerceAtLeast(currentUser?.todayActiveSeconds ?: 0L)
+            )
+            if (res.sharedBankUpdateCount > 0) {
+                refreshSharedBankUpdates(openIfChanged = true)
+            } else if (sharedBankUpdates.isNotEmpty()) {
+                sharedBankUpdates = emptyList()
+                sharedBankUpdatesDialogVisible = false
+            }
+        } catch (e: Exception) {
+            if (e is HttpException && (e.code() == 401 || e.code() == 403)) {
+                clearSessionState(ApiClient.parseError(e))
+            } else {
+                // 网络异常将秒数退回缓冲，待下次心跳合并补偿
+                synchronized(bufferedUsageBuckets) {
+                    snapshot.forEach { (k, v) ->
+                        bufferedUsageBuckets[k] = ((bufferedUsageBuckets[k] ?: 0) + v).coerceAtMost(120)
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshSharedBankUpdates(openIfChanged: Boolean = false) {
+        if (currentUser == null) return
         viewModelScope.launch {
-            clearSessionState(null)
+            try {
+                val res = api().getSharedBankUpdates()
+                sharedBankUpdates = res.updates
+                if (res.updates.isEmpty()) {
+                    sharedBankUpdatesDialogVisible = false
+                } else if (openIfChanged) {
+                    val sig = res.updates.joinToString("|") { "${it.bankId}:${it.contentVersion}" }
+                    if (sig != lastPromptedUpdateSignature) {
+                        lastPromptedUpdateSignature = sig
+                        sharedBankUpdatesDialogVisible = true
+                    }
+                }
+            } catch (_: Exception) {
+                // 静默忽略网络拉取失败
+            }
+        }
+    }
+
+    fun openSharedBankUpdatesDialog() {
+        if (sharedBankUpdates.isNotEmpty()) {
+            sharedBankUpdatesDialogVisible = true
+        }
+    }
+
+    fun dismissSharedBankUpdatesDialog() {
+        sharedBankUpdatesDialogVisible = false
+    }
+
+    fun ackSharedBankUpdate(bankId: String) {
+        sharedBankUpdates = sharedBankUpdates.filterNot { it.bankId == bankId }
+        if (sharedBankUpdates.isEmpty()) {
+            sharedBankUpdatesDialogVisible = false
+        }
+        viewModelScope.launch {
+            try {
+                api().ackSharedBankUpdate(bankId)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun ackAllSharedBankUpdates() {
+        val current = sharedBankUpdates
+        sharedBankUpdates = emptyList()
+        sharedBankUpdatesDialogVisible = false
+        viewModelScope.launch {
+            current.forEach { item ->
+                try {
+                    api().ackSharedBankUpdate(item.bankId)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    suspend fun reportHeartbeat(deltaSeconds: Int, mode: String, path: String) {
+        if (currentUser == null || deltaSeconds <= 0) return
+        val key = if (mode == "practice" || mode == "exam") mode else "general"
+        reportHeartbeatInternal(mapOf(key to deltaSeconds.coerceIn(1, 180)), mode, path)
+    }
+
+    fun logout() {
+        flushUsageBuckets(mode = "general", path = "/android/logout")
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                val g: Int
+                val p: Int
+                val e: Int
+                synchronized(bufferedUsageBuckets) {
+                    g = bufferedUsageBuckets["general"] ?: 0
+                    p = bufferedUsageBuckets["practice"] ?: 0
+                    e = bufferedUsageBuckets["exam"] ?: 0
+                    bufferedUsageBuckets.keys.forEach { bufferedUsageBuckets[it] = 0 }
+                }
+                if (g + p + e > 0) {
+                    reportHeartbeatInternal(
+                        mapOf("general" to g, "practice" to p, "exam" to e),
+                        "general",
+                        "/android/logout"
+                    )
+                }
+                clearSessionState(null)
+            }
         }
     }
 }

@@ -1,6 +1,9 @@
 package com.prismq.app.ui.screens
 
+import android.app.Activity
 import android.graphics.Bitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -39,6 +42,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -79,12 +83,15 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.prismq.app.BankAuditActivity
 import com.prismq.app.data.model.AddBankShareMemberRequest
 import com.prismq.app.data.model.AiRateBankRequest
 import com.prismq.app.data.model.BankDetailResponse
 import com.prismq.app.data.model.BankShareSettings
+import com.prismq.app.data.model.CreateBankShareLinkRequest
 import com.prismq.app.data.model.CreateExamRequest
 import com.prismq.app.data.model.ShareQrInfoResponse
+import com.prismq.app.data.model.UpdateBankShareMemberRequest
 import com.prismq.app.data.model.UpdateBankShareRequest
 import com.prismq.app.data.model.UpdateBankVisibilityRequest
 import com.prismq.app.data.model.difficultyLabel
@@ -92,6 +99,7 @@ import com.prismq.app.data.model.questionTypeLabel
 import com.prismq.app.data.model.sanitizeDisplayName
 import com.prismq.app.data.remote.ApiClient
 import com.prismq.app.ui.MainViewModel
+import com.prismq.app.ui.components.BuiltInShareDialog
 import com.prismq.app.ui.components.FormattedContentText
 import com.prismq.app.ui.components.SelfTestBuilderDialog
 import com.prismq.app.ui.components.KsbBadge
@@ -101,9 +109,21 @@ import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
 import com.prismq.app.util.QrShareUtil
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+private fun daysAheadIso(days: Int?): String? {
+    if (days == null || days <= 0) return null
+    val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+    fmt.timeZone = TimeZone.getTimeZone("UTC")
+    return fmt.format(Date(System.currentTimeMillis() + days.toLong() * 86_400_000L))
+}
 
 private val QUESTION_TYPES = listOf("single", "multiple", "boolean", "fill", "short")
 private val DIFFICULTY_TIERS = listOf("" to "全部难度", "easy" to "简单", "medium" to "中等", "hard" to "较难")
@@ -140,6 +160,7 @@ fun BankDetailScreen(
     var selectedMinStar by remember { mutableIntStateOf(0) }
 
     var loading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var showSelfTestDialog by remember { mutableStateOf(false) }
@@ -151,12 +172,19 @@ fun BankDetailScreen(
     var ratingTotalTarget by remember { mutableIntStateOf(0) }
     var singleRatingId by remember { mutableStateOf<String?>(null) }
 
-    // 私密分享设置弹窗
+    // 统一分享与协作设置弹窗
     var showShareDialog by remember { mutableStateOf(false) }
     var shareSettings by remember { mutableStateOf<BankShareSettings?>(null) }
     var shareLoading by remember { mutableStateOf(false) }
     var sharePasswordInput by remember { mutableStateOf("") }
+    var knownMainPassword by remember { mutableStateOf("") }
+    var shareMaxUsesInput by remember { mutableStateOf("") }
     var inviteAccountInput by remember { mutableStateOf("") }
+    var inviteRoleInput by remember { mutableStateOf("viewer") }
+    var newLinkLabel by remember { mutableStateOf("") }
+    var newLinkRole by remember { mutableStateOf("viewer") }
+    var newLinkOneTime by remember { mutableStateOf(false) }
+    var newLinkChapterIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var shareDialogMsg by remember { mutableStateOf<String?>(null) }
     var shareDialogErr by remember { mutableStateOf<String?>(null) }
 
@@ -167,28 +195,44 @@ fun BankDetailScreen(
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var formattingCode by remember { mutableStateOf(false) }
 
-    fun loadDetail(silent: Boolean = false) {
+    fun loadDetail(silent: Boolean = false, fromPull: Boolean = false) {
         scope.launch {
-            if (!silent && detail == null) loading = true
+            if (fromPull) isRefreshing = true
+            else if (!silent && detail == null) loading = true
             errorMsg = null
             try {
-                detail = viewModel.api().getBankDetail(
+                val res = viewModel.api().getBankDetail(
                     id = bankId,
                     chapterId = selectedChapterId.ifEmpty { null },
                     type = selectedType.ifEmpty { null },
                     difficultyTier = selectedDifficultyTier.ifEmpty { null },
                     minStar = if (selectedMinStar > 0) selectedMinStar else null
                 )
+                detail = res
+                if (res.bank.isSharedWithMe && res.bank.hasUpdate) {
+                    statusMsg = "原题库已实时同步最新内容（v${res.bank.contentVersion}）：${res.bank.lastChangeSummary.ifBlank { "题库内容已更新" }}"
+                    viewModel.ackSharedBankUpdate(bankId)
+                }
             } catch (e: Exception) {
                 errorMsg = ApiClient.parseError(e)
             } finally {
                 loading = false
+                isRefreshing = false
             }
         }
     }
 
     LaunchedEffect(bankId, selectedChapterId, selectedType, selectedDifficultyTier, selectedMinStar) {
         loadDetail(silent = false)
+    }
+
+    val bankAuditLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            statusMsg = "AI 校题修正已合并入库，题库已刷新。"
+            loadDetail(silent = false)
+        }
     }
 
     DisposableEffect(lifecycleOwner, bankId, selectedChapterId, selectedType, selectedDifficultyTier, selectedMinStar) {
@@ -288,11 +332,36 @@ fun BankDetailScreen(
         shareDialogMsg = null
         scope.launch {
             try {
-                shareSettings = viewModel.api().getBankShareSettings(bankId)
+                val res = viewModel.api().getBankShareSettings(bankId)
+                shareSettings = res
+                shareMaxUsesInput = res.shareMaxUses?.toString() ?: ""
             } catch (e: Exception) {
                 shareDialogErr = ApiClient.parseError(e)
             } finally {
                 shareLoading = false
+            }
+        }
+    }
+
+    fun openQrPoster(specificCode: String? = null) {
+        showQrModal = true
+        qrLoading = true
+        scope.launch {
+            try {
+                val info = viewModel.api().getBankShareQr(bankId, specificCode)
+                qrInfo = info
+                qrBitmap = QrShareUtil.generateSharePosterBitmap(
+                    qrContent = info.shareUrl,
+                    title = info.title,
+                    shareCode = info.shareCode,
+                    subtitle = "共 ${info.questionCount} 道题 · 微信扫码直达小程序",
+                    wxacodeDataUrl = info.wxacodeDataUrl
+                )
+            } catch (e: Exception) {
+                errorMsg = ApiClient.parseError(e)
+                showQrModal = false
+            } finally {
+                qrLoading = false
             }
         }
     }
@@ -320,7 +389,9 @@ fun BankDetailScreen(
                 actions = {
                     val b = detail?.bank
                     if (b != null) {
-                        if (b.canEdit) {
+                        val canManage = b.canManageShare ?: (b.canEdit && !b.isSharedWithMe)
+                        val isChapterScoped = b.allowedChapterIds.isNotEmpty()
+                        if (b.canEdit && !isChapterScoped) {
                             IconButton(
                                 enabled = !formattingCode,
                                 onClick = {
@@ -345,34 +416,14 @@ fun BankDetailScreen(
                                 Icon(Icons.Default.Code, contentDescription = "规范代码格式", tint = palette.brand)
                             }
                         }
-                        if (b.visibility == "public" || b.canEdit || b.shareEnabled) {
-                            IconButton(onClick = {
-                                showQrModal = true
-                                qrLoading = true
-                                scope.launch {
-                                    try {
-                                        val info = viewModel.api().getBankShareQr(bankId)
-                                        qrInfo = info
-                                        qrBitmap = QrShareUtil.generateSharePosterBitmap(
-                                            qrContent = info.shareUrl,
-                                            title = info.title,
-                                            shareCode = info.shareCode,
-                                            subtitle = "共 ${info.questionCount} 道题 · 扫码或输入分享码加入"
-                                        )
-                                    } catch (e: Exception) {
-                                        errorMsg = ApiClient.parseError(e)
-                                        showQrModal = false
-                                    } finally {
-                                        qrLoading = false
-                                    }
-                                }
-                            }) {
+                        if (b.visibility == "public" || canManage) {
+                            IconButton(onClick = { openQrPoster() }) {
                                 Icon(Icons.Default.QrCode2, contentDescription = "二维码与微信分享", tint = palette.brand)
                             }
                         }
-                        if (b.canEdit && b.visibility == "private") {
+                        if (canManage) {
                             IconButton(onClick = { openShareSheet() }) {
-                                Icon(Icons.Default.Share, contentDescription = "私密分享", tint = palette.ai)
+                                Icon(Icons.Default.Share, contentDescription = "分享与协作", tint = palette.ai)
                             }
                         }
                     }
@@ -396,18 +447,25 @@ fun BankDetailScreen(
         }
 
         val bank = currentDetail.bank
+        val canManageShare = bank.canManageShare ?: (bank.canEdit && !bank.isSharedWithMe)
+        val isChapterScoped = bank.allowedChapterIds.isNotEmpty()
         val chapters = currentDetail.chapters
         val questions = currentDetail.questions
         val stats = currentDetail.stats
         val unratedCount = stats?.let { (it.totalCount - it.ratedCount).coerceAtLeast(0) } ?: 0
 
-        LazyColumn(
+        KsbPullRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { loadDetail(silent = true, fromPull = true) },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPad),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(innerPad)
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
             if (errorMsg != null) {
                 item { KsbBanner(text = errorMsg!!, isError = true) }
             }
@@ -429,7 +487,13 @@ fun BankDetailScreen(
                             contentColor = if (bank.visibility == "public") palette.success else palette.textSecondary
                         )
                         if (bank.isSharedWithMe) {
-                            KsbBadge(text = "好友私密分享", containerColor = palette.aiBg, contentColor = palette.ai)
+                            KsbBadge(text = "快捷方式 · 实时同步", containerColor = palette.aiBg, contentColor = palette.ai)
+                        }
+                        if (bank.shareRole == "editor") {
+                            KsbBadge(text = "协作编辑", containerColor = palette.aiBg, contentColor = palette.ai)
+                        }
+                        if (isChapterScoped) {
+                            KsbBadge(text = "限定 ${bank.allowedChapterIds.size} 章", containerColor = palette.warningBg, contentColor = palette.warning)
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -450,29 +514,79 @@ fun BankDetailScreen(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         if (bank.canEdit) {
-                            KsbPrimaryButton(
-                                text = "导题 / AI 洗题",
-                                onClick = { onOpenImport(bank.id) },
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (bank.visibility == "private") {
+                            if (!isChapterScoped) {
+                                KsbPrimaryButton(
+                                    text = "导题 / AI 洗题",
+                                    onClick = { onOpenImport(bank.id) },
+                                    modifier = Modifier.weight(1f)
+                                )
                                 KsbOutlineButton(
-                                    text = "私密分享",
+                                    text = "AI 校题",
+                                    borderColor = palette.ai,
+                                    contentColor = palette.ai,
+                                    onClick = {
+                                        bankAuditLauncher.launch(
+                                            BankAuditActivity.createIntent(
+                                                context = context,
+                                                bankId = bank.id,
+                                                bankTitle = bank.title,
+                                                totalQuestions = stats?.totalCount ?: questions.size
+                                            )
+                                        )
+                                    }
+                                )
+                            }
+                            if (canManageShare) {
+                                KsbOutlineButton(
+                                    text = "分享与协作",
                                     borderColor = palette.ai,
                                     contentColor = palette.ai,
                                     onClick = { openShareSheet() }
                                 )
+                                KsbOutlineButton(
+                                    text = if (bank.visibility == "public") "转私有" else "公开",
+                                    onClick = {
+                                        scope.launch {
+                                            try {
+                                                val nextVis = if (bank.visibility == "public") "private" else "public"
+                                                viewModel.api().updateBankVisibility(
+                                                    bank.id,
+                                                    UpdateBankVisibilityRequest(nextVis)
+                                                )
+                                                loadDetail()
+                                            } catch (e: Exception) {
+                                                errorMsg = ApiClient.parseError(e)
+                                            }
+                                        }
+                                    }
+                                )
+                            } else if (bank.isSharedWithMe) {
+                                KsbOutlineButton(
+                                    text = "移出共享",
+                                    borderColor = palette.error,
+                                    contentColor = palette.error,
+                                    onClick = {
+                                        scope.launch {
+                                            try {
+                                                viewModel.api().unsubscribeBank(bank.id)
+                                                onBack()
+                                            } catch (e: Exception) {
+                                                errorMsg = ApiClient.parseError(e)
+                                            }
+                                        }
+                                    }
+                                )
                             }
-                            KsbOutlineButton(
-                                text = if (bank.visibility == "public") "转私有" else "公开",
+                        } else {
+                            KsbPrimaryButton(
+                                text = if (bank.isSharedWithMe) "已在共享列表" else "加入共享学习",
+                                enabled = !bank.isSharedWithMe,
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     scope.launch {
                                         try {
-                                            val nextVis = if (bank.visibility == "public") "private" else "public"
-                                            viewModel.api().updateBankVisibility(
-                                                bank.id,
-                                                UpdateBankVisibilityRequest(nextVis)
-                                            )
+                                            viewModel.api().subscribeBank(bank.id)
+                                            statusMsg = "已零副本加入「共享给我」，原题库更新将实时同步"
                                             loadDetail()
                                         } catch (e: Exception) {
                                             errorMsg = ApiClient.parseError(e)
@@ -480,15 +594,17 @@ fun BankDetailScreen(
                                     }
                                 }
                             )
-                        } else {
                             KsbOutlineButton(
-                                text = "克隆为我的题库",
-                                modifier = Modifier.weight(1f),
+                                text = "克隆副本",
                                 onClick = {
                                     scope.launch {
                                         try {
                                             val res = viewModel.api().cloneBank(bank.id)
-                                            statusMsg = "已克隆到「我的题库」"
+                                            statusMsg = if (res.reused && res.message.isNotBlank()) {
+                                                res.message
+                                            } else {
+                                                "已克隆到「我的题库」"
+                                            }
                                             detail = viewModel.api().getBankDetail(res.id)
                                         } catch (e: Exception) {
                                             errorMsg = ApiClient.parseError(e)
@@ -497,16 +613,14 @@ fun BankDetailScreen(
                                 }
                             )
                             if (bank.isSharedWithMe) {
-                                val curUserId = viewModel.currentUser?.id
                                 KsbOutlineButton(
-                                    text = "退出分享",
+                                    text = "移出共享",
                                     borderColor = palette.error,
                                     contentColor = palette.error,
                                     onClick = {
-                                        if (curUserId == null) return@KsbOutlineButton
                                         scope.launch {
                                             try {
-                                                viewModel.api().removeBankShareMember(bank.id, curUserId)
+                                                viewModel.api().unsubscribeBank(bank.id)
                                                 onBack()
                                             } catch (e: Exception) {
                                                 errorMsg = ApiClient.parseError(e)
@@ -656,7 +770,7 @@ fun BankDetailScreen(
                             }
                         }
 
-                        if (bank.canEdit && stats.totalCount > 0) {
+                        if (bank.canEdit && !isChapterScoped && stats.totalCount > 0) {
                             Spacer(modifier = Modifier.height(10.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 KsbPrimaryButton(
@@ -796,8 +910,8 @@ fun BankDetailScreen(
                         icon = Icons.Default.CloudUpload,
                         title = "当前筛选范围内暂无试题",
                         subtitle = "可调整上方筛选项或前往导题工作台导入试题",
-                        actionText = if (bank.canEdit) "立即导题" else null,
-                        onAction = if (bank.canEdit) { { onOpenImport(bank.id) } } else null
+                        actionText = if (bank.canEdit && !isChapterScoped) "立即导题" else null,
+                        onAction = if (bank.canEdit && !isChapterScoped) { { onOpenImport(bank.id) } } else null
                     )
                 }
             } else {
@@ -923,12 +1037,15 @@ fun BankDetailScreen(
                 }
             }
         }
+        }
     }
 
     if (showShareDialog) {
+        val bankTitleStr = detail?.bank?.title ?: "题库"
+        val bankChapters = detail?.chapters ?: emptyList()
         AlertDialog(
             onDismissRequest = { showShareDialog = false },
-            title = { Text("私密分享管理", fontWeight = FontWeight.Bold) },
+            title = { Text("分享与协作管理", fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -949,7 +1066,15 @@ fun BankDetailScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("开启私密分享码", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("开启主分享链接", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "已通过主码加入 ${s.mainLinkUsedCount} 人" +
+                                        if (s.shareMaxUses != null) " / 上限 ${s.shareMaxUses} 人" else "",
+                                    fontSize = 11.sp,
+                                    color = palette.textMuted
+                                )
+                            }
                             Switch(
                                 checked = s.shareEnabled,
                                 onCheckedChange = { enabled ->
@@ -959,7 +1084,7 @@ fun BankDetailScreen(
                                                 bankId,
                                                 UpdateBankShareRequest(shareEnabled = enabled)
                                             )
-                                            loadDetail()
+                                            loadDetail(silent = true)
                                         } catch (e: Exception) {
                                             shareDialogErr = ApiClient.parseError(e)
                                         }
@@ -977,11 +1102,26 @@ fun BankDetailScreen(
                                 Text("分享码：${s.shareCode}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.brand)
                                 Row {
                                     TextButton(onClick = {
-                                        clipboard.setText(AnnotatedString(s.shareCode))
-                                        shareDialogMsg = "已复制分享码：${s.shareCode}"
+                                        val inviteText = buildString {
+                                            append("【棱题 PrismQ】《$bankTitleStr》\n")
+                                            append("分享码：${s.shareCode}\n")
+                                            if (knownMainPassword.isNotBlank()) {
+                                                append("访问口令：$knownMainPassword\n")
+                                            }
+                                            val shareBase = com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL.trimEnd('/')
+                                            append("打开链接预览并加入：$shareBase/s/${s.shareCode}")
+                                        }
+                                        clipboard.setText(AnnotatedString(inviteText))
+                                        shareDialogMsg = "已复制完整邀请文案（${s.shareCode}）"
                                     }) {
                                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        Text(" 复制", fontSize = 12.sp)
+                                        Text(" 复制邀请", fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = {
+                                        openQrPoster()
+                                    }) {
+                                        Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Text(" 二维码", fontSize = 12.sp)
                                     }
                                     TextButton(onClick = {
                                         scope.launch {
@@ -1000,6 +1140,59 @@ fun BankDetailScreen(
                                     }
                                 }
                             }
+
+                            // 有效期快捷设置 & 人数上限
+                            Text("主链接有效期与人数限制", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(null to "永久", 1 to "1天", 7 to "7天", 30 to "30天").forEach { (days, label) ->
+                                    FilterChip(
+                                        selected = (days == null && s.shareExpiresAt == null),
+                                        onClick = {
+                                            scope.launch {
+                                                try {
+                                                    shareSettings = viewModel.api().updateBankShareSettings(
+                                                        bankId,
+                                                        UpdateBankShareRequest(shareExpiresAt = daysAheadIso(days) ?: "")
+                                                    )
+                                                    shareDialogMsg = if (days == null) "已设为永久有效" else "有效期已设为 $days 天"
+                                                } catch (e: Exception) {
+                                                    shareDialogErr = ApiClient.parseError(e)
+                                                }
+                                            }
+                                        },
+                                        label = { Text(label, fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = shareMaxUsesInput,
+                                    onValueChange = { shareMaxUsesInput = it.filter { ch -> ch.isDigit() } },
+                                    label = { Text("人数上限（留空不限）", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                KsbOutlineButton(
+                                    text = "应用",
+                                    onClick = {
+                                        scope.launch {
+                                            try {
+                                                val maxVal = shareMaxUsesInput.trim().toIntOrNull()
+                                                shareSettings = viewModel.api().updateBankShareSettings(
+                                                    bankId,
+                                                    UpdateBankShareRequest(shareMaxUses = maxVal)
+                                                )
+                                                shareDialogMsg = if (maxVal != null) "人数上限已设为 $maxVal 人" else "已解除人数限制"
+                                            } catch (e: Exception) {
+                                                shareDialogErr = ApiClient.parseError(e)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1015,10 +1208,12 @@ fun BankDetailScreen(
                                 onClick = {
                                     scope.launch {
                                         try {
+                                            val pwd = sharePasswordInput.trim()
                                             shareSettings = viewModel.api().updateBankShareSettings(
                                                 bankId,
-                                                UpdateBankShareRequest(sharePassword = sharePasswordInput.trim())
+                                                UpdateBankShareRequest(sharePassword = pwd)
                                             )
+                                            knownMainPassword = pwd
                                             sharePasswordInput = ""
                                             shareDialogMsg = "分享口令已更新"
                                         } catch (e: Exception) {
@@ -1030,14 +1225,159 @@ fun BankDetailScreen(
                         }
 
                         HorizontalDivider()
-                        Text("定向授权用户 (${s.members.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("独立 / 一次性 / 章节邀请链接 (${s.links.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        OutlinedTextField(
+                            value = newLinkLabel,
+                            onValueChange = { newLinkLabel = it },
+                            label = { Text("备注标签（可选，如：助教、第1章试学）", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = newLinkRole == "viewer",
+                                onClick = { newLinkRole = "viewer" },
+                                label = { Text("只读", fontSize = 11.sp) }
+                            )
+                            FilterChip(
+                                selected = newLinkRole == "editor",
+                                onClick = { newLinkRole = "editor" },
+                                label = { Text("协作编辑", fontSize = 11.sp) }
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = newLinkOneTime,
+                                    onCheckedChange = { newLinkOneTime = it }
+                                )
+                                Text("一次性(1人)", fontSize = 11.sp)
+                            }
+                        }
+                        if (bankChapters.isNotEmpty()) {
+                            Text("限定章节（不选默认整库）：", fontSize = 11.sp, color = palette.textSecondary)
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                bankChapters.forEach { ch ->
+                                    val selected = newLinkChapterIds.contains(ch.id)
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            newLinkChapterIds = if (selected) {
+                                                newLinkChapterIds - ch.id
+                                            } else {
+                                                newLinkChapterIds + ch.id
+                                            }
+                                        },
+                                        label = { Text(ch.title, fontSize = 11.sp, maxLines = 1) }
+                                    )
+                                }
+                            }
+                        }
+                        KsbPrimaryButton(
+                            text = "生成独立邀请链接",
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                scope.launch {
+                                    try {
+                                        val res = viewModel.api().createBankShareLink(
+                                            bankId,
+                                            CreateBankShareLinkRequest(
+                                                label = newLinkLabel.trim(),
+                                                role = newLinkRole,
+                                                maxUses = if (newLinkOneTime) 1 else null,
+                                                chapterIds = newLinkChapterIds
+                                            )
+                                        )
+                                        res.settings?.let { shareSettings = it }
+                                        newLinkLabel = ""
+                                        newLinkOneTime = false
+                                        newLinkChapterIds = emptyList()
+                                        shareDialogMsg = "已创建独立链接 ${res.link?.code ?: ""}"
+                                    } catch (e: Exception) {
+                                        shareDialogErr = ApiClient.parseError(e)
+                                    }
+                                }
+                            }
+                        )
+                        s.links.forEach { link ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${link.code} · ${link.label.ifBlank { if (link.role == "editor") "协作链接" else "学习链接" }}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(if (link.role == "editor") "协作" else "只读")
+                                            append(" · 已用 ${link.usedCount}")
+                                            if (link.maxUses != null) append("/${link.maxUses}")
+                                            if (link.chapterNames.isNotEmpty()) append(" · 限${link.chapterNames.size}章")
+                                            if (!link.isActive) append(" · 已停用")
+                                            else if (link.isExpired) append(" · 已过期")
+                                            else if (link.isFull) append(" · 已用完")
+                                        },
+                                        fontSize = 10.sp,
+                                        color = palette.textMuted
+                                    )
+                                }
+                                Row {
+                                    TextButton(onClick = {
+                                        val shareBase = com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL.trimEnd('/')
+                                        clipboard.setText(AnnotatedString("$shareBase/s/${link.code}"))
+                                        shareDialogMsg = "已复制短链：${link.code}"
+                                    }) {
+                                        Text("复制", fontSize = 11.sp)
+                                    }
+                                    IconButton(
+                                        onClick = { openQrPoster(link.code) },
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(Icons.Default.QrCode2, contentDescription = "二维码", tint = palette.brand, modifier = Modifier.size(16.dp))
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            scope.launch {
+                                                try {
+                                                    val res = viewModel.api().deleteBankShareLink(bankId, link.id)
+                                                    res.settings?.let { shareSettings = it }
+                                                } catch (e: Exception) {
+                                                    shareDialogErr = ApiClient.parseError(e)
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(Icons.Default.DeleteOutline, contentDescription = "删除", tint = palette.error, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider()
+                        Text("成员与协作角色 (${s.members.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(
                                 value = inviteAccountInput,
                                 onValueChange = { inviteAccountInput = it },
-                                label = { Text("输入对方用户名或邮箱", fontSize = 11.sp) },
+                                label = { Text("对方用户名或邮箱", fontSize = 11.sp) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = inviteRoleInput == "editor",
+                                onClick = { inviteRoleInput = if (inviteRoleInput == "editor") "viewer" else "editor" },
+                                label = { Text(if (inviteRoleInput == "editor") "协作" else "只读", fontSize = 11.sp) }
                             )
                             KsbPrimaryButton(
                                 text = "授权",
@@ -1047,7 +1387,10 @@ fun BankDetailScreen(
                                         try {
                                             val res = viewModel.api().addBankShareMember(
                                                 bankId,
-                                                AddBankShareMemberRequest(inviteAccountInput.trim())
+                                                AddBankShareMemberRequest(
+                                                    account = inviteAccountInput.trim(),
+                                                    role = inviteRoleInput
+                                                )
                                             )
                                             shareSettings = s.copy(members = res.members)
                                             inviteAccountInput = ""
@@ -1065,21 +1408,50 @@ fun BankDetailScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("${m.nickname.ifBlank { m.username }} (@${m.username})", fontSize = 12.sp)
-                                IconButton(
-                                    onClick = {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${m.nickname.ifBlank { m.username }} (@${m.username})", fontSize = 12.sp)
+                                    if (m.allowedChapterIds.isNotEmpty()) {
+                                        Text("限 ${m.allowedChapterIds.size} 个章节", fontSize = 10.sp, color = palette.warning)
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = {
+                                        val nextRole = if (m.role == "editor") "viewer" else "editor"
                                         scope.launch {
                                             try {
-                                                val res = viewModel.api().removeBankShareMember(bankId, m.userId)
+                                                val res = viewModel.api().updateBankShareMember(
+                                                    bankId,
+                                                    m.userId,
+                                                    UpdateBankShareMemberRequest(role = nextRole)
+                                                )
                                                 shareSettings = s.copy(members = res.members)
+                                                shareDialogMsg = "已切换 ${m.username} 为${if (nextRole == "editor") "协作编辑" else "只读"}"
                                             } catch (e: Exception) {
                                                 shareDialogErr = ApiClient.parseError(e)
                                             }
                                         }
-                                    },
-                                    modifier = Modifier.size(26.dp)
-                                ) {
-                                    Icon(Icons.Default.DeleteOutline, contentDescription = "移除", tint = palette.error, modifier = Modifier.size(16.dp))
+                                    }) {
+                                        Text(
+                                            text = if (m.role == "editor") "协作编辑" else "只读",
+                                            fontSize = 11.sp,
+                                            color = if (m.role == "editor") palette.ai else palette.textSecondary
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            scope.launch {
+                                                try {
+                                                    val res = viewModel.api().removeBankShareMember(bankId, m.userId)
+                                                    shareSettings = s.copy(members = res.members)
+                                                } catch (e: Exception) {
+                                                    shareDialogErr = ApiClient.parseError(e)
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(Icons.Default.DeleteOutline, contentDescription = "移除", tint = palette.error, modifier = Modifier.size(16.dp))
+                                    }
                                 }
                             }
                         }
@@ -1092,85 +1464,18 @@ fun BankDetailScreen(
         )
     }
 
-    if (showQrModal) {
-        val info = qrInfo
-        val bmp = qrBitmap
-        AlertDialog(
-            onDismissRequest = { showQrModal = false },
-            containerColor = palette.card,
-            title = { Text("题库二维码与微信分享", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (qrLoading || info == null || bmp == null) {
-                        Text("正在生成题库分享海报...", fontSize = 12.sp, color = palette.textSecondary)
-                    } else {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "题库二维码海报",
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(290.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                        )
-                        Text(
-                            text = "分享码：${info.shareCode}",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.brand
-                        )
-                        KsbPrimaryButton(
-                            text = "分享二维码到微信",
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                QrShareUtil.sharePosterToWeChatOrChooser(
-                                    context = context,
-                                    poster = bmp,
-                                    shareText = "【PrismQ 棱题题库】${info.title}（${info.questionCount}题）\n分享码：${info.shareCode}\n链接：${info.shareUrl}",
-                                    preferWeChat = true
-                                )
-                            }
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            KsbOutlineButton(
-                                text = "保存相册",
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    QrShareUtil.saveBitmapToGallery(
-                                        context,
-                                        bmp,
-                                        "PrismQ_Bank_${info.shareCode}.png"
-                                    )
-                                    statusMsg = "已保存题库二维码到系统相册"
-                                    showQrModal = false
-                                }
-                            )
-                            KsbOutlineButton(
-                                text = "复制微信文案",
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    clipboard.setText(
-                                        AnnotatedString("【PrismQ 棱题题库】${info.title}\n分享码：${info.shareCode}\n链接：${info.shareUrl}")
-                                    )
-                                    statusMsg = "已复制微信分享文案"
-                                    showQrModal = false
-                                }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showQrModal = false }) { Text("关闭") }
-            }
-        )
-    }
+    BuiltInShareDialog(
+        visible = showQrModal,
+        dialogTitle = "题库内置分享 · 微信 / 小程序 / 系统分享",
+        kindLabel = "题库",
+        extraMeta = if ((qrInfo?.questionCount ?: 0) > 0) "${qrInfo?.questionCount}题" else "",
+        loading = qrLoading,
+        info = qrInfo,
+        posterBitmap = qrBitmap,
+        saveFilePrefix = "PrismQ_Bank",
+        onDismiss = { showQrModal = false },
+        onFeedback = { statusMsg = it }
+    )
 
     if (showSelfTestDialog) {
         detail?.let { d ->

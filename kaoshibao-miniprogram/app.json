@@ -11,7 +11,8 @@
     "pages/exam-take/exam-take",
     "pages/exam-analytics/exam-analytics",
     "pages/report/report",
-    "pages/bank-share/bank-share"
+    "pages/bank-share/bank-share",
+    "pages/share-entry/share-entry"
   ],
   "window": {
     "navigationBarTitleText": "棱题",

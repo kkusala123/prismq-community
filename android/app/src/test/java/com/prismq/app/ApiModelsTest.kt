@@ -36,7 +36,7 @@ import org.junit.Test
 class ApiModelsTest {
 
     @Test
-    fun fixedServerUrlIsLockedToConfiguredDomain() {
+    fun fixedServerUrlIsLockedToPublicDomain() {
         assertEquals("https://prismq.example.com", AppPreferences.FIXED_SERVER_URL)
         assertNotNull(ApiClient.getApi())
     }

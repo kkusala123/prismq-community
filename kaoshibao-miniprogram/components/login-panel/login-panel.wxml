@@ -1,23 +1,23 @@
 <view class="login-page">
 <view class="login">
-    <text class="login-title">登录棱题</text>
-    <text class="login-desc">使用网站账号登录，直接读写你服务器上的同一份题库、刷题记录与成绩。</text>
+    <text class="login-title">{{mode === 'reset' ? '重置登录密码' : '登录棱题'}}</text>
+    <text class="login-desc">{{mode === 'reset' ? '输入您注册时填写的邮箱接收 6 位验证码，验证后即可设置新密码。' : '使用网站账号登录，直接读写你服务器上的同一份题库、刷题记录与成绩。'}}</text>
 
     <!-- 微信一键登录：仅当服务端已配置 WECHAT_APPID/APPSECRET 时显示 -->
     <button
-        wx:if="{{wechatEnabled}}"
+        wx:if="{{wechatEnabled && mode !== 'reset'}}"
         class="login-button login-button-wechat"
         loading="{{wechatLoading}}"
         disabled="{{submitting}}"
         bindtap="onWechatLogin"
     >微信一键登录</button>
-    <view wx:if="{{wechatEnabled}}" class="login-divider">
+    <view wx:if="{{wechatEnabled && mode !== 'reset'}}" class="login-divider">
         <view class="login-divider-line"></view>
         <text class="login-divider-text">或使用网站账号</text>
         <view class="login-divider-line"></view>
     </view>
 
-    <view class="login-tabs" wx:if="{{allowRegistration}}">
+    <view class="login-tabs" wx:if="{{allowRegistration && mode !== 'reset'}}">
         <view class="login-tab {{mode === 'login' ? 'login-tab-active' : ''}}" data-mode="login" bindtap="switchMode">登录</view>
         <view class="login-tab {{mode === 'register' ? 'login-tab-active' : ''}}" data-mode="register" bindtap="switchMode">注册</view>
     </view>
@@ -40,6 +40,47 @@
             bindinput="onPasswordInput"
             bindconfirm="submit"
         />
+        <view class="login-aux-row" wx:if="{{emailEnabled}}">
+            <text class="login-link" data-mode="reset" bindtap="switchMode">忘记密码？通过邮箱重置</text>
+        </view>
+    </block>
+    <block wx:elif="{{mode === 'reset'}}">
+        <input
+            class="login-input"
+            type="text"
+            placeholder="注册邮箱"
+            placeholder-class="login-placeholder"
+            value="{{email}}"
+            bindinput="onEmailInput"
+        />
+        <view class="login-row">
+            <input
+                class="login-input login-code"
+                type="number"
+                maxlength="6"
+                placeholder="6 位邮箱验证码"
+                placeholder-class="login-placeholder"
+                value="{{emailCode}}"
+                bindinput="onEmailCodeInput"
+            />
+            <button
+                class="login-send {{(sendingCode || cooldownSec > 0) ? 'login-send-disabled' : ''}}"
+                disabled="{{sendingCode || cooldownSec > 0}}"
+                bindtap="sendEmailCode"
+            >{{cooldownSec > 0 ? cooldownSec + 's' : (sendingCode ? '发送中' : '获取验证码')}}</button>
+        </view>
+        <input
+            class="login-input"
+            password="{{true}}"
+            placeholder="设置新密码（至少 6 位）"
+            placeholder-class="login-placeholder"
+            value="{{password}}"
+            bindinput="onPasswordInput"
+            bindconfirm="submit"
+        />
+        <view class="login-aux-row">
+            <text class="login-link" data-mode="login" bindtap="switchMode">返回账号登录</text>
+        </view>
     </block>
     <block wx:elif="{{allowRegistration}}">
         <input
@@ -53,11 +94,28 @@
         <input
             class="login-input"
             type="text"
-            placeholder="邮箱"
+            placeholder="邮箱（选填，用于找回密码）"
             placeholder-class="login-placeholder"
             value="{{email}}"
             bindinput="onEmailInput"
         />
+        <text class="login-warn-tip">提示：注册无需接收验证码；但「忘记密码」仅支持通过注册邮箱验证码找回，不填将无法自助找回。</text>
+        <view class="login-row" wx:if="{{requireEmailVerification}}">
+            <input
+                class="login-input login-code"
+                type="number"
+                maxlength="6"
+                placeholder="6 位邮箱验证码"
+                placeholder-class="login-placeholder"
+                value="{{emailCode}}"
+                bindinput="onEmailCodeInput"
+            />
+            <button
+                class="login-send {{(sendingCode || cooldownSec > 0) ? 'login-send-disabled' : ''}}"
+                disabled="{{sendingCode || cooldownSec > 0}}"
+                bindtap="sendEmailCode"
+            >{{cooldownSec > 0 ? cooldownSec + 's' : (sendingCode ? '发送中' : '获取验证码')}}</button>
+        </view>
         <input
             class="login-input"
             type="text"
@@ -78,9 +136,9 @@
         <text class="login-tip" wx:if="{{needsSetup}}">当前服务器还没有账号，首个注册用户将成为管理员。</text>
     </block>
 
-    <text class="login-tip" wx:if="{{!allowRegistration}}">服务器已关闭自助注册，请联系管理员开通账号。</text>
+    <text class="login-tip" wx:if="{{!allowRegistration && mode !== 'reset'}}">{{wechatEnabled ? '服务器已关闭账号密码注册，可直接微信一键登录或联系管理员开通账号。' : '服务器已关闭自助注册，请联系管理员开通账号。'}}</text>
 
-    <button class="login-button" loading="{{submitting}}" disabled="{{submitting}}" bindtap="submit">{{mode === 'login' || !allowRegistration ? '登录' : '注册并登录'}}</button>
+    <button class="login-button" loading="{{submitting}}" disabled="{{submitting}}" bindtap="submit">{{mode === 'reset' ? '确认重置密码' : (mode === 'login' || !allowRegistration ? '登录' : '注册并登录')}}</button>
 
     <text class="login-tip" wx:if="{{tip}}">{{tip}}</text>
     <text class="login-error" wx:if="{{error}}">{{error}}</text>

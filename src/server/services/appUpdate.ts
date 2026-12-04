@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { DbClient } from '../db/client.js';
 import { getAppConfig } from '../config.js';
 import type {
@@ -100,13 +101,7 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export function parseVersionCode(releaseBody: string | undefined | null, versionName: string): number {
-  const body = String(releaseBody || '');
-  const match = /(?:versionCode|version_code|build)\s*[:=]\s*(\d+)/i.exec(body);
-  if (match) {
-    const explicit = Number(match[1]);
-    if (Number.isFinite(explicit) && explicit > 0) return explicit;
-  }
+export function deriveSemverVersionCode(versionName: string): number {
   const parts = normalizeVersionName(versionName)
     .split(/[-+]/)[0]
     .split('.')
@@ -116,6 +111,124 @@ export function parseVersionCode(releaseBody: string | undefined | null, version
   const patch = parts[2] ?? 0;
   const derived = major * 10000 + minor * 100 + patch;
   return derived > 0 ? derived : 1;
+}
+
+export function parseVersionCode(releaseBody: string | undefined | null, versionName: string): number {
+  const body = String(releaseBody || '');
+  const match = /(?:versionCode|version_code|build)\s*[:=]\s*(\d+)/i.exec(body);
+  if (match) {
+    const explicit = Number(match[1]);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  }
+  return deriveSemverVersionCode(versionName);
+}
+
+/**
+ * 从真实 APK 的 AndroidManifest.xml (二进制 AXML) 解析 android:versionCode (attrResId = 0x0101021b)。
+ * 若输入为非真实 APK 的测试占位 buffer，安全返回 null。
+ */
+export function extractApkVersionCode(apkBuf: Buffer): number | null {
+  try {
+    if (!apkBuf || apkBuf.length < 30) return null;
+    if (apkBuf[0] !== 0x50 || apkBuf[1] !== 0x4b) return null;
+
+    // 从文件尾部查找 EOCD (0x06054b50)
+    const minOff = Math.max(0, apkBuf.length - 65558);
+    let eocdOff = -1;
+    for (let i = apkBuf.length - 22; i >= minOff; i -= 1) {
+      if (apkBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOff = i;
+        break;
+      }
+    }
+    if (eocdOff < 0) return null;
+
+    const totalEntries = apkBuf.readUInt16LE(eocdOff + 10);
+    const cdSize = apkBuf.readUInt32LE(eocdOff + 12);
+    const cdOffset = apkBuf.readUInt32LE(eocdOff + 16);
+    if (cdOffset + cdSize > apkBuf.length) return null;
+
+    let manifestXml: Buffer | null = null;
+    let cursor = cdOffset;
+    for (let idx = 0; idx < totalEntries && cursor + 46 <= cdOffset + cdSize; idx += 1) {
+      if (apkBuf.readUInt32LE(cursor) !== 0x02014b50) break;
+      const method = apkBuf.readUInt16LE(cursor + 10);
+      const compSize = apkBuf.readUInt32LE(cursor + 20);
+      const nameLen = apkBuf.readUInt16LE(cursor + 28);
+      const extraLen = apkBuf.readUInt16LE(cursor + 30);
+      const commentLen = apkBuf.readUInt16LE(cursor + 32);
+      const localOff = apkBuf.readUInt32LE(cursor + 42);
+      const name = apkBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+      cursor += 46 + nameLen + extraLen + commentLen;
+
+      if (name === 'AndroidManifest.xml') {
+        if (localOff + 30 > apkBuf.length || apkBuf.readUInt32LE(localOff) !== 0x04034b50) {
+          return null;
+        }
+        const lNameLen = apkBuf.readUInt16LE(localOff + 26);
+        const lExtraLen = apkBuf.readUInt16LE(localOff + 28);
+        const dataStart = localOff + 30 + lNameLen + lExtraLen;
+        const compressed = apkBuf.subarray(dataStart, dataStart + compSize);
+        if (method === 0) {
+          manifestXml = compressed;
+        } else if (method === 8) {
+          manifestXml = zlib.inflateRawSync(compressed);
+        }
+        break;
+      }
+    }
+
+    if (!manifestXml || manifestXml.length < 16) return null;
+    const rootType = manifestXml.readUInt16LE(0);
+    const rootHeaderSize = manifestXml.readUInt16LE(2);
+    if (rootType !== 0x0003) return null;
+
+    let versionCodeAttrIndex = -1;
+    let pos = rootHeaderSize;
+    while (pos + 8 <= manifestXml.length) {
+      const chunkType = manifestXml.readUInt16LE(pos);
+      const chunkHeaderSize = manifestXml.readUInt16LE(pos + 2);
+      const chunkSize = manifestXml.readUInt32LE(pos + 4);
+      if (chunkSize < 8 || pos + chunkSize > manifestXml.length) break;
+
+      if (chunkType === 0x0180) {
+        // RES_XML_RESOURCE_MAP_TYPE: 数组索引对应 StringPool 的属性下标
+        const count = Math.floor((chunkSize - chunkHeaderSize) / 4);
+        for (let i = 0; i < count; i += 1) {
+          const resId = manifestXml.readUInt32LE(pos + chunkHeaderSize + i * 4);
+          if (resId === 0x0101021b) {
+            versionCodeAttrIndex = i;
+            break;
+          }
+        }
+      } else if (chunkType === 0x0102 && versionCodeAttrIndex >= 0) {
+        // RES_XML_START_ELEMENT_TYPE (<manifest ...>)
+        const attrStart = manifestXml.readUInt16LE(pos + 24);
+        const attrSize = manifestXml.readUInt16LE(pos + 26) || 20;
+        const attrCount = manifestXml.readUInt16LE(pos + 28);
+        let attrOff = pos + chunkHeaderSize + attrStart;
+        // NOTE: ResXMLTree_attrExt starts immediately after ResXMLTree_node (chunkHeaderSize = 16 bytes)
+        // Standard offset check: if chunkHeaderSize is 16, attributeStart (relative to attrExt) is 20 -> pos + 16 + 20 = pos + 36
+        if (attrStart === 20 && chunkHeaderSize === 16) {
+          attrOff = pos + 36;
+        }
+        for (let a = 0; a < attrCount && attrOff + 20 <= pos + chunkSize; a += 1) {
+          const nameIdx = manifestXml.readInt32LE(attrOff + 4);
+          const dataType = manifestXml.readUInt8(attrOff + 15);
+          const dataVal = manifestXml.readInt32LE(attrOff + 16);
+          if (nameIdx === versionCodeAttrIndex && (dataType === 0x10 || dataType === 0x11)) {
+            return dataVal > 0 ? dataVal : null;
+          }
+          attrOff += attrSize;
+        }
+      }
+
+      pos += chunkSize;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function isReleaseNewer(
@@ -131,6 +244,14 @@ export function isReleaseNewer(
   const cmp = compareSemver(latest.versionName, normCurrent);
   if (cmp > 0) return true;
   if (cmp < 0) return false;
+  if (
+    currentVersionCode > 0 &&
+    currentVersionCode < 10000 &&
+    latest.versionCode >= 10000 &&
+    latest.versionCode === deriveSemverVersionCode(latest.versionName)
+  ) {
+    return false;
+  }
   return latest.versionCode > currentVersionCode;
 }
 
@@ -440,7 +561,7 @@ export async function publishUploadedApk(
   const versionCode =
     Number.isFinite(explicitCode) && explicitCode > 0
       ? Math.floor(explicitCode)
-      : parseVersionCode(notes, versionName);
+      : extractApkVersionCode(params.buffer) ?? parseVersionCode(notes, versionName);
   const forceUpdate = Boolean(params.forceUpdate);
   const checkedAt = new Date().toISOString();
 
@@ -547,10 +668,14 @@ function parseLocalReleaseCandidate(
   const tagName = String(meta.tagName || '').trim() || `v${versionName}`;
   const releaseNotes = String(meta.releaseNotes || '').trim() || `PrismQ Android v${versionName}`;
   const metaCode = Number(meta.versionCode || 0);
-  const versionCode =
+  let versionCode =
     Number.isFinite(metaCode) && metaCode > 0
       ? Math.floor(metaCode)
-      : parseVersionCode(releaseNotes, versionName);
+      : 0;
+  if (versionCode <= 0) {
+    const detectedCode = extractApkVersionCode(fs.readFileSync(filePath));
+    versionCode = detectedCode ?? parseVersionCode(releaseNotes, versionName);
+  }
 
   return {
     filePath,
@@ -754,6 +879,16 @@ export async function syncLatestApkFromGitHub(
         updated: false,
         pushedClients: 0,
         latest: prevState.latest,
+      };
+    }
+
+    if (!cfg.githubRepo) {
+      return {
+        ok: false,
+        updated: false,
+        pushedClients: 0,
+        latest: prevState.latest,
+        error: '未配置 GitHub 仓库（GITHUB_REPO），请上传本地 APK 或先配置仓库',
       };
     }
 

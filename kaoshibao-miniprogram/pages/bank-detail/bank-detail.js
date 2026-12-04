@@ -31,6 +31,9 @@ Page({
         showQrModal: false,
         qrLoading: false,
         qrData: null,
+        // 预取的分享码：后端只对可编辑者/公开题库在详情里返回 shareCode，
+        // 被分享进来的成员需要另行取码，否则转发的卡片会退化成无权访问的 ?id= 路径。
+        shareCode: '',
         formattingCode: false,
         showSelfTestModal: false,
         selfAvail: { single: 0, multiple: 0, boolean: 0, fill: 0, short: 0 },
@@ -70,14 +73,23 @@ Page({
         this.setData({ bank: null, chapters: [], errorText: '' });
     },
 
-    load() {
+    onPullDownRefresh() {
+        this.load(true);
+    },
+
+    load(fromPull) {
         const id = this.data.bankId;
         if (!id) {
+            if (fromPull) wx.stopPullDownRefresh();
             this.setData({ loading: false, errorText: '缺少题库参数' });
             return;
         }
 
-        this.setData({ loading: true, errorText: '' });
+        if (!fromPull && !this.data.bank) {
+            this.setData({ loading: true, errorText: '' });
+        } else {
+            this.setData({ errorText: '' });
+        }
         service
             .fetchBankDetail(id)
             .then((data) => {
@@ -147,10 +159,30 @@ Page({
                     loading: false,
                     isDemo: service.useLocal(),
                 });
+                this.prepareShareCode();
             })
             .catch((err) => {
                 this.setData({ loading: false, errorText: (err && err.message) || '题库详情加载失败' });
+            })
+            .then(() => {
+                if (fromPull) wx.stopPullDownRefresh();
             });
+    },
+
+    /* 成员视角也能拿到可分享的码：详情接口不给 shareCode 时，静默预取一次二维码接口。
+       取不到（例如私有题库未开启分享）就保持为空，由 onShareAppMessage 走安全降级。 */
+    prepareShareCode() {
+        const bank = this.data.bank || {};
+        if (bank.shareCode || service.useLocal()) return;
+        const bankId = this.data.bankId;
+        if (!bankId) return;
+        service
+            .fetchBankShareQr(bankId)
+            .then((res) => {
+                const code = res && res.shareCode ? String(res.shareCode).trim().toUpperCase() : '';
+                if (code && this.data.bankId === bankId) this.setData({ shareCode: code });
+            })
+            .catch(() => {});
     },
 
     startMode(e) {
@@ -402,14 +434,22 @@ Page({
 
     onShareAppMessage() {
         const bank = this.data.bank || {};
-        const code = (this.data.qrData && this.data.qrData.shareCode) || bank.shareCode || '';
-        const path = code
-            ? '/pages/bank-share/bank-share?code=' + encodeURIComponent(code)
-            : '/pages/bank-detail/bank-detail?id=' + encodeURIComponent(this.data.bankId);
-        return {
-            title: '【棱题 · PrismQ】邀请你一起刷《' + (bank.title || '精选练习题库') + '》',
-            path: path,
-        };
+        const code = (this.data.qrData && this.data.qrData.shareCode)
+            || bank.shareCode
+            || this.data.shareCode
+            || '';
+        const card = { imageUrl: '/assets/share/share-cover.png' };
+        if (code) {
+            // 聊天卡片点进来直接落到该题库的加入/预览页，不经过 share-entry 中转。
+            card.title = '【棱题 · PrismQ】邀请你一起刷《' + (bank.title || '精选练习题库') + '》';
+            card.path = '/pages/bank-share/bank-share?code=' + encodeURIComponent(code);
+        } else {
+            // 拿不到分享码时绝不退化成 ?id=：好友无权限会看到「题库不存在或无权访问」。
+            // 退到首页至少能进小程序，标题也不误导成「一起刷某题库」。
+            card.title = '【棱题 · PrismQ】极简 AI 刷题与动态均衡组卷';
+            card.path = '/pages/index/index';
+        }
+        return card;
     },
 
     onShareTimeline() {
@@ -417,6 +457,7 @@ Page({
         return {
             title: '【棱题 · PrismQ】' + (bank.title || '精品题库'),
             query: 'id=' + encodeURIComponent(this.data.bankId),
+            imageUrl: '/assets/share/share-cover.png',
         };
     },
 

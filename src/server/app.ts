@@ -16,6 +16,7 @@ import { createExamsRouter } from './routes/exams.js';
 import { createAiRouter } from './routes/ai.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createAppUpdateRouter } from './routes/appUpdate.js';
+import { createShareApiRouter, createShareLandingRouter } from './routes/share.js';
 
 export function createApp(db: DbClient): express.Express {
   const app = express();
@@ -52,11 +53,15 @@ export function createApp(db: DbClient): express.Express {
   app.use('/api/ai', createAiRouter(db));
   app.use('/api/admin', createAdminRouter(db));
   app.use('/api/app-update', createAppUpdateRouter(db));
+  app.use('/api/share', createShareApiRouter(db));
 
   // 404 for unknown API routes
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API 接口不存在' });
   });
+
+  // 统一分享短链与微信智能落地页（优先于静态文件与 SPA 回退）
+  app.use('/s', createShareLandingRouter(db));
 
   // 托管前端静态资源与 SPA 路由回退
   const clientDistDir = path.resolve(process.cwd(), 'dist/client');

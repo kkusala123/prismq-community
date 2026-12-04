@@ -91,6 +91,48 @@ function truncate(text, max) {
     return str.slice(0, limit) + '…';
 }
 
+function normalizeShareCode(raw) {
+    const cleaned = String(raw || '').trim().toUpperCase();
+    if (!cleaned) return '';
+    const m = cleaned.match(/^(BK|EX)-?([A-Z0-9]{4,12})$/);
+    if (m) return m[1] + '-' + m[2];
+    return cleaned.replace(/[^A-Z0-9-]/g, '');
+}
+
+function extractShareCode(raw) {
+    let text = String(raw || '').trim();
+    if (!text) return '';
+    if (/%[0-9A-Fa-f]{2}/.test(text)) {
+        try {
+            text = decodeURIComponent(text);
+        } catch (e) {}
+    }
+
+    const pathMatch = text.match(/(?:\/s\/|\/banks\/share\/|\/exam\/join\/)([A-Za-z0-9]{2}-[A-Za-z0-9]{4,12}|[A-Za-z0-9]{4,14})/i);
+    if (pathMatch && pathMatch[1]) return normalizeShareCode(pathMatch[1]);
+
+    const queryMatch = text.match(/(?:[?&#](?:code|shareCode|scene)=)([A-Za-z0-9-]{4,16})/i);
+    if (queryMatch && queryMatch[1]) return normalizeShareCode(queryMatch[1]);
+
+    const labelMatch = text.match(/(?:分享码|考试码|题库码|加入码|口令码|code)\s*[:：]?\s*([A-Za-z0-9]{2}-[A-Za-z0-9]{4,12}|[A-Za-z0-9]{4,14})/i);
+    if (labelMatch && labelMatch[1]) return normalizeShareCode(labelMatch[1]);
+
+    const prefixMatch = text.match(/\b((?:BK|EX)-?[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4,10})\b/i);
+    if (prefixMatch && prefixMatch[1]) return normalizeShareCode(prefixMatch[1]);
+
+    const compact = text.trim();
+    if (/^[A-Za-z0-9-]{4,16}$/.test(compact)) return normalizeShareCode(compact);
+
+    const tokenMatches = text.match(/\b[A-Za-z0-9]{6,12}\b/g) || [];
+    for (let i = tokenMatches.length - 1; i >= 0; i -= 1) {
+        const cand = tokenMatches[i].toUpperCase();
+        if (['HTTPS', 'HTTP', 'PRISMQ', 'WECHAT', 'EXAM', 'BANK', 'SHARE'].indexOf(cand) < 0 && /[0-9]/.test(cand)) {
+            return normalizeShareCode(cand);
+        }
+    }
+    return normalizeShareCode(compact);
+}
+
 module.exports = {
     TYPE_LABELS: TYPE_LABELS,
     gradeAnswer: gradeAnswer,
@@ -99,4 +141,6 @@ module.exports = {
     percent: percent,
     shuffle: shuffle,
     truncate: truncate,
+    normalizeShareCode: normalizeShareCode,
+    extractShareCode: extractShareCode,
 };

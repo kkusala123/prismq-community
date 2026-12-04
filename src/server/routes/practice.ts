@@ -53,6 +53,27 @@ function mapQuestionRow(q: Record<string, unknown>): QuestionItem & { bankTitle?
 export function createPracticeRouter(db: DbClient): Router {
   const router = Router();
   const { requireAuth } = createAuthMiddlewares(db);
+  // 校验题库与题目访问权限（私有题库若仅授权了部分章节，强制按章节过滤）
+  const questionAccessSql = `(
+    b.owner_id = $1
+    OR b.visibility = 'public'
+    OR $2 = 'admin'
+    OR EXISTS (
+      SELECT 1 FROM bank_shares bs
+      WHERE bs.bank_id = b.id
+        AND bs.user_id = $1
+        AND (
+          jsonb_array_length(COALESCE(bs.allowed_chapter_ids, '[]'::jsonb)) = 0
+          OR (
+            q.chapter_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements_text(COALESCE(bs.allowed_chapter_ids, '[]'::jsonb)) v
+              WHERE v = q.chapter_id::text
+            )
+          )
+        )
+    )
+  )`;
 
   router.get('/dashboard', requireAuth, async (req, res) => {
     try {
@@ -188,7 +209,7 @@ export function createPracticeRouter(db: DbClient): Router {
 
       const params: unknown[] = [userId];
       const clauses: string[] = [
-        `(b.owner_id = $1 OR b.visibility = 'public' OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1) OR $2 = 'admin')`,
+        questionAccessSql,
       ];
       params.push(req.user!.role);
 
@@ -704,7 +725,7 @@ export function createPracticeRouter(db: DbClient): Router {
       const params: unknown[] = [userId, req.user!.role];
       const clauses: string[] = [
         'r.user_id = $1',
-        `(b.owner_id = $1 OR b.visibility = 'public' OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1) OR $2 = 'admin')`,
+        questionAccessSql,
       ];
 
       if (tab === 'favorites') {
@@ -770,7 +791,7 @@ export function createPracticeRouter(db: DbClient): Router {
 
       const params: unknown[] = [req.user!.userId, req.user!.role, `%${q}%`];
       const clauses: string[] = [
-        `(b.owner_id = $1 OR b.visibility = 'public' OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1) OR $2 = 'admin')`,
+        questionAccessSql,
         `(q.stem ILIKE $3 OR q.explanation ILIKE $3 OR q.options::text ILIKE $3 OR q.answer ILIKE $3)`,
       ];
       if (bankId) {

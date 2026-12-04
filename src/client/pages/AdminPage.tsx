@@ -22,9 +22,14 @@ import {
   Cpu,
   Upload,
   Smartphone,
+  Sparkles,
+  Check,
+  Mail,
+  Send,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { BankAnswerAuditModal } from '../components/BankAnswerAuditModal';
 import type {
   AdminAiJobItem,
   AdminAuditLogItem,
@@ -35,6 +40,10 @@ import type {
   AdminUserItem,
   AppUpdateReleaseInfo,
   AppUpdateSyncResult,
+  ExamQuickPresetConfig,
+  MailConfigView,
+  MailProvider,
+  ResourcePackInfo,
   SystemPolicy,
 } from '../../shared/types.js';
 import {
@@ -88,6 +97,8 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   delete_user: '删除用户',
   update_bank: '修改题库',
   delete_bank: '删除题库',
+  audit_bank_answers: 'AI校答案',
+  apply_ai_answer_audit: '采纳AI纠错',
   update_exam: '管理考场',
   delete_exam: '删除考场',
   delete_ai_job: '清理AI任务',
@@ -128,6 +139,39 @@ export const AdminPage: React.FC = () => {
   const [apkForceUpdate, setApkForceUpdate] = useState(false);
   const [uploadingApk, setUploadingApk] = useState(false);
   const [scanningApk, setScanningApk] = useState(false);
+
+  // Android 资源包热更新（免重装防风控）
+  const [resPackLatest, setResPackLatest] = useState<ResourcePackInfo | null>(null);
+  const [resPackPresets, setResPackPresets] = useState<ExamQuickPresetConfig[]>([]);
+  const [resBannerEnabled, setResBannerEnabled] = useState(true);
+  const [resBannerTitle, setResBannerTitle] = useState('全服在线考试大厅已开放');
+  const [resBannerMsg, setResBannerMsg] = useState('前往「考试」页面点击预设按钮即可一键开启全服考试！');
+  const [resBannerTone, setResBannerTone] = useState<'brand' | 'info' | 'warning'>('brand');
+  const [resReleaseNotes, setResReleaseNotes] = useState('同步最新全服考试预设与公告横幅');
+  const [resSilentUpdate, setResSilentUpdate] = useState(true);
+  const [resZipFile, setResZipFile] = useState<File | null>(null);
+  const [publishingResPack, setPublishingResPack] = useState(false);
+  const [uploadingResZip, setUploadingResZip] = useState(false);
+
+  // 邮件发信配置状态
+  const [mailConfig, setMailConfig] = useState<MailConfigView | null>(null);
+  const [mailProvider, setMailProvider] = useState<MailProvider>('disabled');
+  const [mailFromName, setMailFromName] = useState('棱题 · PrismQ');
+  const [mailFromEmail, setMailFromEmail] = useState('');
+  const [mailSmtpHost, setMailSmtpHost] = useState('');
+  const [mailSmtpPort, setMailSmtpPort] = useState('465');
+  const [mailSmtpSecure, setMailSmtpSecure] = useState(true);
+  const [mailSmtpUser, setMailSmtpUser] = useState('');
+  const [mailSmtpPass, setMailSmtpPass] = useState('');
+  const [mailResendKey, setMailResendKey] = useState('');
+  const [mailTestTo, setMailTestTo] = useState('');
+  const [savingMail, setSavingMail] = useState(false);
+  const [testingMail, setTestingMail] = useState(false);
+  const [mailNotice, setMailNotice] = useState('');
+  const [mailError, setMailError] = useState('');
+
+  // 管理端全局 AI 校题弹窗目标题库
+  const [auditBankTarget, setAuditBankTarget] = useState<AdminBankItem | null>(null);
 
   // 用户管理数据
   const [users, setUsers] = useState<AdminUserItem[]>([]);
@@ -185,16 +229,61 @@ export const AdminPage: React.FC = () => {
 
   const loadAppUpdateInfo = async () => {
     try {
-      const res = await apiFetch<{
-        latest: AppUpdateReleaseInfo | null;
-        connectedClients: number;
-        lastCheckedAt: string | null;
-      }>('/api/app-update/admin/config');
+      const [res, packRes] = await Promise.all([
+        apiFetch<{
+          latest: AppUpdateReleaseInfo | null;
+          connectedClients: number;
+          lastCheckedAt: string | null;
+        }>('/api/app-update/admin/config'),
+        apiFetch<{
+          latest: ResourcePackInfo | null;
+          defaultPresets: ExamQuickPresetConfig[];
+        }>('/api/app-update/admin/resource-pack').catch(() => null),
+      ]);
       setAppUpdateInfo({
         latest: res.latest,
         connectedClients: res.connectedClients,
         lastCheckedAt: res.lastCheckedAt,
       });
+      if (packRes) {
+        setResPackLatest(packRes.latest);
+        const activePresets = packRes.latest?.configPreview?.examPresets;
+        setResPackPresets(
+          activePresets && activePresets.length > 0 ? activePresets : packRes.defaultPresets
+        );
+        const nb = packRes.latest?.configPreview?.noticeBanner;
+        if (nb) {
+          setResBannerEnabled(nb.enabled);
+          setResBannerTitle(nb.title);
+          setResBannerMsg(nb.message);
+          setResBannerTone(nb.tone);
+        }
+        if (packRes.latest?.releaseNotes) {
+          setResReleaseNotes(packRes.latest.releaseNotes);
+        }
+        if (packRes.latest) {
+          setResSilentUpdate(packRes.latest.silentUpdate);
+        }
+      }
+    } catch {
+      // ignore optional widget errors
+    }
+  };
+
+  const loadMailConfig = async () => {
+    try {
+      const res = await apiFetch<{ config: MailConfigView }>('/api/admin/mail-config');
+      const c = res.config;
+      setMailConfig(c);
+      setMailProvider(c.provider);
+      setMailFromName(c.fromName || '棱题 · PrismQ');
+      setMailFromEmail(c.fromEmail || '');
+      setMailSmtpHost(c.smtpHost || '');
+      setMailSmtpPort(String(c.smtpPort || 465));
+      setMailSmtpSecure(c.smtpSecure);
+      setMailSmtpUser(c.smtpUser || '');
+      setMailSmtpPass('');
+      setMailResendKey('');
     } catch {
       // ignore optional widget errors
     }
@@ -206,6 +295,7 @@ export const AdminPage: React.FC = () => {
       const [res] = await Promise.all([
         apiFetch<AdminOverview>('/api/admin/overview'),
         loadAppUpdateInfo(),
+        loadMailConfig(),
       ]);
       setOverview(res);
     } catch (err) {
@@ -280,6 +370,88 @@ export const AdminPage: React.FC = () => {
     } finally {
       setScanningApk(false);
     }
+  };
+
+  const handlePublishResourcePack = async () => {
+    setPublishingResPack(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        latest: ResourcePackInfo;
+        pushedClients: number;
+      }>('/api/app-update/admin/resource-pack/publish-config', {
+        method: 'POST',
+        json: {
+          releaseNotes: resReleaseNotes.trim() || '在线更新资源包配置与考试预设',
+          silentUpdate: resSilentUpdate,
+          minAppVersionCode: 24,
+          config: {
+            noticeBanner: {
+              id: `notice_${Date.now()}`,
+              enabled: resBannerEnabled,
+              title: resBannerTitle.trim() || '系统公告',
+              message: resBannerMsg.trim(),
+              tone: resBannerTone,
+              dismissible: true,
+            },
+            examPresets: resPackPresets.length > 0 ? resPackPresets : undefined,
+          },
+        },
+      });
+      await loadAppUpdateInfo();
+      setBanner({
+        tone: 'success',
+        message: `资源包 #${res.latest.versionCode} (v${res.latest.versionName}) 已打包并热推送到 ${res.pushedClients} 个在线 Android 客户端（免重装 APK）。`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '打包推送资源包失败',
+      });
+    } finally {
+      setPublishingResPack(false);
+    }
+  };
+
+  const handleUploadResourceZip = async () => {
+    if (!resZipFile) {
+      setBanner({ tone: 'error', message: '请先选择要上传的 .zip 资源热更新包' });
+      return;
+    }
+    setUploadingResZip(true);
+    try {
+      const form = new FormData();
+      form.append('file', resZipFile);
+      if (resReleaseNotes.trim()) form.append('releaseNotes', resReleaseNotes.trim());
+      form.append('silentUpdate', resSilentUpdate ? 'true' : 'false');
+      form.append('minAppVersionCode', '24');
+
+      const res = await apiFetch<{
+        ok: boolean;
+        latest: ResourcePackInfo;
+        pushedClients: number;
+      }>('/api/app-update/admin/resource-pack/upload', {
+        method: 'POST',
+        body: form,
+      });
+      await loadAppUpdateInfo();
+      setResZipFile(null);
+      setBanner({
+        tone: 'success',
+        message: `已上传资源包 #${res.latest.versionCode}（${res.latest.fileName}），并热推送给 ${res.pushedClients} 个在线客户端。`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '上传资源热更新包失败',
+      });
+    } finally {
+      setUploadingResZip(false);
+    }
+  };
+
+  const openBankAnswerAuditModal = (bank: AdminBankItem) => {
+    setAuditBankTarget(bank);
   };
 
   const loadUsers = async () => {
@@ -406,14 +578,139 @@ export const AdminPage: React.FC = () => {
       setBanner({
         tone: 'success',
         message: res.policy.allowRegistration
-          ? '已开启公开自助注册，新用户可自行注册普通成员账号。'
-          : '已关闭自助注册，仅管理员可在后台手动开通账号。',
+          ? '已开启账号密码公开自助注册，新用户可自行注册普通成员账号（与微信一键登录独立控制）。'
+          : '已关闭账号密码自助注册，仅管理员可在后台开户（不影响微信一键登录）。',
       });
     } catch (err) {
       setBanner({
         tone: 'error',
         message: err instanceof Error ? err.message : '变更注册策略失败',
       });
+    }
+  };
+
+  const handleToggleWechatAutoRegister = async () => {
+    if (!overview) return;
+    const nextVal = !overview.policy.allowWechatAutoRegister;
+    try {
+      const res = await apiFetch<{ policy: SystemPolicy }>('/api/admin/policy', {
+        method: 'PUT',
+        json: { allowWechatAutoRegister: nextVal },
+      });
+      setOverview((prev) => (prev ? { ...prev, policy: res.policy } : prev));
+      setBanner({
+        tone: 'success',
+        message: res.policy.allowWechatAutoRegister
+          ? '已开启微信一键登录自动建号，新微信用户首次点击可自动生成账号。'
+          : '已关闭微信自动建号，仅已绑定微信的老用户可一键登录。',
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '变更微信注册策略失败',
+      });
+    }
+  };
+
+  const handleToggleRequireEmailVerification = async () => {
+    if (!overview) return;
+    const nextVal = !Boolean(overview.policy.requireEmailVerificationOnRegister);
+    try {
+      const res = await apiFetch<{ policy: SystemPolicy }>('/api/admin/policy', {
+        method: 'PUT',
+        json: { requireEmailVerificationOnRegister: nextVal },
+      });
+      setOverview((prev) => (prev ? { ...prev, policy: res.policy } : prev));
+      setBanner({
+        tone: 'success',
+        message: res.policy.requireEmailVerificationOnRegister
+          ? '已开启「注册强制验证邮箱」：新用户需先收取 6 位邮箱验证码才能完成注册（需确保下方发信服务已启用）。'
+          : '已关闭注册强制验证邮箱，新用户可直接填写邮箱完成注册。',
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '变更邮箱验证策略失败',
+      });
+    }
+  };
+
+  const handleToggleExamResultEmailNotifications = async () => {
+    if (!overview) return;
+    const nextVal = !Boolean(overview.policy.enableExamResultEmailNotifications);
+    try {
+      const res = await apiFetch<{ policy: SystemPolicy }>('/api/admin/policy', {
+        method: 'PUT',
+        json: { enableExamResultEmailNotifications: nextVal },
+      });
+      setOverview((prev) => (prev ? { ...prev, policy: res.policy } : prev));
+      setBanner({
+        tone: 'success',
+        message: res.policy.enableExamResultEmailNotifications
+          ? '已允许发送「考试成绩通知邮件」（仍需用户在个人设置中主动勾选才会发送）。'
+          : '已关闭考试成绩邮件通知（默认推荐；找回密码/绑定邮箱等必要验证码不受影响）。',
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '变更成绩通知策略失败',
+      });
+    }
+  };
+
+  const handleSaveMailConfig = async () => {
+    setSavingMail(true);
+    setMailError('');
+    setMailNotice('');
+    try {
+      const res = await apiFetch<{ config: MailConfigView }>('/api/admin/mail-config', {
+        method: 'PUT',
+        json: {
+          provider: mailProvider,
+          fromName: mailFromName.trim(),
+          fromEmail: mailFromEmail.trim(),
+          smtpHost: mailSmtpHost.trim(),
+          smtpPort: Number(mailSmtpPort) || 465,
+          smtpSecure: mailSmtpSecure,
+          smtpUser: mailSmtpUser.trim(),
+          ...(mailSmtpPass.trim() ? { smtpPass: mailSmtpPass.trim() } : {}),
+          ...(mailResendKey.trim() ? { resendApiKey: mailResendKey.trim() } : {}),
+        },
+      });
+      setMailConfig(res.config);
+      setMailSmtpPass('');
+      setMailResendKey('');
+      setMailNotice(
+        res.config.enabled
+          ? `已保存并启用 ${res.config.provider === 'resend' ? 'Resend API' : 'SMTP'} 发信服务，建议在右侧发送测试邮件验证连通性。`
+          : '已保存邮件配置（当前发信服务处于未启用/停用状态）。'
+      );
+    } catch (err) {
+      setMailError(err instanceof Error ? err.message : '保存邮件配置失败');
+    } finally {
+      setSavingMail(false);
+    }
+  };
+
+  const handleTestMail = async () => {
+    const to = mailTestTo.trim();
+    if (!to || !to.includes('@')) {
+      setMailError('请先填写测试收件邮箱地址');
+      return;
+    }
+    setTestingMail(true);
+    setMailError('');
+    setMailNotice('');
+    try {
+      const res = await apiFetch<{ ok: boolean; latencyMs: number }>('/api/admin/mail-config/test', {
+        method: 'POST',
+        json: { to },
+      });
+      setMailNotice(`测试邮件已成功发出至 ${to}（耗时 ${res.latencyMs}ms），请检查收件箱/垃圾箱。`);
+    } catch (err) {
+      setMailError(err instanceof Error ? err.message : '发送测试邮件失败');
+    } finally {
+      setTestingMail(false);
     }
   };
 
@@ -791,11 +1088,11 @@ export const AdminPage: React.FC = () => {
                   <div className="space-y-3 text-xs">
                     <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
                       <div>
-                        <div className="font-bold text-slate-900">允许公开自助注册</div>
+                        <div className="font-bold text-slate-900">允许账号密码自助注册</div>
                         <div className="mt-0.5 text-[11px] text-slate-500">
                           {overview.policy.allowRegistration
-                            ? '当前任何人可在登录页注册新账号'
-                            : '已关闭，仅限管理员后台创建用户'}
+                            ? '当前任何人可在登录页自行注册账号（不影响微信一键登录）'
+                            : '已关闭账号密码自助注册（不影响微信一键登录）'}
                         </div>
                       </div>
                       <Button
@@ -804,6 +1101,64 @@ export const AdminPage: React.FC = () => {
                         onClick={() => void handleToggleRegistration()}
                       >
                         {overview.policy.allowRegistration ? '已开启' : '已关闭'}
+                      </Button>
+                    </div>
+
+                    <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                      <div>
+                        <div className="font-bold text-slate-900">允许微信一键登录自动建号</div>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {overview.policy.allowWechatAutoRegister
+                            ? '新微信用户首次一键登录自动创建账号（与密码自助注册独立控制）'
+                            : '已关闭微信自动建号，仅已绑定微信的老用户可一键登录'}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant={overview.policy.allowWechatAutoRegister ? 'success' : 'secondary'}
+                        onClick={() => void handleToggleWechatAutoRegister()}
+                      >
+                        {overview.policy.allowWechatAutoRegister ? '已开启' : '已关闭'}
+                      </Button>
+                    </div>
+
+                    <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                      <div>
+                        <div className="font-bold text-slate-900">注册时强制验证邮箱验证码</div>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {overview.policy.requireEmailVerificationOnRegister
+                            ? mailConfig?.enabled
+                              ? '新用户注册需先验证 6 位邮箱验证码（发信服务已就绪）'
+                              : '策略已开启，但下方邮件发信尚未启用（当前暂不生效）'
+                            : '当前关闭，新用户注册无需邮箱验证码（已启用发信后仍可使用忘记密码）'}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant={overview.policy.requireEmailVerificationOnRegister ? 'success' : 'secondary'}
+                        onClick={() => void handleToggleRequireEmailVerification()}
+                      >
+                        {overview.policy.requireEmailVerificationOnRegister ? '已开启' : '已关闭'}
+                      </Button>
+                    </div>
+
+                    <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                      <div>
+                        <div className="font-bold text-slate-900">考试成绩单邮件通知（默认关闭）</div>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {overview.policy.enableExamResultEmailNotifications
+                            ? mailConfig?.enabled
+                              ? '已全局放行，仅向个人设置中主动勾选该通知且已绑定邮箱的正式考场考生发送（找回密码等安全验证码不受影响）'
+                              : '策略已开启，但下方邮件发信尚未启用（当前暂不生效）'
+                            : '默认关闭非必要成绩通知，仅保留找回密码 / 绑定邮箱等必要安全验证码发信'}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant={overview.policy.enableExamResultEmailNotifications ? 'success' : 'secondary'}
+                        onClick={() => void handleToggleExamResultEmailNotifications()}
+                      >
+                        {overview.policy.enableExamResultEmailNotifications ? '已开启' : '已关闭'}
                       </Button>
                     </div>
 
@@ -962,6 +1317,300 @@ export const AdminPage: React.FC = () => {
                     >
                       {apkFile ? `上传「${apkFile.name}」并推送给客户端` : '上传 APK 安装包并推送给客户端'}
                     </Button>
+                  </div>
+                </div>
+              </Card>
+
+              <Card>
+                <CardHeader
+                  title="Android 资源包热更新（免重装防风控）"
+                  subtitle="直接向 Android 客户端下发 .zip 配置与静态资源包，不触发系统安装器（PackageInstaller），彻底避免高频更新 APK 引起的系统/应用商店风控拦截。"
+                  icon={<Sparkles className="h-4 w-4 text-brand-600" />}
+                  action={
+                    <Badge tone={resPackLatest ? 'success' : 'neutral'}>
+                      {resPackLatest ? `当前热更包 #${resPackLatest.versionCode}` : '使用内置默认资源'}
+                    </Badge>
+                  }
+                />
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs">
+                    <div className="font-semibold text-slate-800">当前激活资源包快照</div>
+                    {resPackLatest ? (
+                      <div className="space-y-1 text-slate-600">
+                        <div>
+                          资源包版本：<span className="font-bold text-slate-900">#{resPackLatest.versionCode} (v{resPackLatest.versionName})</span>
+                          <Badge tone={resPackLatest.silentUpdate ? 'brand' : 'warning'} className="ml-2">
+                            {resPackLatest.silentUpdate ? '静默无感热更' : '弹窗确认'}
+                          </Badge>
+                        </div>
+                        <div>
+                          压缩包：{resPackLatest.fileName}（{(resPackLatest.fileSize / 1024).toFixed(1)} KB） · 最低 APK versionCode：{resPackLatest.minAppVersionCode}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-slate-500">
+                          SHA-256: {resPackLatest.sha256}
+                        </div>
+                        <div className="rounded border border-slate-200 bg-white px-2.5 py-1.5 text-slate-700">
+                          {resPackLatest.releaseNotes}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-slate-500">
+                        尚未发布在线资源包。编辑右侧公告与一键考试预设，即可自动生成标准 .zip 并通过 SSE 实时热推送到客户端。
+                      </div>
+                    )}
+
+                    <div className="border-t border-slate-200 pt-2.5">
+                      <label className={LABEL_CLS}>或上传自定义 .zip 资源压缩包</label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="file"
+                          accept=".zip,application/zip"
+                          onChange={(e) => setResZipFile(e.target.files?.[0] ?? null)}
+                          className="max-w-full flex-1 text-[11px] text-slate-600"
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={uploadingResZip}
+                          icon={<Upload className="h-3.5 w-3.5" />}
+                          onClick={() => void handleUploadResourceZip()}
+                        >
+                          上传并热推送
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5 rounded-lg border border-slate-200 p-3.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800">在线打包配置与首页公告热推</span>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={resBannerEnabled}
+                          onChange={(e) => setResBannerEnabled(e.target.checked)}
+                        />
+                        显示客户端首页公告
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="col-span-2">
+                        <label className={LABEL_CLS}>公告标题</label>
+                        <input
+                          type="text"
+                          value={resBannerTitle}
+                          onChange={(e) => setResBannerTitle(e.target.value)}
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                      <div>
+                        <label className={LABEL_CLS}>样式级别</label>
+                        <select
+                          value={resBannerTone}
+                          onChange={(e) => setResBannerTone(e.target.value as 'brand' | 'info' | 'warning')}
+                          className={SELECT_CLS}
+                        >
+                          <option value="brand">品牌高亮</option>
+                          <option value="info">普通通知</option>
+                          <option value="warning">重要提醒</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className={LABEL_CLS}>公告内容</label>
+                      <input
+                        type="text"
+                        value={resBannerMsg}
+                        onChange={(e) => setResBannerMsg(e.target.value)}
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div>
+                      <label className={LABEL_CLS}>热更新日志说明</label>
+                      <input
+                        type="text"
+                        value={resReleaseNotes}
+                        onChange={(e) => setResReleaseNotes(e.target.value)}
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={resSilentUpdate}
+                          onChange={(e) => setResSilentUpdate(e.target.checked)}
+                        />
+                        静默无感热更新（后台自动下载校验切换，无需重装）
+                      </label>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      className="w-full"
+                      loading={publishingResPack}
+                      icon={<Sparkles className="h-3.5 w-3.5" />}
+                      onClick={() => void handlePublishResourcePack()}
+                    >
+                      一键打包 .zip 并实时热推送到客户端
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+
+              <Card>
+                <CardHeader
+                  title="系统邮件发信配置（注册验证码 / 忘记密码）"
+                  description="支持通用 SMTP（465/587，兼容 QQ/163/阿里云/腾讯云 SES）与 Resend HTTPS API（443 出网，免 25 端口）。"
+                  icon={<Mail className="h-4 w-4" />}
+                  action={
+                    <Badge tone={mailConfig?.enabled ? 'success' : 'neutral'}>
+                      {mailConfig?.enabled
+                        ? `已启用 (${mailConfig.provider.toUpperCase()})`
+                        : '未启用'}
+                    </Badge>
+                  }
+                />
+                <div className="space-y-4 text-xs">
+                  {mailError && <Alert tone="error">{mailError}</Alert>}
+                  {mailNotice && <Alert tone="success">{mailNotice}</Alert>}
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className={LABEL_CLS}>发信通道</label>
+                      <select
+                        value={mailProvider}
+                        onChange={(e) => setMailProvider(e.target.value as MailProvider)}
+                        className={SELECT_CLS}
+                      >
+                        <option value="disabled">停用发信</option>
+                        <option value="smtp">通用 SMTP（推荐）</option>
+                        <option value="resend">Resend HTTPS API</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className={LABEL_CLS}>发件人显示名称</label>
+                      <input
+                        type="text"
+                        value={mailFromName}
+                        onChange={(e) => setMailFromName(e.target.value)}
+                        placeholder="棱题 · PrismQ"
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div>
+                      <label className={LABEL_CLS}>发件人邮箱</label>
+                      <input
+                        type="email"
+                        value={mailFromEmail}
+                        onChange={(e) => setMailFromEmail(e.target.value)}
+                        placeholder="noreply@prismq.example.com"
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                  </div>
+
+                  {mailProvider === 'smtp' && (
+                    <div className="grid gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                      <div>
+                        <label className={LABEL_CLS}>SMTP 主机</label>
+                        <input
+                          type="text"
+                          value={mailSmtpHost}
+                          onChange={(e) => setMailSmtpHost(e.target.value)}
+                          placeholder="如 kaoshibao-mail / smtp.qq.com"
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                      <div>
+                        <label className={LABEL_CLS}>端口与加密</label>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            value={mailSmtpPort}
+                            onChange={(e) => setMailSmtpPort(e.target.value)}
+                            placeholder="465"
+                            className={INPUT_CLS}
+                          />
+                          <label className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] font-medium text-slate-700">
+                            <input
+                              type="checkbox"
+                              checked={mailSmtpSecure}
+                              onChange={(e) => setMailSmtpSecure(e.target.checked)}
+                            />
+                            SSL
+                          </label>
+                        </div>
+                      </div>
+                      <div>
+                        <label className={LABEL_CLS}>SMTP 账号（内网免认证可留空）</label>
+                        <input
+                          type="text"
+                          value={mailSmtpUser}
+                          onChange={(e) => setMailSmtpUser(e.target.value)}
+                          placeholder="外网 SMTP 填发信账号"
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                      <div>
+                        <label className={LABEL_CLS}>
+                          SMTP 密码 / 授权码{mailConfig?.hasSmtpPass ? '（已配置，留空不改）' : ''}
+                        </label>
+                        <input
+                          type="password"
+                          value={mailSmtpPass}
+                          onChange={(e) => setMailSmtpPass(e.target.value)}
+                          placeholder={mailConfig?.smtpPassMasked || '输入 SMTP 授权码'}
+                          className={INPUT_CLS}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {mailProvider === 'resend' && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+                      <label className={LABEL_CLS}>
+                        Resend API Key{mailConfig?.hasResendApiKey ? '（已配置，留空保持原密钥）' : ''}
+                      </label>
+                      <input
+                        type="password"
+                        value={mailResendKey}
+                        onChange={(e) => setMailResendKey(e.target.value)}
+                        placeholder={mailConfig?.resendApiKeyMasked || 're_xxxxxxxxx'}
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={savingMail}
+                      icon={<Check className="h-3.5 w-3.5" />}
+                      onClick={() => void handleSaveMailConfig()}
+                    >
+                      保存邮件配置
+                    </Button>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="email"
+                        value={mailTestTo}
+                        onChange={(e) => setMailTestTo(e.target.value)}
+                        placeholder="输入测试收件邮箱"
+                        className="h-8 w-52 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 outline-none focus:border-brand-500"
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={testingMail}
+                        icon={<Send className="h-3.5 w-3.5" />}
+                        onClick={() => void handleTestMail()}
+                      >
+                        发送测试邮件
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </Card>
@@ -1420,6 +2069,14 @@ export const AdminPage: React.FC = () => {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<Sparkles className="h-3.5 w-3.5 text-indigo-600" />}
+                        onClick={() => openBankAnswerAuditModal(b)}
+                      >
+                        AI 答案校验
+                      </Button>
                       <Link to={`/banks/${b.id}`}>
                         <Button size="sm" variant="secondary" icon={<ExternalLink className="h-3.5 w-3.5" />}>
                           管理内容
@@ -1839,6 +2496,16 @@ export const AdminPage: React.FC = () => {
           </div>
         </form>
       </Modal>
+
+      <BankAnswerAuditModal
+        open={Boolean(auditBankTarget)}
+        onClose={() => setAuditBankTarget(null)}
+        bankId={auditBankTarget?.id || ''}
+        bankTitle={auditBankTarget?.title || ''}
+        totalQuestions={auditBankTarget?.questionCount || 0}
+        autoStart={false}
+        onApplied={() => void loadBanks()}
+      />
     </div>
   );
 };

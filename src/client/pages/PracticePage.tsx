@@ -109,7 +109,6 @@ export const PracticePage: React.FC = () => {
   const [defaultShufflePref, setDefaultShufflePref] = useState(
     Boolean(initialPrefs.defaultShuffleQuestions)
   );
-  const [shuffleSeedSeq, setShuffleSeedSeq] = useState(0);
   const [shuffleOptions, setShuffleOptions] = useState(mode === 'random');
   const [excludeMastered, setExcludeMastered] = useState(mode === 'unmastered');
   const [onlyUnanswered, setOnlyUnanswered] = useState(
@@ -380,7 +379,7 @@ export const PracticePage: React.FC = () => {
 
   useEffect(() => {
     void loadSession();
-  }, [bankId, mode, sortBy, shuffleQuestions, shuffleSeedSeq, chapterId, type, difficultyTier, minStar, excludeMastered, onlyUnanswered]);
+  }, [bankId, mode, sortBy, chapterId, type, difficultyTier, minStar, excludeMastered, onlyUnanswered]);
 
   const canSyncBankProgress =
     !loading &&
@@ -586,6 +585,71 @@ export const PracticePage: React.FC = () => {
     );
   };
 
+  const isQuestionUnanswered = (q: QuestionItem): boolean =>
+    !q.record || q.record.answeredCount === 0;
+
+  const shuffleListPreservingAnswers = (
+    list: QuestionItem[],
+    anchorQuestionId?: string
+  ): { next: QuestionItem[]; targetIdx: number } => {
+    const next = [...list];
+    for (let i = next.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [next[i], next[j]] = [next[j], next[i]];
+    }
+    const unansweredPositions: number[] = [];
+    for (let i = 0; i < next.length; i += 1) {
+      if (isQuestionUnanswered(next[i])) unansweredPositions.push(i);
+    }
+    if (
+      unansweredPositions.length >= 2 &&
+      anchorQuestionId &&
+      next[unansweredPositions[0]].id === anchorQuestionId
+    ) {
+      const a = unansweredPositions[0];
+      const b = unansweredPositions[1];
+      [next[a], next[b]] = [next[b], next[a]];
+    }
+    return {
+      next,
+      targetIdx: unansweredPositions.length > 0 ? unansweredPositions[0] : 0,
+    };
+  };
+
+  const reshuffleQuestionsInPlace = (sourceList?: QuestionItem[]) => {
+    const list = sourceList ?? questions;
+    if (list.length === 0) return;
+    clearAutoNextTimer();
+    clearSlideTimer();
+    pendingCommitRef.current = null;
+    const anchorId = list[currentIndexRef.current]?.id;
+    const { next, targetIdx } = shuffleListPreservingAnswers(list, anchorId);
+    setQuestions(next);
+    currentIndexRef.current = targetIdx;
+    setCurrentIndex(targetIdx);
+    setTrackAnimate(false);
+    setTrackOffsetX(0);
+    setOverrideAdjacent(null);
+    setTransitionDir(null);
+  };
+
+  const restoreSequentialOrderInPlace = () => {
+    if (questions.length === 0) return;
+    clearAutoNextTimer();
+    clearSlideTimer();
+    pendingCommitRef.current = null;
+    const activeId = questions[currentIndexRef.current]?.id;
+    const sorted = [...questions].sort((a, b) => a.sortOrder - b.sortOrder);
+    const nextIdx = activeId ? Math.max(0, sorted.findIndex((q) => q.id === activeId)) : 0;
+    setQuestions(sorted);
+    currentIndexRef.current = nextIdx;
+    setCurrentIndex(nextIdx);
+    setTrackAnimate(false);
+    setTrackOffsetX(0);
+    setOverrideAdjacent(null);
+    setTransitionDir(null);
+  };
+
   const resetLocalRoundState = (reshuffle = false) => {
     clearAutoNextTimer();
     clearSlideTimer();
@@ -594,31 +658,30 @@ export const PracticePage: React.FC = () => {
     progressClearedRef.current = false;
     setShowCompletionModal(false);
     setCompletionSnapshot(null);
-    setQuestions((prev) =>
-      prev.map((q) => ({
-        ...q,
-        record: q.record
-          ? {
-              ...q.record,
-              answeredCount: 0,
-              lastAnswer: null,
-              lastIsCorrect: null,
-            }
-          : null,
-      }))
-    );
-    currentIndexRef.current = 0;
-    setCurrentIndex(0);
-    setTrackAnimate(false);
-    setTrackOffsetX(0);
-    setOverrideAdjacent(null);
+    const resetList: QuestionItem[] = questions.map((q) => ({
+      ...q,
+      record: q.record
+        ? {
+            ...q.record,
+            answeredCount: 0,
+            lastAnswer: null,
+            lastIsCorrect: null,
+          }
+        : undefined,
+    }));
     setRoundVersion((v) => v + 1);
     if (reshuffle) {
       if (!shuffleQuestions) {
         setShuffleQuestions(true);
-      } else {
-        setShuffleSeedSeq((s) => s + 1);
       }
+      reshuffleQuestionsInPlace(resetList);
+    } else {
+      setQuestions(resetList);
+      currentIndexRef.current = 0;
+      setCurrentIndex(0);
+      setTrackAnimate(false);
+      setTrackOffsetX(0);
+      setOverrideAdjacent(null);
     }
   };
 
@@ -1000,11 +1063,10 @@ export const PracticePage: React.FC = () => {
                 onClick={() => {
                   if (!shuffleQuestions) {
                     setShuffleQuestions(true);
-                  } else {
-                    setShuffleSeedSeq((s) => s + 1);
                   }
+                  reshuffleQuestionsInPlace();
                 }}
-                title="点击开启乱序出题或重新随机洗牌"
+                title="保留已答题记录，对题库原地随机洗牌"
                 className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
                   shuffleQuestions
                     ? 'border-indigo-500 bg-indigo-50 text-indigo-700'
@@ -1519,7 +1581,15 @@ export const PracticePage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setShuffleQuestions((v) => !v)}
+                onClick={() => {
+                  if (!shuffleQuestions) {
+                    setShuffleQuestions(true);
+                    reshuffleQuestionsInPlace();
+                  } else {
+                    setShuffleQuestions(false);
+                    restoreSequentialOrderInPlace();
+                  }
+                }}
                 className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
                   shuffleQuestions
                     ? 'border-indigo-500 bg-indigo-50 text-indigo-700'

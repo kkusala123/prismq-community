@@ -5,18 +5,21 @@ import {
   BookOpen,
   Globe,
   Lock,
-  Copy,
   Trash2,
   Play,
+  Check,
   Search,
   FileUp,
   Share2,
   KeyRound,
   LogOut,
+  ShieldCheck,
 } from 'lucide-react';
 import type { QuestionBankSummary } from '../../shared/types.js';
+import { extractShareCode } from '../../shared/shareCode.js';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { BankAnswerAuditModal } from '../components/BankAnswerAuditModal';
 import {
   Alert,
   Badge,
@@ -57,6 +60,7 @@ export const BanksPage: React.FC = () => {
   // 分享码加入私密题库弹窗
   const [showJoinModal, setShowJoinModal] = useState(false);
   const [joinCode, setJoinCode] = useState('');
+  const [auditBankTarget, setAuditBankTarget] = useState<QuestionBankSummary | null>(null);
   const [joinPassword, setJoinPassword] = useState('');
   const [joinError, setJoinError] = useState('');
   const [joiningShare, setJoiningShare] = useState(false);
@@ -117,11 +121,15 @@ export const BanksPage: React.FC = () => {
     }
   };
 
-  const handleClone = async (id: string) => {
+  const handleSubscribe = async (id: string, alreadyShared?: boolean) => {
+    if (alreadyShared) {
+      navigate(`/banks/${id}`);
+      return;
+    }
     setCloningId(id);
     try {
-      const res = await apiFetch<{ id: string }>(`/api/banks/${id}/clone`, { method: 'POST' });
-      navigate(`/banks/${res.id}`);
+      await apiFetch(`/api/banks/${id}/subscribe`, { method: 'POST' });
+      void fetchBanks(scope, keyword);
     } finally {
       setCloningId(null);
     }
@@ -137,23 +145,24 @@ export const BanksPage: React.FC = () => {
 
   const handleLeaveShared = async (id: string, title: string) => {
     if (!user) return;
-    if (!window.confirm(`确定退出私密分享题库「${title}」吗？`)) {
+    if (!window.confirm(`确定将共享题库「${title}」从您的共享列表移出吗？`)) {
       return;
     }
-    await apiFetch(`/api/banks/${id}/shares/${user.id}`, { method: 'DELETE' });
+    await apiFetch(`/api/banks/${id}/subscribe`, { method: 'DELETE' });
     void fetchBanks(scope, keyword);
   };
 
   const handleJoinByCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!joinCode.trim()) return;
+    const extracted = extractShareCode(joinCode);
+    if (!extracted) return;
     setJoiningShare(true);
     setJoinError('');
     try {
       const res = await apiFetch<{ bankId: string }>('/api/banks/share/join', {
         method: 'POST',
         json: {
-          shareCode: joinCode.trim().toUpperCase(),
+          shareCode: extracted,
           password: joinPassword.trim(),
         },
       });
@@ -172,7 +181,7 @@ export const BanksPage: React.FC = () => {
     <div className="space-y-4">
       <PageHeader
         title="题库中心"
-        description="管理您的专属私有题库、查看好友私密分享题库，或探索并克隆团队公开共享题库"
+        description="管理您的专属私有题库、查看共享题库，零副本一键加入学习并保持原题库实时同步"
         actions={
           <>
             <Button
@@ -344,7 +353,23 @@ export const BanksPage: React.FC = () => {
                     </Badge>
                     {b.visibility === 'private' && b.sharedWithMe && (
                       <Badge tone="ai">
-                        <Share2 className="h-3 w-3" /> 好友私密分享
+                        <Share2 className="h-3 w-3" /> 快捷方式 · 实时同步
+                      </Badge>
+                    )}
+                    {b.sharedWithMe && b.visibility === 'public' && (
+                      <Badge tone="ai">快捷方式 · 实时同步</Badge>
+                    )}
+                    {b.hasUpdate && (
+                      <Badge tone="warning">
+                        原题库有更新{b.updateCount && b.updateCount > 1 ? ` (+${b.updateCount})` : ''}
+                      </Badge>
+                    )}
+                    {b.shareRole === 'editor' && (
+                      <Badge tone="ai">协作编辑</Badge>
+                    )}
+                    {(b.allowedChapterIds?.length ?? 0) > 0 && (
+                      <Badge tone="warning">
+                        限定 {b.allowedChapterIds!.length} 章
                       </Badge>
                     )}
                     {b.visibility === 'private' &&
@@ -359,6 +384,11 @@ export const BanksPage: React.FC = () => {
 
                   {b.description && (
                     <p className="mt-1 line-clamp-1 text-xs text-[#606266]">{b.description}</p>
+                  )}
+                  {b.hasUpdate && b.lastChangeSummary && (
+                    <p className="mt-1 line-clamp-1 text-xs font-medium text-amber-700">
+                      最新变更：{b.lastChangeSummary}
+                    </p>
                   )}
 
                   <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[#606266] tabular-nums">
@@ -397,15 +427,33 @@ export const BanksPage: React.FC = () => {
                   >
                     开始刷题
                   </Button>
+                  {isOwner && b.questionCount > 0 && (
+                    <Button
+                      size="sm"
+                      variant="ai"
+                      icon={<ShieldCheck className="h-3 w-3" />}
+                      onClick={() => setAuditBankTarget(b)}
+                    >
+                      AI 校题
+                    </Button>
+                  )}
                   {!isOwner && (
                     <Button
                       size="sm"
-                      variant="secondary"
+                      variant={b.sharedWithMe ? 'secondary' : 'outline'}
                       loading={cloningId === b.id}
-                      icon={cloningId !== b.id ? <Copy className="h-3 w-3" /> : undefined}
-                      onClick={() => void handleClone(b.id)}
+                      icon={
+                        cloningId !== b.id ? (
+                          b.sharedWithMe ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Plus className="h-3 w-3" />
+                          )
+                        ) : undefined
+                      }
+                      onClick={() => void handleSubscribe(b.id, b.sharedWithMe)}
                     >
-                      克隆
+                      {b.sharedWithMe ? '已加入' : '加入学习'}
                     </Button>
                   )}
                   {b.sharedWithMe && b.ownerId !== user?.id && (
@@ -528,6 +576,16 @@ export const BanksPage: React.FC = () => {
           </div>
         </form>
       </Modal>
+
+      <BankAnswerAuditModal
+        open={Boolean(auditBankTarget)}
+        onClose={() => setAuditBankTarget(null)}
+        bankId={auditBankTarget?.id || ''}
+        bankTitle={auditBankTarget?.title || ''}
+        totalQuestions={auditBankTarget?.questionCount || 0}
+        autoStart={false}
+        onApplied={() => void fetchBanks(scope, keyword)}
+      />
     </div>
   );
 };

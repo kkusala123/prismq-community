@@ -1,6 +1,9 @@
 {
   "navigationBarTitleText": "成绩报告",
+  "enablePullDownRefresh": true,
+  "backgroundTextStyle": "dark",
   "usingComponents": {
-    "login-panel": "../../components/login-panel/login-panel"
+    "login-panel": "../../components/login-panel/login-panel",
+    "rich-content": "../../components/rich-content/rich-content"
   }
 }

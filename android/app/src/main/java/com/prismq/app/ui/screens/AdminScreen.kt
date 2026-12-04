@@ -33,6 +33,7 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -59,6 +60,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.prismq.app.data.model.AdminAiAuditApplyRequest
+import com.prismq.app.data.model.AdminAiAuditFixItem
+import com.prismq.app.data.model.AdminAiAuditItem
+import com.prismq.app.data.model.AdminAiAuditRequest
 import com.prismq.app.data.model.AdminAiJobItem
 import com.prismq.app.data.model.AdminAuditLogItem
 import com.prismq.app.data.model.AdminBankItem
@@ -75,6 +80,7 @@ import com.prismq.app.data.model.SystemPolicyDto
 import com.prismq.app.data.model.formatDurationSeconds
 import com.prismq.app.data.remote.ApiClient
 import com.prismq.app.ui.MainViewModel
+import com.prismq.app.ui.components.FormattedContentText
 import com.prismq.app.ui.components.KsbBadge
 import com.prismq.app.ui.components.KsbBanner
 import com.prismq.app.ui.components.KsbCard
@@ -82,6 +88,7 @@ import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbLoadingView
 import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
 import kotlinx.coroutines.launch
 
@@ -138,6 +145,7 @@ fun AdminScreen(
     var aiJobs by remember { mutableStateOf<List<AdminAiJobItem>>(emptyList()) }
     var auditLogs by remember { mutableStateOf<List<AdminAuditLogItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
 
     // 弹窗状态
     var showCreateUser by remember { mutableStateOf(false) }
@@ -157,9 +165,20 @@ fun AdminScreen(
     var transferOwnerId by remember { mutableStateOf("") }
     var transferMenuOpen by remember { mutableStateOf(false) }
 
-    fun loadCurrentTab() {
+    var auditBankTarget by remember { mutableStateOf<AdminBankItem?>(null) }
+    var auditRunning by remember { mutableStateOf(false) }
+    var auditStopRequested by remember { mutableStateOf(false) }
+    var auditAutoApply by remember { mutableStateOf(false) }
+    var auditTotal by remember { mutableIntStateOf(0) }
+    var auditScanned by remember { mutableIntStateOf(0) }
+    var auditErr by remember { mutableStateOf<String?>(null) }
+    var auditOnlyIssues by remember { mutableStateOf(true) }
+    var auditItems by remember { mutableStateOf<List<AdminAiAuditItem>>(emptyList()) }
+    var auditApplyingAll by remember { mutableStateOf(false) }
+
+    fun loadCurrentTab(fromPull: Boolean = false) {
         scope.launch {
-            loading = true
+            if (fromPull) isRefreshing = true else loading = true
             bannerErr = null
             try {
                 when (activeTab) {
@@ -177,6 +196,7 @@ fun AdminScreen(
                 bannerErr = ApiClient.parseError(e)
             } finally {
                 loading = false
+                isRefreshing = false
             }
         }
     }
@@ -238,13 +258,18 @@ fun AdminScreen(
             return@Scaffold
         }
 
-        LazyColumn(
+        KsbPullRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { loadCurrentTab(fromPull = true) },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPad),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(innerPad)
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
             if (bannerErr != null) item { KsbBanner(text = bannerErr!!, isError = true) }
             if (bannerMsg != null) item { KsbBanner(text = bannerMsg!!, isError = false) }
 
@@ -323,9 +348,9 @@ fun AdminScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text("允许公开自助注册", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                        Text("允许账号密码自助注册", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                                         Text(
-                                            if (ov.policy.allowRegistration) "所有人可在登录页自行注册账号" else "已关闭，仅管理员可在后台开户",
+                                            if (ov.policy.allowRegistration) "所有人可在登录页自行注册账号（不影响微信一键登录）" else "已关闭账号密码自助注册（不影响微信一键登录）",
                                             fontSize = 11.sp,
                                             color = palette.textSecondary
                                         )
@@ -335,9 +360,38 @@ fun AdminScreen(
                                         onCheckedChange = { next ->
                                             scope.launch {
                                                 try {
-                                                    val res = viewModel.api().updateAdminPolicy(SystemPolicyDto(next))
+                                                    val res = viewModel.api().updateAdminPolicy(ov.policy.copy(allowRegistration = next))
                                                     overview = ov.copy(policy = res.policy)
-                                                    bannerMsg = if (next) "已开启自助注册" else "已关闭公开自助注册"
+                                                    bannerMsg = if (next) "已开启账号密码自助注册（与微信一键登录独立）" else "已关闭账号密码自助注册（不影响微信一键登录）"
+                                                } catch (e: Exception) {
+                                                    bannerErr = ApiClient.parseError(e)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("允许微信一键登录自动建号", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                        Text(
+                                            if (ov.policy.allowWechatAutoRegister) "新微信用户首次一键登录自动创建账号" else "已关闭微信自动建号，仅老用户可一键登录",
+                                            fontSize = 11.sp,
+                                            color = palette.textSecondary
+                                        )
+                                    }
+                                    Switch(
+                                        checked = ov.policy.allowWechatAutoRegister,
+                                        onCheckedChange = { next ->
+                                            scope.launch {
+                                                try {
+                                                    val res = viewModel.api().updateAdminPolicy(ov.policy.copy(allowWechatAutoRegister = next))
+                                                    overview = ov.copy(policy = res.policy)
+                                                    bannerMsg = if (next) "已开启微信一键登录自动建号" else "已关闭微信一键登录自动建号"
                                                 } catch (e: Exception) {
                                                     bannerErr = ApiClient.parseError(e)
                                                 }
@@ -586,6 +640,21 @@ fun AdminScreen(
                             ) {
                                 KsbPrimaryButton(text = "管理内容", onClick = { onOpenBank(b.id) })
                                 KsbOutlineButton(
+                                    text = "AI 校答案",
+                                    borderColor = palette.ai,
+                                    contentColor = palette.ai,
+                                    onClick = {
+                                        auditStopRequested = true
+                                        auditRunning = false
+                                        auditBankTarget = b
+                                        auditTotal = b.questionCount
+                                        auditScanned = 0
+                                        auditErr = null
+                                        auditOnlyIssues = true
+                                        auditItems = emptyList()
+                                    }
+                                )
+                                KsbOutlineButton(
                                     text = if (b.visibility == "public") "转私有" else "设公开",
                                     onClick = {
                                         scope.launch {
@@ -753,6 +822,7 @@ fun AdminScreen(
                     }
                 }
             }
+        }
         }
     }
 
@@ -934,6 +1004,265 @@ fun AdminScreen(
                 )
             },
             dismissButton = { TextButton(onClick = { transferBankTarget = null }) { Text("取消") } }
+        )
+    }
+
+    val auditTarget = auditBankTarget
+    if (auditTarget != null) {
+        fun applyAuditFixes(fixes: List<AdminAiAuditFixItem>) {
+            if (fixes.isEmpty()) return
+            auditApplyingAll = true
+            auditErr = null
+            scope.launch {
+                try {
+                    val res = viewModel.api().applyAdminBankAnswerFixes(
+                        auditTarget.id,
+                        AdminAiAuditApplyRequest(fixes)
+                    )
+                    val fixMap = fixes.associateBy { it.questionId }
+                    auditItems = auditItems.map { item ->
+                        val f = fixMap[item.questionId]
+                        if (f != null) item.copy(currentAnswer = f.answer, verdict = "correct", applied = true)
+                        else item
+                    }
+                    bannerMsg = "已采纳修正 ${res.appliedCount} 道题目"
+                } catch (e: Exception) {
+                    auditErr = ApiClient.parseError(e)
+                } finally {
+                    auditApplyingAll = false
+                }
+            }
+        }
+
+        val incorrectFixes = auditItems
+            .filter { it.verdict == "incorrect" && !it.applied && it.suggestedAnswer.isNotBlank() }
+            .map {
+                AdminAiAuditFixItem(
+                    questionId = it.questionId,
+                    answer = it.suggestedAnswer,
+                    explanation = it.suggestedExplanation.ifBlank { null }
+                )
+            }
+        val correctCnt = auditItems.count { it.verdict == "correct" }
+        val suspectCnt = auditItems.count { it.verdict == "suspect" }
+        val incorrectCnt = auditItems.count { it.verdict == "incorrect" }
+        val shownItems = if (auditOnlyIssues) {
+            auditItems.filter { it.verdict != "correct" || it.applied }
+        } else {
+            auditItems
+        }
+
+        AlertDialog(
+            onDismissRequest = {
+                auditStopRequested = true
+                auditRunning = false
+                auditBankTarget = null
+            },
+            title = {
+                Text(
+                    text = "AI 全局答案校验 · ${auditTarget.title}",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("高置信错答(≥90%)自动修正", fontSize = 12.sp, color = palette.textPrimary)
+                        Switch(
+                            checked = auditAutoApply,
+                            enabled = !auditRunning,
+                            onCheckedChange = { auditAutoApply = it }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KsbPrimaryButton(
+                            text = if (auditRunning) "校验中 $auditScanned/$auditTotal" else if (auditScanned > 0) "重新校验" else "开始全库校验",
+                            enabled = !auditRunning,
+                            onClick = {
+                                auditRunning = true
+                                auditStopRequested = false
+                                auditErr = null
+                                auditItems = emptyList()
+                                auditScanned = 0
+                                scope.launch {
+                                    var offset = 0
+                                    var hasMore = true
+                                    try {
+                                        while (hasMore && !auditStopRequested) {
+                                            val res = viewModel.api().auditAdminBankAnswers(
+                                                auditTarget.id,
+                                                AdminAiAuditRequest(
+                                                    offset = offset,
+                                                    limit = 12,
+                                                    autoApplyHighConfidence = auditAutoApply
+                                                )
+                                            )
+                                            auditTotal = res.totalQuestions
+                                            auditScanned = res.nextOffset.coerceAtMost(res.totalQuestions)
+                                            if (res.items.isNotEmpty()) {
+                                                val seen = auditItems.map { it.questionId }.toSet()
+                                                auditItems = auditItems + res.items.filter { it.questionId !in seen }
+                                            }
+                                            hasMore = res.hasMore && res.processedCount > 0
+                                            offset = res.nextOffset
+                                        }
+                                    } catch (e: Exception) {
+                                        auditErr = ApiClient.parseError(e)
+                                    } finally {
+                                        auditRunning = false
+                                    }
+                                }
+                            }
+                        )
+                        if (auditRunning) {
+                            KsbOutlineButton(
+                                text = "停止",
+                                borderColor = palette.error,
+                                contentColor = palette.error,
+                                onClick = { auditStopRequested = true }
+                            )
+                        }
+                    }
+
+                    if (auditTotal > 0 && (auditRunning || auditScanned > 0)) {
+                        LinearProgressIndicator(
+                            progress = { (auditScanned.toFloat() / auditTotal.coerceAtLeast(1)).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
+                            color = palette.ai,
+                            trackColor = palette.cardElevated
+                        )
+                    }
+
+                    if (auditErr != null) {
+                        KsbBanner(text = auditErr!!, isError = true)
+                    }
+
+                    if (auditItems.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            KsbBadge(text = "一致 $correctCnt", containerColor = palette.successBg, contentColor = palette.success)
+                            KsbBadge(text = "存疑 $suspectCnt", containerColor = palette.warningBg, contentColor = palette.warning)
+                            KsbBadge(text = "错答 $incorrectCnt", containerColor = palette.errorBg, contentColor = palette.error)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = { auditOnlyIssues = !auditOnlyIssues }) {
+                                Text(
+                                    text = if (auditOnlyIssues) "查看全部 (${auditItems.size})" else "仅看异常 (${incorrectCnt + suspectCnt})",
+                                    fontSize = 12.sp
+                                )
+                            }
+                            if (incorrectFixes.isNotEmpty()) {
+                                KsbOutlineButton(
+                                    text = if (auditApplyingAll) "写入中..." else "一键修正 (${incorrectFixes.size})",
+                                    enabled = !auditApplyingAll,
+                                    onClick = { applyAuditFixes(incorrectFixes) }
+                                )
+                            }
+                        }
+
+                        if (shownItems.isEmpty()) {
+                            KsbBanner(text = "已校验题目答案均准确无误！", isError = false)
+                        } else {
+                            shownItems.forEach { item ->
+                                KsbCard(
+                                    borderColor = when {
+                                        item.applied -> palette.brand
+                                        item.verdict == "incorrect" -> palette.error
+                                        item.verdict == "suspect" -> palette.warning
+                                        else -> palette.border
+                                    },
+                                    contentPadding = PaddingValues(10.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            KsbBadge(
+                                                text = when {
+                                                    item.applied -> "已修正"
+                                                    item.verdict == "incorrect" -> "疑似错答"
+                                                    item.verdict == "suspect" -> "存疑"
+                                                    else -> "一致"
+                                                },
+                                                containerColor = when {
+                                                    item.applied -> palette.brandSoft
+                                                    item.verdict == "incorrect" -> palette.errorBg
+                                                    item.verdict == "suspect" -> palette.warningBg
+                                                    else -> palette.successBg
+                                                },
+                                                contentColor = when {
+                                                    item.applied -> palette.brand
+                                                    item.verdict == "incorrect" -> palette.error
+                                                    item.verdict == "suspect" -> palette.warning
+                                                    else -> palette.success
+                                                }
+                                            )
+                                            KsbBadge(text = "${item.confidence}%")
+                                        }
+                                        if (!item.applied && item.verdict != "correct" && item.suggestedAnswer.isNotBlank()) {
+                                            TextButton(
+                                                onClick = {
+                                                    applyAuditFixes(
+                                                        listOf(
+                                                            AdminAiAuditFixItem(
+                                                                questionId = item.questionId,
+                                                                answer = item.suggestedAnswer,
+                                                                explanation = item.suggestedExplanation.ifBlank { null }
+                                                            )
+                                                        )
+                                                    )
+                                                }
+                                            ) {
+                                                Text("采纳 ${item.suggestedAnswer}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    FormattedContentText(
+                                        text = item.stem,
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp,
+                                        color = palette.textPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "原答案：${item.currentAnswer.ifBlank { "空" }}${if (item.suggestedAnswer.isNotBlank()) " · 建议：${item.suggestedAnswer}" else ""}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.brand
+                                    )
+                                    Text(text = "依据：${item.reason}", fontSize = 11.sp, color = palette.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        auditStopRequested = true
+                        auditRunning = false
+                        auditBankTarget = null
+                    }
+                ) {
+                    Text("关闭")
+                }
+            }
         )
     }
 }

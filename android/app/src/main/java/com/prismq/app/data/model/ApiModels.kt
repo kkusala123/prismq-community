@@ -17,7 +17,11 @@ data class HealthResponse(
 @Serializable
 data class BootstrapStatusResponse(
     val needsSetup: Boolean = false,
-    val allowRegistration: Boolean = true
+    val allowRegistration: Boolean = true,
+    val allowWechatAutoRegister: Boolean = true,
+    val wechatLoginEnabled: Boolean = false,
+    val emailEnabled: Boolean = false,
+    val requireEmailVerificationOnRegister: Boolean = false
 )
 
 @Serializable
@@ -25,7 +29,28 @@ data class RegisterRequest(
     val username: String,
     val email: String,
     val password: String,
-    val nickname: String
+    val nickname: String,
+    val emailCode: String = ""
+)
+
+@Serializable
+data class SendEmailCodeRequest(
+    val email: String,
+    val purpose: String
+)
+
+@Serializable
+data class SendEmailCodeResponse(
+    val ok: Boolean = true,
+    val cooldownSeconds: Int = 60,
+    val expiresInMinutes: Int = 10
+)
+
+@Serializable
+data class ResetPasswordRequest(
+    val email: String,
+    val code: String,
+    val newPassword: String
 )
 
 @Serializable
@@ -60,6 +85,8 @@ data class PublicUser(
     val isDisabled: Boolean = false,
     val lastActiveAt: String? = null,
     val totalActiveSeconds: Long = 0,
+    val todayActiveSeconds: Long = 0,
+    val todayPracticeSeconds: Long = 0,
     val settings: UserSettingsDto = UserSettingsDto(),
     val hasPersonalAiKey: Boolean = false,
     val systemAiAvailable: Boolean = false,
@@ -103,14 +130,47 @@ data class OkResponse(
 data class HeartbeatRequest(
     val deltaSeconds: Int,
     val mode: String = "general",
-    val path: String = ""
+    val path: String = "",
+    val buckets: Map<String, Int>? = null,
+    val clientEventId: String? = null
 )
 
 @Serializable
 data class HeartbeatResponse(
     val ok: Boolean = true,
     val usageDate: String = "",
-    val addedSeconds: Int = 0
+    val addedSeconds: Int = 0,
+    val deduplicated: Boolean = false,
+    val todayActiveSeconds: Long = 0,
+    val todayPracticeSeconds: Long = 0,
+    val todayExamSeconds: Long = 0,
+    val totalActiveSeconds: Long = 0,
+    val sharedBankUpdateCount: Int = 0
+)
+
+@Serializable
+data class SharedBankUpdateItem(
+    val bankId: String = "",
+    val title: String = "",
+    val ownerName: String = "",
+    val category: String = "",
+    val contentVersion: Int = 1,
+    val lastSeenVersion: Int = 1,
+    val versionDelta: Int = 1,
+    val lastChangeSummary: String = "",
+    val lastContentUpdatedAt: String = ""
+)
+
+@Serializable
+data class SharedBankUpdatesResponse(
+    val updates: List<SharedBankUpdateItem> = emptyList(),
+    val count: Int = 0
+)
+
+@Serializable
+data class AckBankUpdateResponse(
+    val ok: Boolean = true,
+    val lastSeenVersion: Int = 1
 )
 
 @Serializable
@@ -197,8 +257,17 @@ data class QuestionBankSummary(
     val masteredCount: Int = 0,
     val lastProgressIndex: Int = 0,
     val sharedWithMe: Boolean = false,
+    val shareRole: String? = null,
+    val canEdit: Boolean = false,
+    val canManageShare: Boolean = false,
+    val allowedChapterIds: List<String> = emptyList(),
     val sharedUserCount: Int = 0,
     val shareEnabled: Boolean = false,
+    val contentVersion: Int = 1,
+    val lastChangeSummary: String = "",
+    val lastContentUpdatedAt: String = "",
+    val hasUpdate: Boolean = false,
+    val updateCount: Int = 0,
     val createdAt: String = "",
     val updatedAt: String = ""
 )
@@ -218,7 +287,17 @@ data class CreateBankRequest(
 
 @Serializable
 data class IdResponse(
-    val id: String = ""
+    val id: String = "",
+    val reused: Boolean = false,
+    val message: String = ""
+)
+
+@Serializable
+data class SubscribeBankResponse(
+    val bankId: String = "",
+    val title: String = "",
+    val subscribed: Boolean = true,
+    val alreadyOwner: Boolean = false
 )
 
 @Serializable
@@ -258,7 +337,15 @@ data class BankDetailInfo(
     val visibility: String = "private",
     val cloneCount: Int = 0,
     val canEdit: Boolean = false,
+    val canManageShare: Boolean? = null,
+    val shareRole: String? = null,
+    val allowedChapterIds: List<String> = emptyList(),
     val isSharedWithMe: Boolean = false,
+    val contentVersion: Int = 1,
+    val lastChangeSummary: String = "",
+    val lastContentUpdatedAt: String = "",
+    val hasUpdate: Boolean = false,
+    val updateCount: Int = 0,
     val sharedUserCount: Int = 0,
     val shareEnabled: Boolean = false,
     val shareCode: String = "",
@@ -286,6 +373,30 @@ data class BankShareMember(
     val nickname: String = "",
     val email: String = "",
     val via: String = "direct",
+    val role: String = "viewer",
+    val allowedChapterIds: List<String> = emptyList(),
+    val linkId: String? = null,
+    val linkLabel: String? = null,
+    val createdAt: String = ""
+)
+
+@Serializable
+data class BankShareLinkItem(
+    val id: String = "",
+    val bankId: String = "",
+    val code: String = "",
+    val label: String = "",
+    val role: String = "viewer",
+    val hasPassword: Boolean = false,
+    val expiresAt: String? = null,
+    val maxUses: Int? = null,
+    val usedCount: Int = 0,
+    val remainingUses: Int? = null,
+    val isExpired: Boolean = false,
+    val isFull: Boolean = false,
+    val chapterIds: List<String> = emptyList(),
+    val chapterNames: List<String> = emptyList(),
+    val isActive: Boolean = true,
     val createdAt: String = ""
 )
 
@@ -295,6 +406,10 @@ data class BankShareSettings(
     val shareEnabled: Boolean = false,
     val shareCode: String = "",
     val hasSharePassword: Boolean = false,
+    val shareExpiresAt: String? = null,
+    val shareMaxUses: Int? = null,
+    val mainLinkUsedCount: Int = 0,
+    val links: List<BankShareLinkItem> = emptyList(),
     val members: List<BankShareMember> = emptyList()
 )
 
@@ -303,12 +418,44 @@ data class UpdateBankShareRequest(
     val shareEnabled: Boolean? = null,
     val resetCode: Boolean? = null,
     val sharePassword: String? = null,
-    val clearPassword: Boolean? = null
+    val clearPassword: Boolean? = null,
+    val shareExpiresAt: String? = null,
+    val shareMaxUses: Int? = null
+)
+
+@Serializable
+data class CreateBankShareLinkRequest(
+    val label: String = "",
+    val role: String = "viewer",
+    val password: String = "",
+    val expiresAt: String? = null,
+    val maxUses: Int? = null,
+    val chapterIds: List<String> = emptyList()
+)
+
+@Serializable
+data class CreateBankShareLinkResponse(
+    val link: BankShareLinkItem? = null,
+    val settings: BankShareSettings? = null
+)
+
+@Serializable
+data class DeleteBankShareLinkResponse(
+    val ok: Boolean = true,
+    val settings: BankShareSettings? = null
 )
 
 @Serializable
 data class AddBankShareMemberRequest(
-    val account: String
+    val account: String,
+    val role: String = "viewer",
+    val allowedChapterIds: List<String> = emptyList()
+)
+
+@Serializable
+data class UpdateBankShareMemberRequest(
+    val role: String? = null,
+    val allowedChapterIds: List<String>? = null
 )
 
 @Serializable
@@ -327,7 +474,19 @@ data class SharedBankPreviewItem(
     val visibility: String = "private",
     val questionCount: Int = 0,
     val requiresPassword: Boolean = false,
-    val alreadyAccessible: Boolean = false
+    val alreadyAccessible: Boolean = false,
+    val requiresAuth: Boolean = false,
+    val shareRole: String = "viewer",
+    val expiresAt: String? = null,
+    val maxUses: Int? = null,
+    val usedCount: Int = 0,
+    val remainingUses: Int? = null,
+    val isExpired: Boolean = false,
+    val isFull: Boolean = false,
+    val isOneTime: Boolean = false,
+    val linkLabel: String = "",
+    val chapterIds: List<String> = emptyList(),
+    val chapterNames: List<String> = emptyList()
 )
 
 @Serializable
@@ -418,9 +577,30 @@ data class ShareQrInfoResponse(
     val shareCode: String = "",
     val shareUrl: String = "",
     val miniProgramPath: String = "",
+    val wxaUrlLink: String? = null,
     val qrDataUrl: String = "",
+    val wxacodeUrl: String = "",
+    val wxacodeDataUrl: String? = null,
+    val wxacodeAvailable: Boolean = false,
     val questionCount: Int = 0,
     val requiresPassword: Boolean = false
+)
+
+@Serializable
+data class ShareResolveResponse(
+    val kind: String = "",
+    val code: String = "",
+    val id: String = "",
+    val title: String = "",
+    val description: String = "",
+    val ownerName: String = "",
+    val questionCount: Int = 0,
+    val durationMinutes: Int? = null,
+    val requiresPassword: Boolean = false,
+    val alreadyAccessible: Boolean = false,
+    val webPath: String = "",
+    val miniProgramPath: String = "",
+    val shareUrl: String = ""
 )
 
 @Serializable
@@ -673,6 +853,8 @@ data class ExamSummary(
     val title: String = "",
     val description: String = "",
     val examType: String = "mock",
+    val isGlobal: Boolean = false,
+    val presetKey: String = "",
     val shareCode: String = "",
     val hasPassword: Boolean = false,
     val allowGuest: Boolean = true,
@@ -752,6 +934,7 @@ data class CreateExamRequest(
     val title: String,
     val description: String = "",
     val examType: String = "mock",
+    val isGlobal: Boolean = false,
     val durationMinutes: Int = 60,
     val startsAt: String? = null,
     val endsAt: String? = null,
@@ -778,8 +961,12 @@ data class CreateExamRequest(
 @Serializable
 data class CreateExamResponse(
     val id: String = "",
+    val title: String = "",
     val examType: String = "mock",
+    val isGlobal: Boolean = false,
+    val presetKey: String = "",
     val shareCode: String = "",
+    val durationMinutes: Int = 60,
     val totalScore: Double = 100.0,
     val passScore: Double = 60.0,
     val questionCount: Int = 0,
@@ -789,8 +976,65 @@ data class CreateExamResponse(
 )
 
 @Serializable
+data class QuickCreateExamRequest(
+    val preset: String = "global_standard",
+    val bankId: String? = null,
+    val title: String? = null
+)
+
+@Serializable
+data class ExamQuickPresetDto(
+    val key: String = "global_standard",
+    val label: String = "",
+    val subtitle: String = "",
+    val examType: String = "global",
+    val totalQuestions: Int = 20,
+    val durationMinutes: Int = 30,
+    val strategy: String = "balanced",
+    val passScorePercent: Int = 60,
+    val maxTabSwitches: Int = 5,
+    val strictAntiCheat: Boolean = true,
+    val blockEmulator: Boolean = false
+)
+
+@Serializable
+data class ExamPresetsResponse(
+    val presets: List<ExamQuickPresetDto> = emptyList()
+)
+
+@Serializable
+data class ExamLeaderboardEntryDto(
+    val rank: Int = 0,
+    val userId: String? = null,
+    val participantName: String = "",
+    val score: Double = 0.0,
+    val totalScore: Double = 100.0,
+    val accuracy: Double = 0.0,
+    val correctCount: Int = 0,
+    val totalQuestions: Int = 0,
+    val durationSeconds: Int = 0,
+    val isPassed: Boolean = false,
+    val submittedAt: String = "",
+    val isMe: Boolean = false
+)
+
+@Serializable
+data class ExamLeaderboardResponse(
+    val examId: String = "",
+    val examTitle: String = "",
+    val isGlobal: Boolean = false,
+    val totalScore: Double = 100.0,
+    val passScore: Double = 60.0,
+    val totalParticipants: Int = 0,
+    val myRank: Int? = null,
+    val entries: List<ExamLeaderboardEntryDto> = emptyList()
+)
+
+@Serializable
 data class ExamAssemblyPreviewRequest(
     val bankId: String,
+    val examType: String? = null,
+    val isGlobal: Boolean? = null,
     val totalQuestions: Int = 20,
     val counts: Map<String, Int>? = null,
     val chapterIds: List<String>? = null,
@@ -1082,7 +1326,8 @@ data class AiRateBankResponse(
 
 @Serializable
 data class SystemPolicyDto(
-    val allowRegistration: Boolean = true
+    val allowRegistration: Boolean = true,
+    val allowWechatAutoRegister: Boolean = true
 )
 
 @Serializable
@@ -1335,6 +1580,69 @@ data class AdminAiJobsResponse(
 )
 
 @Serializable
+data class AdminAiAuditRequest(
+    val offset: Int = 0,
+    val limit: Int = 12,
+    val autoApplyHighConfidence: Boolean = false
+)
+
+@Serializable
+data class AdminAiAuditItem(
+    val questionId: String = "",
+    val type: String = "single",
+    val stem: String = "",
+    val options: List<QuestionOption> = emptyList(),
+    val verdict: String = "correct",
+    val currentAnswer: String = "",
+    val suggestedAnswer: String = "",
+    val confidence: Int = 0,
+    val reason: String = "",
+    val suggestedExplanation: String = "",
+    val applied: Boolean = false
+)
+
+@Serializable
+data class AdminAiAuditSummary(
+    val correctCount: Int = 0,
+    val suspectCount: Int = 0,
+    val incorrectCount: Int = 0,
+    val appliedCount: Int = 0
+)
+
+@Serializable
+data class AdminAiAuditResponse(
+    val bankId: String = "",
+    val bankTitle: String = "",
+    val totalQuestions: Int = 0,
+    val offset: Int = 0,
+    val processedCount: Int = 0,
+    val nextOffset: Int = 0,
+    val hasMore: Boolean = false,
+    val modelUsed: String = "",
+    val summary: AdminAiAuditSummary = AdminAiAuditSummary(),
+    val items: List<AdminAiAuditItem> = emptyList()
+)
+
+@Serializable
+data class AdminAiAuditFixItem(
+    val questionId: String,
+    val answer: String,
+    val explanation: String? = null
+)
+
+@Serializable
+data class AdminAiAuditApplyRequest(
+    val fixes: List<AdminAiAuditFixItem>
+)
+
+@Serializable
+data class AdminAiAuditApplyResponse(
+    val ok: Boolean = true,
+    val appliedCount: Int = 0,
+    val skippedCount: Int = 0
+)
+
+@Serializable
 data class AdminAuditLogItem(
     val id: String = "",
     val actorId: String? = null,
@@ -1384,6 +1692,165 @@ data class AppUpdateSyncResponse(
     val pushedClients: Int = 0,
     val latest: AppUpdateReleaseDto? = null,
     val error: String? = null
+)
+
+/* -------------------- Bank AI Answer Audit Jobs -------------------- */
+
+@Serializable
+data class BankAuditItemDto(
+    val questionId: String = "",
+    val type: String = "single",
+    val stem: String = "",
+    val options: List<QuestionOption> = emptyList(),
+    val verdict: String = "correct",
+    val currentAnswer: String = "",
+    val suggestedAnswer: String = "",
+    val confidence: Int = 0,
+    val reason: String = "",
+    val suggestedExplanation: String = "",
+    val applied: Boolean = false
+)
+
+@Serializable
+data class BankAuditJobSummaryDto(
+    val id: String = "",
+    val bankId: String = "",
+    val userId: String = "",
+    val status: String = "queued",
+    val totalQuestions: Int = 0,
+    val processedCount: Int = 0,
+    val correctCount: Int = 0,
+    val suspectCount: Int = 0,
+    val incorrectCount: Int = 0,
+    val appliedCount: Int = 0,
+    val autoApplyHighConfidence: Boolean = false,
+    val progressPct: Int = 0,
+    val progressMessage: String = "",
+    val modelUsed: String = "",
+    val errorMessage: String = "",
+    val createdAt: String = "",
+    val startedAt: String? = null,
+    val finishedAt: String? = null,
+    val updatedAt: String = ""
+)
+
+@Serializable
+data class BankAuditJobDetailDto(
+    val id: String = "",
+    val bankId: String = "",
+    val userId: String = "",
+    val status: String = "queued",
+    val totalQuestions: Int = 0,
+    val processedCount: Int = 0,
+    val correctCount: Int = 0,
+    val suspectCount: Int = 0,
+    val incorrectCount: Int = 0,
+    val appliedCount: Int = 0,
+    val autoApplyHighConfidence: Boolean = false,
+    val progressPct: Int = 0,
+    val progressMessage: String = "",
+    val modelUsed: String = "",
+    val errorMessage: String = "",
+    val createdAt: String = "",
+    val startedAt: String? = null,
+    val finishedAt: String? = null,
+    val updatedAt: String = "",
+    val items: List<BankAuditItemDto> = emptyList()
+)
+
+@Serializable
+data class BankAuditJobsListResponse(
+    val jobs: List<BankAuditJobSummaryDto> = emptyList()
+)
+
+@Serializable
+data class BankAuditJobSingleResponse(
+    val job: BankAuditJobDetailDto = BankAuditJobDetailDto(),
+    val reused: Boolean = false
+)
+
+@Serializable
+data class CreateBankAuditJobRequest(
+    val autoApplyHighConfidence: Boolean = false
+)
+
+@Serializable
+data class UpdateBankAuditItemRequest(
+    val suggestedAnswer: String? = null,
+    val suggestedExplanation: String? = null
+)
+
+@Serializable
+data class BankAuditApplyFixDto(
+    val questionId: String,
+    val answer: String,
+    val explanation: String? = null
+)
+
+@Serializable
+data class ApplyBankAuditJobFixesRequest(
+    val fixes: List<BankAuditApplyFixDto>
+)
+
+@Serializable
+data class ApplyBankAuditJobFixesResponse(
+    val ok: Boolean = true,
+    val appliedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val appliedIds: List<String> = emptyList(),
+    val errors: List<String> = emptyList(),
+    val job: BankAuditJobDetailDto? = null
+)
+
+/* -------------------- Resource Pack OTA Hot-Update -------------------- */
+
+@Serializable
+data class ResourcePackNoticeBannerDto(
+    val id: String = "",
+    val title: String = "",
+    val message: String = "",
+    val tone: String = "brand",
+    val dismissible: Boolean = true,
+    val enabled: Boolean = true
+)
+
+@Serializable
+data class ResourcePackThemeOverridesDto(
+    val brandHex: String? = null,
+    val accentHex: String? = null
+)
+
+@Serializable
+data class ResourcePackConfigDto(
+    val schemaVersion: Int = 1,
+    val noticeBanner: ResourcePackNoticeBannerDto? = null,
+    val examPresets: List<ExamQuickPresetDto> = emptyList(),
+    val strings: Map<String, String> = emptyMap(),
+    val themeOverrides: ResourcePackThemeOverridesDto? = null,
+    val featureFlags: Map<String, Boolean> = emptyMap()
+)
+
+@Serializable
+data class ResourcePackInfoDto(
+    val versionCode: Int = 0,
+    val versionName: String = "",
+    val releaseNotes: String = "",
+    val minAppVersionCode: Int = 0,
+    val silentUpdate: Boolean = true,
+    val fileName: String = "",
+    val fileSize: Long = 0L,
+    val sha256: String = "",
+    val downloadUrl: String = "/api/app-update/resource-pack/download",
+    val publishedAt: String = "",
+    val configPreview: ResourcePackConfigDto? = null
+)
+
+@Serializable
+data class ResourcePackCheckResponse(
+    val hasUpdate: Boolean = false,
+    val currentPackVersion: Int = 0,
+    val appVersionCode: Int = 0,
+    val latest: ResourcePackInfoDto? = null
 )
 
 /* -------------------- UI Label Formatters -------------------- */

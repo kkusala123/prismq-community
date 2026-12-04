@@ -1,17 +1,23 @@
 package com.prismq.app.util
 
+import android.content.ClipData
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Base64
 import androidx.core.content.FileProvider
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -21,6 +27,9 @@ import java.io.File
 import java.io.FileOutputStream
 
 object QrShareUtil {
+
+    private const val WECHAT_PACKAGE = "com.tencent.mm"
+    private const val WECHAT_SHARE_IMG_ACTIVITY = "com.tencent.mm.ui.tools.ShareImgUI"
 
     fun generateQrBitmap(content: String, sizePx: Int = 520): Bitmap {
         val hints = mapOf(
@@ -43,14 +52,74 @@ object QrShareUtil {
         }
     }
 
+    fun decodeDataUrlBitmap(dataUrl: String?): Bitmap? {
+        val raw = dataUrl?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val commaIdx = raw.indexOf(',')
+        val b64 = if (commaIdx >= 0) raw.substring(commaIdx + 1) else raw
+        if (b64.isEmpty()) return null
+        return runCatching {
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.getOrNull()
+    }
+
+    fun isWeChatInstalled(context: Context): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    WECHAT_PACKAGE,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(WECHAT_PACKAGE, 0)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun resolvePreferredMiniProgramLink(shareUrl: String, wxaUrlLink: String?): String {
+        val wxa = wxaUrlLink?.trim().orEmpty()
+        if (wxa.startsWith("http://") || wxa.startsWith("https://")) {
+            return wxa
+        }
+        return shareUrl.trim()
+    }
+
+    fun buildMiniProgramShareText(
+        kindLabel: String,
+        title: String,
+        extraMeta: String,
+        shareCode: String,
+        shareUrl: String,
+        wxaUrlLink: String?
+    ): String {
+        val preferredLink = resolvePreferredMiniProgramLink(shareUrl, wxaUrlLink)
+        val isOfficialWxa = !wxaUrlLink.isNullOrBlank() && preferredLink == wxaUrlLink.trim()
+        val metaPart = if (extraMeta.isNotBlank()) "（$extraMeta）" else ""
+        val linkLine = if (isOfficialWxa) {
+            "微信小程序直达链接：$preferredLink"
+        } else {
+            "微信点击或打开小程序直达：$preferredLink"
+        }
+        val fallbackLine = if (isOfficialWxa && shareUrl.isNotBlank() && shareUrl.trim() != preferredLink) {
+            "\n网页 / 备选链接：${shareUrl.trim()}"
+        } else {
+            ""
+        }
+        return "【棱题 · PrismQ$kindLabel】$title$metaPart\n分享码：$shareCode\n$linkLine$fallbackLine"
+    }
+
     /**
-     * 生成带 PrismQ 品牌标识、标题与分享码的高清分享海报图片，便于微信扫码识别
+     * 生成带 PrismQ 品牌标识、标题与分享码的高清分享海报图片，优先内嵌官方微信小程序太阳码，便于微信扫码或长按直达小程序
      */
     fun generateSharePosterBitmap(
         qrContent: String,
         title: String,
         shareCode: String,
-        subtitle: String
+        subtitle: String,
+        wxacodeDataUrl: String? = null
     ): Bitmap {
         val width = 760
         val height = 980
@@ -86,7 +155,8 @@ object QrShareUtil {
         canvas.drawText(subtitle, width / 2f, 222f, subPaint)
 
         val qrSize = 480
-        val qrBitmap = generateQrBitmap(qrContent, qrSize)
+        val wxaBitmap = decodeDataUrlBitmap(wxacodeDataUrl)
+        val qrBitmap = wxaBitmap ?: generateQrBitmap(qrContent, qrSize)
         val qrLeft = (width - qrSize) / 2f
         val qrTop = 264f
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -100,7 +170,12 @@ object QrShareUtil {
             24f,
             borderPaint
         )
-        canvas.drawBitmap(qrBitmap, qrLeft, qrTop, null)
+        canvas.drawBitmap(
+            qrBitmap,
+            null,
+            Rect(qrLeft.toInt(), qrTop.toInt(), (qrLeft + qrSize).toInt(), (qrTop + qrSize).toInt()),
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        )
 
         val codeBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#EFF6FF")
@@ -120,9 +195,47 @@ object QrShareUtil {
             textSize = 22f
             textAlign = Paint.Align.CENTER
         }
-        canvas.drawText("微信扫一扫或打开 PrismQ 输入分享码加入", width / 2f, 905f, footPaint)
+        val footerText = if (wxaBitmap != null) {
+            "微信扫一扫或长按识别太阳码 · 直达棱题小程序"
+        } else {
+            "微信扫码或打开棱题粘贴分享码即可进入"
+        }
+        canvas.drawText(footerText, width / 2f, 905f, footPaint)
 
         return poster
+    }
+
+    private fun writePosterToCacheUri(context: Context, poster: Bitmap): Uri {
+        val dir = File(context.cacheDir, "shares").apply { mkdirs() }
+        val outFile = File(dir, "prismq_share_${System.currentTimeMillis()}.png")
+        FileOutputStream(outFile).use { fos ->
+            poster.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        return FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            outFile
+        )
+    }
+
+    private fun tryLaunchWeChatDirect(context: Context, baseIntent: Intent): Boolean {
+        val chatComponentIntent = Intent(baseIntent).apply {
+            component = ComponentName(WECHAT_PACKAGE, WECHAT_SHARE_IMG_ACTIVITY)
+        }
+        if (chatComponentIntent.resolveActivity(context.packageManager) != null) {
+            chatComponentIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chatComponentIntent)
+            return true
+        }
+        val pkgIntent = Intent(baseIntent).apply {
+            setPackage(WECHAT_PACKAGE)
+        }
+        if (pkgIntent.resolveActivity(context.packageManager) != null) {
+            pkgIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(pkgIntent)
+            return true
+        }
+        return false
     }
 
     fun sharePosterToWeChatOrChooser(
@@ -130,63 +243,87 @@ object QrShareUtil {
         poster: Bitmap,
         shareText: String,
         preferWeChat: Boolean
-    ): Result<Unit> {
+    ): Result<Boolean> {
         return runCatching {
-            val dir = File(context.cacheDir, "shares").apply { mkdirs() }
-            val outFile = File(dir, "prismq_share_${System.currentTimeMillis()}.png")
-            FileOutputStream(outFile).use { fos ->
-                poster.compress(Bitmap.CompressFormat.PNG, 100, fos)
-            }
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                outFile
-            )
-
+            val uri = writePosterToCacheUri(context, poster)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "image/png"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_TEXT, shareText)
+                clipData = ClipData.newRawUri("prismq_share_poster", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
 
-            if (preferWeChat) {
-                val wxIntent = Intent(intent).apply {
-                    setPackage("com.tencent.mm")
-                }
-                if (wxIntent.resolveActivity(context.packageManager) != null) {
-                    wxIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(wxIntent)
-                    return@runCatching
-                }
+            if (preferWeChat && tryLaunchWeChatDirect(context, intent)) {
+                return@runCatching true
             }
 
-            val chooser = Intent.createChooser(intent, "分享二维码海报").apply {
+            val chooser = Intent.createChooser(intent, "分享太阳码海报").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)
+            false
         }
     }
 
     fun sharePlainTextToWeChatOrChooser(
         context: Context,
         text: String,
-        preferWeChat: Boolean
+        preferWeChat: Boolean,
+        subject: String = "棱题 · PrismQ 分享"
+    ): Result<Boolean> {
+        return runCatching {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            if (preferWeChat && tryLaunchWeChatDirect(context, intent)) {
+                return@runCatching true
+            }
+            val chooser = Intent.createChooser(intent, "分享至微信或其他应用").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+            false
+        }
+    }
+
+    fun sharePlainTextToSystemChooser(
+        context: Context,
+        text: String,
+        subject: String = "棱题 · PrismQ 分享",
+        chooserTitle: String = "通过系统默认分享端点发送链接"
     ): Result<Unit> {
         return runCatching {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, subject)
                 putExtra(Intent.EXTRA_TEXT, text)
             }
-            if (preferWeChat) {
-                val wxIntent = Intent(intent).apply { setPackage("com.tencent.mm") }
-                if (wxIntent.resolveActivity(context.packageManager) != null) {
-                    wxIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(wxIntent)
-                    return@runCatching
-                }
+            val chooser = Intent.createChooser(intent, chooserTitle).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            val chooser = Intent.createChooser(intent, "分享至微信或其他应用").apply {
+            context.startActivity(chooser)
+        }
+    }
+
+    fun sharePosterToSystemChooser(
+        context: Context,
+        poster: Bitmap,
+        shareText: String,
+        chooserTitle: String = "通过系统默认分享端点发送海报"
+    ): Result<Unit> {
+        return runCatching {
+            val uri = writePosterToCacheUri(context, poster)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_TEXT, shareText)
+                clipData = ClipData.newRawUri("prismq_share_poster", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(intent, chooserTitle).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)

@@ -17,10 +17,6 @@ import {
   ClipboardCheck,
   Copy,
   Share2,
-  UserPlus,
-  UserMinus,
-  KeyRound,
-  RefreshCw,
   Check,
   ShieldCheck,
   LogOut,
@@ -35,7 +31,6 @@ import {
   DIFFICULTY_TIER_LABELS,
   QUESTION_TYPE_LABELS,
   sanitizeDisplayName,
-  type BankShareSettings,
   type BankStatsSummary,
   type ChapterItem,
   type DifficultyTier,
@@ -47,6 +42,8 @@ import { apiFetch, downloadWithAuth } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { PrintModal } from '../components/PrintModal';
 import { SelfTestModal } from '../components/SelfTestModal';
+import { BankAnswerAuditModal } from '../components/BankAnswerAuditModal';
+import { BankShareModal } from '../components/BankShareModal';
 import {
   Alert,
   Badge,
@@ -61,30 +58,6 @@ import {
   TEXTAREA_CLS,
 } from '../components/ui';
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // 回退至隐藏文本域复制（兼容内网 HTTP 环境）
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 interface BankDetailResponse {
   bank: {
     id: string;
@@ -96,7 +69,15 @@ interface BankDetailResponse {
     visibility: 'private' | 'public';
     cloneCount: number;
     canEdit: boolean;
+    canManageShare?: boolean;
+    shareRole?: 'owner' | 'admin' | 'editor' | 'viewer' | null;
+    allowedChapterIds?: string[];
     isSharedWithMe?: boolean;
+    contentVersion?: number;
+    lastChangeSummary?: string;
+    lastContentUpdatedAt?: string;
+    hasUpdate?: boolean;
+    updateCount?: number;
     sharedUserCount?: number;
     shareEnabled?: boolean;
     shareCode?: string;
@@ -140,33 +121,13 @@ export const BankDetailPage: React.FC = () => {
   const [editingQ, setEditingQ] = useState<Partial<QuestionItem> | null>(null);
   const [savingQ, setSavingQ] = useState(false);
 
-  // 私密分享弹窗状态
+  // 统一分享与协作弹窗状态
   const [showShareModal, setShowShareModal] = useState(false);
-  const [shareSettings, setShareSettings] = useState<BankShareSettings | null>(null);
-  const [shareLoading, setShareLoading] = useState(false);
-  const [shareSaving, setShareSaving] = useState(false);
-  const [shareError, setShareError] = useState('');
-  const [shareNotice, setShareNotice] = useState('');
-  const [sharePasswordInput, setSharePasswordInput] = useState('');
-  const [inviteAccount, setInviteAccount] = useState('');
-  const [inviting, setInviting] = useState(false);
-  const [copiedFlag, setCopiedFlag] = useState<'link' | 'code' | 'wx' | null>(null);
-
-  // 题库二维码分享弹窗 & 一键代码规范化状态
-  const [showQrModal, setShowQrModal] = useState(false);
-  const [qrLoading, setQrLoading] = useState(false);
-  const [qrError, setQrError] = useState('');
-  const [qrInfo, setQrInfo] = useState<{
-    bankId: string;
-    title: string;
-    shareCode: string;
-    shareUrl: string;
-    qrDataUrl: string;
-    questionCount: number;
-    requiresPassword: boolean;
-  } | null>(null);
   const [formattingCode, setFormattingCode] = useState(false);
   const [formatCodeMsg, setFormatCodeMsg] = useState('');
+  const [subscribingBank, setSubscribingBank] = useState(false);
+  const [showAnswerAuditModal, setShowAnswerAuditModal] = useState(false);
+  const [syncedBannerText, setSyncedBannerText] = useState('');
 
   const loadDetail = async () => {
     if (!id) return;
@@ -180,6 +141,16 @@ export const BankDetailPage: React.FC = () => {
       if (keyword.trim()) qs.set('q', keyword.trim());
       const res = await apiFetch<BankDetailResponse>(`/api/banks/${id}?${qs.toString()}`);
       setDetail(res);
+      if (res.bank.isSharedWithMe && res.bank.hasUpdate) {
+        setSyncedBannerText(
+          `原题库已实时同步最新内容（v${res.bank.contentVersion ?? 1}）：${res.bank.lastChangeSummary || '题库内容已更新'}`
+        );
+        void apiFetch(`/api/banks/${id}/ack-update`, { method: 'POST' })
+          .then(() => {
+            window.dispatchEvent(new CustomEvent('ksb:shared-bank-updates'));
+          })
+          .catch(() => undefined);
+      }
     } finally {
       setLoading(false);
     }
@@ -329,49 +300,25 @@ export const BankDetailPage: React.FC = () => {
 
   const handleClone = async () => {
     if (!detail) return;
-    const res = await apiFetch<{ id: string }>(`/api/banks/${detail.bank.id}/clone`, {
-      method: 'POST',
-    });
+    const res = await apiFetch<{ id: string; reused?: boolean; message?: string }>(
+      `/api/banks/${detail.bank.id}/clone`,
+      { method: 'POST' }
+    );
+    if (res.reused && res.message) {
+      window.alert(res.message);
+    }
     navigate(`/banks/${res.id}`);
   };
 
-  const openShareModal = async () => {
+  const handleSubscribeBank = async () => {
     if (!detail) return;
-    setShowShareModal(true);
-    setShareLoading(true);
-    setShareError('');
-    setShareNotice('');
-    setSharePasswordInput('');
+    setSubscribingBank(true);
     try {
-      const res = await apiFetch<BankShareSettings>(`/api/banks/${detail.bank.id}/shares`);
-      setShareSettings(res);
-    } catch (err) {
-      setShareError(err instanceof Error ? err.message : '加载私密分享设置失败');
+      await apiFetch(`/api/banks/${detail.bank.id}/subscribe`, { method: 'POST' });
+      setFormatCodeMsg('已零副本加入您的「共享给我」列表，原题库更新将自动同步。');
+      void loadDetail();
     } finally {
-      setShareLoading(false);
-    }
-  };
-
-  const openQrShareModal = async () => {
-    if (!detail) return;
-    setShowQrModal(true);
-    setQrLoading(true);
-    setQrError('');
-    try {
-      const res = await apiFetch<{
-        bankId: string;
-        title: string;
-        shareCode: string;
-        shareUrl: string;
-        qrDataUrl: string;
-        questionCount: number;
-        requiresPassword: boolean;
-      }>(`/api/banks/${detail.bank.id}/share-qrcode`);
-      setQrInfo(res);
-    } catch (err) {
-      setQrError(err instanceof Error ? err.message : '生成题库分享二维码失败');
-    } finally {
-      setQrLoading(false);
+      setSubscribingBank(false);
     }
   };
 
@@ -397,95 +344,12 @@ export const BankDetailPage: React.FC = () => {
     }
   };
 
-  const handleUpdateShareSettings = async (patch: {
-    shareEnabled?: boolean;
-    resetCode?: boolean;
-    sharePassword?: string;
-    clearPassword?: boolean;
-  }) => {
-    if (!detail) return;
-    setShareSaving(true);
-    setShareError('');
-    setShareNotice('');
-    try {
-      const res = await apiFetch<BankShareSettings>(
-        `/api/banks/${detail.bank.id}/share-settings`,
-        {
-          method: 'PUT',
-          json: patch,
-        }
-      );
-      setShareSettings(res);
-      if (patch.sharePassword !== undefined || patch.clearPassword) {
-        setSharePasswordInput('');
-      }
-      setShareNotice(
-        patch.resetCode
-          ? '已生成新的私密分享码（旧分享码即时失效）。'
-          : patch.clearPassword
-            ? '已清除访问口令。'
-            : patch.sharePassword !== undefined
-              ? '私密访问口令已保存。'
-              : res.shareEnabled
-                ? '已开启私密分享链接（题库仍保持私有，不会出现在公共广场）。'
-                : '已关闭私密分享链接（已定向授权的用户仍受列表单独控制）。'
-      );
-      void loadDetail();
-    } catch (err) {
-      setShareError(err instanceof Error ? err.message : '更新私密分享设置失败');
-    } finally {
-      setShareSaving(false);
-    }
-  };
-
-  const handleAddShareMember = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!detail || !inviteAccount.trim()) return;
-    setInviting(true);
-    setShareError('');
-    setShareNotice('');
-    try {
-      const res = await apiFetch<{ members: BankShareSettings['members'] }>(
-        `/api/banks/${detail.bank.id}/shares`,
-        {
-          method: 'POST',
-          json: { account: inviteAccount.trim() },
-        }
-      );
-      setShareSettings((prev) => (prev ? { ...prev, members: res.members } : prev));
-      setInviteAccount('');
-      setShareNotice('已授权该用户访问当前私有题库。');
-      void loadDetail();
-    } catch (err) {
-      setShareError(err instanceof Error ? err.message : '添加分享成员失败');
-    } finally {
-      setInviting(false);
-    }
-  };
-
-  const handleRemoveShareMember = async (targetUserId: string) => {
-    if (!detail) return;
-    setShareError('');
-    setShareNotice('');
-    try {
-      const res = await apiFetch<{ ok: boolean; members: BankShareSettings['members'] }>(
-        `/api/banks/${detail.bank.id}/shares/${targetUserId}`,
-        { method: 'DELETE' }
-      );
-      setShareSettings((prev) => (prev ? { ...prev, members: res.members } : prev));
-      setShareNotice('已撤销该用户的访问权限。');
-      void loadDetail();
-    } catch (err) {
-      setShareError(err instanceof Error ? err.message : '移除授权失败');
-    }
-  };
-
   const handleLeaveSharedBank = async () => {
     if (!detail || !user) return;
-    if (!window.confirm(`确定退出私密分享题库「${detail.bank.title}」吗？退出后需重新获取分享才可查看。`)) {
+    if (!window.confirm(`确定将共享题库「${detail.bank.title}」移出您的共享列表吗？`)) {
       return;
     }
-    await apiFetch(`/api/banks/${detail.bank.id}/shares/${user.id}`, { method: 'DELETE' });
+    await apiFetch(`/api/banks/${detail.bank.id}/subscribe`, { method: 'DELETE' });
     navigate('/banks?scope=shared');
   };
 
@@ -578,6 +442,10 @@ export const BankDetailPage: React.FC = () => {
 
   const { bank, chapters, questions, stats } = detail;
   const unratedCount = stats ? Math.max(0, stats.totalCount - stats.ratedCount) : 0;
+  const canManageShare = bank.canManageShare ?? (bank.canEdit && !bank.isSharedWithMe);
+  const allowedChapterIds = bank.allowedChapterIds ?? [];
+  const isChapterScoped = allowedChapterIds.length > 0;
+  const canManageChapters = bank.canEdit && !isChapterScoped;
 
   const buildFilteredPracticeUrl = () => {
     const qs = new URLSearchParams();
@@ -609,13 +477,23 @@ export const BankDetailPage: React.FC = () => {
                 </>
               )}
             </Badge>
-            {bank.visibility === 'private' && bank.isSharedWithMe && (
+            {bank.isSharedWithMe && (
               <Badge tone="ai">
-                <Share2 className="h-3 w-3" /> 好友私密分享
+                <Share2 className="h-3 w-3" /> 快捷方式 · 实时同步
+              </Badge>
+            )}
+            {bank.shareRole === 'editor' && (
+              <Badge tone="ai">
+                <Edit3 className="h-3 w-3" /> 协作编辑
+              </Badge>
+            )}
+            {isChapterScoped && (
+              <Badge tone="warning">
+                限定 {allowedChapterIds.length} 个章节
               </Badge>
             )}
             {bank.visibility === 'private' &&
-              bank.canEdit &&
+              canManageShare &&
               (Boolean(bank.shareEnabled) || (bank.sharedUserCount ?? 0) > 0) && (
                 <Badge tone="ai">
                   <Share2 className="h-3 w-3" /> 已私密分享
@@ -627,34 +505,37 @@ export const BankDetailPage: React.FC = () => {
         description={`${bank.description || '暂无题库描述'} · 创建者：${sanitizeDisplayName(bank.ownerName, '匿名')}`}
         actions={
           <>
-            {bank.canEdit ? (
+            {canManageShare ? (
               <>
                 <Button
                   variant="secondary"
                   icon={<Share2 className="h-3.5 w-3.5 text-indigo-600" />}
-                  onClick={() => void openShareModal()}
+                  onClick={() => setShowShareModal(true)}
                 >
-                  私密分享
+                  分享与协作
                   {(bank.sharedUserCount ?? 0) > 0 ? ` (${bank.sharedUserCount})` : ''}
                 </Button>
                 <Button variant="secondary" onClick={() => void handleToggleVisibility()}>
                   {bank.visibility === 'public' ? '转为私有' : '公开到广场'}
                 </Button>
-                <Button
-                  icon={<FileUp className="h-3.5 w-3.5" />}
-                  onClick={() => navigate(`/import?bankId=${bank.id}&tab=standard-doc`)}
-                >
-                  Excel / Word 导题
-                </Button>
               </>
             ) : (
               <>
                 <Button
-                  variant="secondary"
+                  variant={bank.isSharedWithMe ? 'secondary' : 'primary'}
+                  loading={subscribingBank}
+                  disabled={Boolean(bank.isSharedWithMe)}
+                  icon={bank.isSharedWithMe ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Plus className="h-3.5 w-3.5" />}
+                  onClick={() => void handleSubscribeBank()}
+                >
+                  {bank.isSharedWithMe ? '已在共享列表' : '加入共享学习'}
+                </Button>
+                <Button
+                  variant="outline"
                   icon={<Copy className="h-3.5 w-3.5" />}
                   onClick={() => void handleClone()}
                 >
-                  克隆为私有题库
+                  克隆私有副本
                 </Button>
                 {bank.isSharedWithMe && (
                   <Button
@@ -663,19 +544,38 @@ export const BankDetailPage: React.FC = () => {
                     onClick={() => void handleLeaveSharedBank()}
                     className="text-rose-600"
                   >
-                    退出分享
+                    移出共享
                   </Button>
                 )}
               </>
             )}
-            <Button
-              variant="secondary"
-              icon={<QrCode className="h-3.5 w-3.5 text-brand-600" />}
-              onClick={() => void openQrShareModal()}
-            >
-              二维码 / 微信分享
-            </Button>
-            {bank.canEdit && (
+            {bank.canEdit && !isChapterScoped && (
+              <>
+                <Button
+                  icon={<FileUp className="h-3.5 w-3.5" />}
+                  onClick={() => navigate(`/import?bankId=${bank.id}&tab=standard-doc`)}
+                >
+                  Excel / Word 导题
+                </Button>
+                <Button
+                  variant="ai"
+                  icon={<ShieldCheck className="h-3.5 w-3.5" />}
+                  onClick={() => setShowAnswerAuditModal(true)}
+                >
+                  AI 校题
+                </Button>
+              </>
+            )}
+            {(canManageShare || bank.visibility === 'public') && (
+              <Button
+                variant="secondary"
+                icon={<QrCode className="h-3.5 w-3.5 text-brand-600" />}
+                onClick={() => setShowShareModal(true)}
+              >
+                二维码 / 微信分享
+              </Button>
+            )}
+            {bank.canEdit && !isChapterScoped && (
               <Button
                 variant="secondary"
                 loading={formattingCode}
@@ -803,6 +703,7 @@ export const BankDetailPage: React.FC = () => {
         </button>
       </div>
 
+      {syncedBannerText && <Alert tone="success">{syncedBannerText}</Alert>}
       {formatCodeMsg && <Alert tone="info">{formatCodeMsg}</Alert>}
 
       {/* 题型分类标签条 + DeepSeek 难度/星级评估面板 */}
@@ -830,7 +731,7 @@ export const BankDetailPage: React.FC = () => {
               </span>
             </div>
 
-            {bank.canEdit && stats.totalCount > 0 && (
+            {bank.canEdit && !isChapterScoped && stats.totalCount > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 {ratingProgress && (
                   <>
@@ -866,6 +767,14 @@ export const BankDetailPage: React.FC = () => {
                   onClick={() => void handleAiRateBank({ onlyUnrated: false })}
                 >
                   全库重评
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ai"
+                  icon={<ShieldCheck className="h-3.5 w-3.5" />}
+                  onClick={() => setShowAnswerAuditModal(true)}
+                >
+                  一键核验答案
                 </Button>
               </div>
             )}
@@ -970,7 +879,7 @@ export const BankDetailPage: React.FC = () => {
                   >
                     <Play className="h-3 w-3" />
                   </Link>
-                  {bank.canEdit && (
+                  {canManageChapters && (
                     <button
                       type="button"
                       onClick={() => void handleDeleteChapter(ch.id)}
@@ -984,7 +893,7 @@ export const BankDetailPage: React.FC = () => {
             ))}
           </div>
 
-          {bank.canEdit && (
+          {canManageChapters && (
             <form onSubmit={handleAddChapter} className="mt-4 flex gap-1.5 border-t border-slate-100 pt-3">
               <input
                 type="text"
@@ -1393,216 +1302,17 @@ export const BankDetailPage: React.FC = () => {
         )}
       </Modal>
 
-      {/* 私密分享管理弹窗 */}
-      <Modal
+      {/* 统一分享与协作管理弹窗 */}
+      <BankShareModal
         open={showShareModal}
         onClose={() => setShowShareModal(false)}
-        title={`私密分享 · ${bank.title}`}
-        maxWidthClass="max-w-xl"
-      >
-        <div className="space-y-5">
-          <div className="flex items-start gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 p-3 text-xs leading-relaxed text-indigo-950">
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600" />
-            <span>
-              <strong>保持私有性质：</strong>
-              私密分享不会把题库发布到「公共题库广场」。未获授权或未通过分享口令的其他用户完全不可见；被分享者可刷题/搜题/克隆副本，但无权修改原题库或再次对外查看分享码。
-            </span>
-          </div>
-
-          {shareError && <Alert tone="error">{shareError}</Alert>}
-          {shareNotice && <Alert tone="success">{shareNotice}</Alert>}
-
-          {shareLoading || !shareSettings ? (
-            <div className="py-8 text-center text-xs text-slate-500">正在加载分享设置...</div>
-          ) : (
-            <>
-              {/* 1. 私密分享链接与口令 */}
-              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-bold text-slate-900">方式一：私密分享链接 / 分享码</div>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      开启后，持有分享码（及可选口令）的登录成员可加入该题库
-                    </p>
-                  </div>
-                  <Button
-                    size="sm"
-                    variant={shareSettings.shareEnabled ? 'secondary' : 'primary'}
-                    loading={shareSaving}
-                    onClick={() =>
-                      void handleUpdateShareSettings({ shareEnabled: !shareSettings.shareEnabled })
-                    }
-                  >
-                    {shareSettings.shareEnabled ? '关闭分享链接' : '开启分享链接'}
-                  </Button>
-                </div>
-
-                {shareSettings.shareEnabled && shareSettings.shareCode && (
-                  <div className="space-y-3 border-t border-slate-200 pt-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <code className="flex-1 truncate rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-800">
-                        {`${window.location.origin}/banks/share/${shareSettings.shareCode}`}
-                      </code>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        icon={copiedFlag === 'link' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                        onClick={async () => {
-                          const ok = await copyTextSafe(
-                            `${window.location.origin}/banks/share/${shareSettings.shareCode}`
-                          );
-                          if (ok) {
-                            setCopiedFlag('link');
-                            setTimeout(() => setCopiedFlag(null), 1800);
-                          }
-                        }}
-                      >
-                        {copiedFlag === 'link' ? '已复制链接' : '复制链接'}
-                      </Button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs">
-                        <span className="text-slate-600">分享码：</span>
-                        <span className="rounded bg-brand-50 px-2 py-0.5 font-mono text-sm font-bold tracking-wider text-brand-700">
-                          {shareSettings.shareCode}
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={async () => {
-                            const ok = await copyTextSafe(shareSettings.shareCode);
-                            if (ok) {
-                              setCopiedFlag('code');
-                              setTimeout(() => setCopiedFlag(null), 1800);
-                            }
-                          }}
-                        >
-                          {copiedFlag === 'code' ? '已复制' : '复制码'}
-                        </Button>
-                      </div>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={shareSaving}
-                        icon={<RefreshCw className="h-3.5 w-3.5" />}
-                        onClick={() => void handleUpdateShareSettings({ resetCode: true })}
-                      >
-                        重置分享码
-                      </Button>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-2.5">
-                      <KeyRound className="h-4 w-4 shrink-0 text-slate-500" />
-                      <input
-                        type="text"
-                        value={sharePasswordInput}
-                        onChange={(e) => setSharePasswordInput(e.target.value)}
-                        placeholder={
-                          shareSettings.hasSharePassword
-                            ? '已设置访问口令（输入新口令即可替换）'
-                            : '可选：设置私密访问口令（留空表示无需口令）'
-                        }
-                        className={`${INPUT_CLS} h-8 flex-1 text-xs`}
-                      />
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={shareSaving || !sharePasswordInput.trim()}
-                        onClick={() =>
-                          void handleUpdateShareSettings({
-                            sharePassword: sharePasswordInput.trim(),
-                          })
-                        }
-                      >
-                        保存口令
-                      </Button>
-                      {shareSettings.hasSharePassword && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={shareSaving}
-                          onClick={() => void handleUpdateShareSettings({ clearPassword: true })}
-                          className="text-rose-600"
-                        >
-                          清除口令
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 2. 定向账号授权 */}
-              <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-                <div>
-                  <div className="text-sm font-bold text-slate-900">方式二：定向分享给指定成员</div>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    输入对方注册用户名或邮箱即可精确授权，无需打开分享链接开关
-                  </p>
-                </div>
-
-                <form onSubmit={handleAddShareMember} className="flex gap-2">
-                  <input
-                    type="text"
-                    value={inviteAccount}
-                    onChange={(e) => setInviteAccount(e.target.value)}
-                    placeholder="输入对方用户名或邮箱..."
-                    className={`${INPUT_CLS} flex-1`}
-                  />
-                  <Button
-                    type="submit"
-                    loading={inviting}
-                    icon={!inviting ? <UserPlus className="h-3.5 w-3.5" /> : undefined}
-                  >
-                    授权访问
-                  </Button>
-                </form>
-
-                <div className="border-t border-slate-100 pt-3">
-                  <div className="mb-2 text-xs font-semibold text-slate-600">
-                    已获授权的成员 ({shareSettings.members.length})
-                  </div>
-                  {shareSettings.members.length === 0 ? (
-                    <p className="py-3 text-center text-xs text-slate-400">
-                      暂未向其他成员共享此私有题库
-                    </p>
-                  ) : (
-                    <div className="max-h-52 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-100">
-                      {shareSettings.members.map((m) => (
-                        <div
-                          key={m.userId}
-                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                              <span className="truncate">{m.nickname}</span>
-                              <span className="text-slate-400">@{m.username}</span>
-                              <Badge tone={m.via === 'direct' ? 'brand' : 'ai'}>
-                                {m.via === 'direct' ? '定向授权' : '分享码加入'}
-                              </Badge>
-                            </div>
-                            <div className="truncate text-[11px] text-slate-400">{m.email}</div>
-                          </div>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            icon={<UserMinus className="h-3.5 w-3.5 text-rose-600" />}
-                            onClick={() => void handleRemoveShareMember(m.userId)}
-                            className="shrink-0 text-rose-600"
-                          >
-                            撤销
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-      </Modal>
+        bankId={bank.id}
+        bankTitle={bank.title}
+        visibility={bank.visibility}
+        canManageShare={canManageShare}
+        chapters={chapters}
+        onUpdated={() => void loadDetail()}
+      />
 
       {/* 自由自测组卷弹窗 */}
       <SelfTestModal
@@ -1617,61 +1327,15 @@ export const BankDetailPage: React.FC = () => {
         }}
       />
 
-      {/* 题库二维码与微信分享弹窗 */}
-      <Modal
-        open={showQrModal}
-        onClose={() => setShowQrModal(false)}
-        title={`二维码与微信分享 · ${bank.title}`}
-      >
-        {qrLoading ? (
-          <div className="py-10 text-center text-xs text-slate-500">正在生成题库分享二维码...</div>
-        ) : qrError ? (
-          <Alert tone="error">{qrError}</Alert>
-        ) : qrInfo ? (
-          <div className="space-y-4 text-center">
-            <div className="mx-auto inline-block rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-              <img
-                src={qrInfo.qrDataUrl}
-                alt="题库分享二维码"
-                className="mx-auto h-56 w-56 rounded-lg object-contain"
-              />
-              <div className="mt-2 font-mono text-sm font-bold tracking-wider text-brand-700">
-                分享码：{qrInfo.shareCode}
-              </div>
-              <div className="mt-0.5 text-[11px] text-slate-500">
-                共 {qrInfo.questionCount} 道题
-                {qrInfo.requiresPassword ? ' · 需口令访问' : ''}
-              </div>
-            </div>
-            <p className="text-xs text-slate-500">
-              可保存二维码图片发送至微信好友/学习群，好友微信扫码或在 PrismQ 中输入分享码即可加入刷题。
-            </p>
-            <div className="flex flex-wrap justify-center gap-2">
-              <Button
-                variant="secondary"
-                icon={copiedFlag === 'wx' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                onClick={async () => {
-                  const wxText = `【PrismQ 棱题题库分享】${qrInfo.title}（${qrInfo.questionCount}题）\n分享码：${qrInfo.shareCode}\n链接：${qrInfo.shareUrl}`;
-                  const ok = await copyTextSafe(wxText);
-                  if (ok) {
-                    setCopiedFlag('wx');
-                    setTimeout(() => setCopiedFlag(null), 1800);
-                  }
-                }}
-              >
-                {copiedFlag === 'wx' ? '已复制微信文案' : '复制微信分享文案'}
-              </Button>
-              <a
-                href={qrInfo.qrDataUrl}
-                download={`PrismQ_题库_${qrInfo.shareCode}.png`}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-brand-600 px-4 text-xs font-semibold text-white transition hover:bg-brand-700"
-              >
-                <Download className="h-3.5 w-3.5" /> 保存二维码图片
-              </a>
-            </div>
-          </div>
-        ) : null}
-      </Modal>
+      <BankAnswerAuditModal
+        open={showAnswerAuditModal}
+        onClose={() => setShowAnswerAuditModal(false)}
+        bankId={bank.id}
+        bankTitle={bank.title}
+        totalQuestions={stats?.totalCount ?? questions.length}
+        autoStart={false}
+        onApplied={() => void loadDetail()}
+      />
     </div>
   );
 };

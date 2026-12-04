@@ -47,14 +47,24 @@ Page({
         this.setData({ stats: Object.assign({}, EMPTY_STATS) });
     },
 
+    onPullDownRefresh() {
+        const user = service.getUser() || {};
+        this.setData({
+            user: user,
+            avatarChar: this.firstChar(user.nickname || user.username),
+            roleLabel: user.role === 'admin' ? '管理员' : '成员',
+        });
+        this.loadStats(true);
+    },
+
     firstChar(name) {
         const str = String(name || '').trim();
         if (!str) return '?';
         return str.slice(0, 1).toUpperCase();
     },
 
-    loadStats() {
-        this.setData({ loading: true });
+    loadStats(fromPull) {
+        if (!fromPull) this.setData({ loading: true });
         service
             .fetchDashboard()
             .then((data) => {
@@ -63,6 +73,9 @@ Page({
             .catch((err) => {
                 this.setData({ loading: false });
                 wx.showToast({ title: (err && err.message) || '学习统计加载失败', icon: 'none' });
+            })
+            .then(() => {
+                if (fromPull) wx.stopPullDownRefresh();
             });
     },
 

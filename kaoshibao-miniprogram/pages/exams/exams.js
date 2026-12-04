@@ -451,11 +451,13 @@ Page({
             return {
                 title: '【棱题 · PrismQ】邀请你参加《' + (qr.title || '在线考试') + '》',
                 path: '/pages/exam-take/exam-take?shareCode=' + encodeURIComponent(qr.shareCode),
+                imageUrl: '/assets/share/share-cover.png',
             };
         }
         return {
             title: '【棱题 · PrismQ】在线考场与智能测评',
             path: '/pages/exams/exams',
+            imageUrl: '/assets/share/share-cover.png',
         };
     },
 

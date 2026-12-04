@@ -162,7 +162,6 @@ fun PracticeScreen(
 
     var reciteMode by remember { mutableStateOf(initialRecite) }
     var shuffleQuestions by remember { mutableStateOf(mode == "random") }
-    var shuffleNonce by remember { mutableIntStateOf(0) }
     var shuffleOptions by remember { mutableStateOf(mode == "random") }
     var excludeMastered by remember { mutableStateOf(mode == "unmastered") }
     var onlyUnanswered by remember { mutableStateOf(mode == "unanswered") }
@@ -206,8 +205,6 @@ fun PracticeScreen(
         bankId,
         mode,
         sortBy,
-        shuffleQuestions,
-        shuffleNonce,
         chapterId,
         typeFilter,
         difficultyTierFilter,
@@ -417,6 +414,45 @@ fun PracticeScreen(
         }
     }
 
+    fun isQuestionUnanswered(q: QuestionItem): Boolean =
+        redoIds[q.id] == true || (!submittedMap.containsKey(q.id) && (q.record?.answeredCount ?: 0) == 0)
+
+    fun reshuffleQuestionsInPlace(sourceList: List<QuestionItem> = questions) {
+        if (sourceList.isEmpty()) return
+        autoNextJob?.cancel()
+        val anchorId = sourceList.getOrNull(pagerState.currentPage)?.id
+        val next = sourceList.shuffled().toMutableList()
+        val unansweredPositions = next.indices.filter { isQuestionUnanswered(next[it]) }
+        if (unansweredPositions.size >= 2 && anchorId != null && next[unansweredPositions.first()].id == anchorId) {
+            val a = unansweredPositions[0]
+            val b = unansweredPositions[1]
+            val tmp = next[a]
+            next[a] = next[b]
+            next[b] = tmp
+        }
+        questions = next
+        val targetIdx = unansweredPositions.firstOrNull() ?: 0
+        scope.launch {
+            if (next.isNotEmpty()) {
+                pagerState.scrollToPage(targetIdx.coerceIn(0, next.lastIndex))
+            }
+        }
+    }
+
+    fun restoreSequentialOrderInPlace() {
+        if (questions.isEmpty()) return
+        autoNextJob?.cancel()
+        val activeId = questions.getOrNull(pagerState.currentPage)?.id
+        val sorted = questions.sortedBy { it.sortOrder }
+        val targetIdx = if (activeId != null) sorted.indexOfFirst { it.id == activeId }.coerceAtLeast(0) else 0
+        questions = sorted
+        scope.launch {
+            if (sorted.isNotEmpty()) {
+                pagerState.scrollToPage(targetIdx.coerceIn(0, sorted.lastIndex))
+            }
+        }
+    }
+
     fun clearLocalAndRestart(reshuffle: Boolean) {
         autoNextJob?.cancel()
         showCompletionDialog = false
@@ -424,7 +460,7 @@ fun PracticeScreen(
         progressClearedForRound = false
         completionSnapshot = null
         submittedMap.clear()
-        questions = questions.map { item ->
+        val resetList = questions.map { item ->
             redoIds[item.id] = true
             item.copy(
                 record = item.record?.copy(
@@ -434,16 +470,15 @@ fun PracticeScreen(
                 )
             )
         }
-        scope.launch {
-            if (questions.isNotEmpty()) {
-                pagerState.scrollToPage(0)
-            }
-        }
         if (reshuffle) {
-            if (!shuffleQuestions) {
-                shuffleQuestions = true
-            } else {
-                shuffleNonce += 1
+            shuffleQuestions = true
+            reshuffleQuestionsInPlace(resetList)
+        } else {
+            questions = resetList
+            scope.launch {
+                if (resetList.isNotEmpty()) {
+                    pagerState.scrollToPage(0)
+                }
             }
         }
     }
@@ -525,9 +560,8 @@ fun PracticeScreen(
                         onClick = {
                             if (!shuffleQuestions) {
                                 shuffleQuestions = true
-                            } else {
-                                shuffleNonce += 1
                             }
+                            reshuffleQuestionsInPlace()
                         },
                         shape = RoundedCornerShape(50),
                         leadingIcon = { Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(15.dp)) },
@@ -916,7 +950,13 @@ fun PracticeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("每次刷题乱序出题", fontSize = 13.sp, color = palette.textPrimary)
-                    Switch(checked = shuffleQuestions, onCheckedChange = { shuffleQuestions = it })
+                    Switch(
+                        checked = shuffleQuestions,
+                        onCheckedChange = { checked ->
+                            shuffleQuestions = checked
+                            if (checked) reshuffleQuestionsInPlace() else restoreSequentialOrderInPlace()
+                        }
+                    )
                 }
 
                 Row(

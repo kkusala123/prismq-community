@@ -16,6 +16,7 @@ interface AuthContextValue {
     email: string;
     password: string;
     nickname?: string;
+    emailCode?: string;
   }) => Promise<void>;
   logout: () => void;
   refreshUser: () => Promise<void>;
@@ -26,12 +27,40 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+const USAGE_LEADER_KEY = 'prismq_usage_leader';
+const LEADER_TTL_MS = 6000;
+const IDLE_GENERAL_MS = 120 * 1000;
+const IDLE_STUDY_MS = 180 * 1000;
+
+interface UsageBuckets {
+  general: number;
+  practice: number;
+  exam: number;
+}
+
+function makeClientEventId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `evt-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function resolveUsageMode(pathname: string): keyof UsageBuckets {
+  if (pathname.startsWith('/practice')) return 'practice';
+  if (pathname.startsWith('/exam/join')) return 'exam';
+  return 'general';
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<PublicUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isStandalonePwa, setIsStandalonePwa] = useState(false);
-  const pendingUsageSecRef = useRef(0);
+  const bucketsRef = useRef<UsageBuckets>({ general: 0, practice: 0, exam: 0 });
+  const tabIdRef = useRef<string>(makeClientEventId());
+  const lastTickAtRef = useRef<number>(Date.now());
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const flushFnRef = useRef<((keepalive: boolean) => void) | null>(null);
 
   const refreshUser = useCallback(async () => {
     const token = getAuthToken();
@@ -57,27 +86,120 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     if (!user?.id) {
-      pendingUsageSecRef.current = 0;
+      bucketsRef.current = { general: 0, practice: 0, exam: 0 };
+      flushFnRef.current = null;
       return;
     }
 
-    const resolveUsageMode = (pathname: string): 'practice' | 'exam' | 'general' => {
-      if (pathname.startsWith('/practice')) return 'practice';
-      if (pathname.startsWith('/exam/join')) return 'exam';
-      return 'general';
+    const tabId = tabIdRef.current;
+    lastTickAtRef.current = Date.now();
+    lastActivityAtRef.current = Date.now();
+
+    const tryAcquireLeaderLease = (force = false): boolean => {
+      const now = Date.now();
+      try {
+        const raw = localStorage.getItem(USAGE_LEADER_KEY);
+        if (raw && !force) {
+          const parsed = JSON.parse(raw) as { tabId?: string; expiresAt?: number };
+          if (parsed.tabId && parsed.tabId !== tabId && Number(parsed.expiresAt ?? 0) > now) {
+            return false;
+          }
+        }
+        localStorage.setItem(
+          USAGE_LEADER_KEY,
+          JSON.stringify({ tabId, expiresAt: now + LEADER_TTL_MS })
+        );
+        return true;
+      } catch {
+        return true;
+      }
+    };
+
+    const releaseLeaderLease = () => {
+      try {
+        const raw = localStorage.getItem(USAGE_LEADER_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as { tabId?: string };
+        if (parsed.tabId === tabId) {
+          localStorage.removeItem(USAGE_LEADER_KEY);
+        }
+      } catch {
+        // 忽略存储异常
+      }
+    };
+
+    const markActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityAtRef.current > 1000) {
+        lastActivityAtRef.current = now;
+      }
+      if (document.visibilityState === 'visible') {
+        tryAcquireLeaderLease(true);
+      }
+    };
+
+    const sumBuckets = (b: UsageBuckets) => b.general + b.practice + b.exam;
+
+    const handleHeartbeatResponse = (data: {
+      todayActiveSeconds?: number;
+      totalActiveSeconds?: number;
+      sharedBankUpdateCount?: number;
+    } | null) => {
+      if (!data) return;
+      if (
+        typeof data.totalActiveSeconds === 'number' ||
+        typeof data.todayActiveSeconds === 'number'
+      ) {
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(typeof data.totalActiveSeconds === 'number'
+                  ? { totalActiveSeconds: data.totalActiveSeconds }
+                  : {}),
+                ...(typeof data.todayActiveSeconds === 'number'
+                  ? { todayActiveSeconds: data.todayActiveSeconds }
+                  : {}),
+              }
+            : prev
+        );
+      }
+      if (Number(data.sharedBankUpdateCount ?? 0) > 0) {
+        window.dispatchEvent(
+          new CustomEvent('ksb:shared-bank-updates', {
+            detail: { count: Number(data.sharedBankUpdateCount) },
+          })
+        );
+      }
+    };
+
+    const restoreBuckets = (snapshot: UsageBuckets) => {
+      const cur = bucketsRef.current;
+      cur.general = Math.min(120, cur.general + snapshot.general);
+      cur.practice = Math.min(120, cur.practice + snapshot.practice);
+      cur.exam = Math.min(120, cur.exam + snapshot.exam);
     };
 
     const flushHeartbeat = (keepalive: boolean) => {
-      const sec = Math.min(120, Math.round(pendingUsageSecRef.current));
       const token = getAuthToken();
-      if (!token || sec <= 0) return;
-      pendingUsageSecRef.current = 0;
+      const snapshot: UsageBuckets = {
+        general: Math.min(180, Math.round(bucketsRef.current.general)),
+        practice: Math.min(180, Math.round(bucketsRef.current.practice)),
+        exam: Math.min(180, Math.round(bucketsRef.current.exam)),
+      };
+      const total = sumBuckets(snapshot);
+      if (!token || total <= 0) return;
+
+      bucketsRef.current = { general: 0, practice: 0, exam: 0 };
       const pathname = window.location.pathname;
       const payload = {
-        deltaSeconds: sec,
+        deltaSeconds: total,
         mode: resolveUsageMode(pathname),
+        buckets: snapshot,
+        clientEventId: makeClientEventId(),
         path: pathname,
       };
+
       if (keepalive) {
         void fetch('/api/auth/heartbeat', {
           method: 'POST',
@@ -89,41 +211,89 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           keepalive: true,
         }).catch(() => undefined);
       } else {
-        void apiFetch('/api/auth/heartbeat', {
+        void apiFetch<{
+          todayActiveSeconds?: number;
+          totalActiveSeconds?: number;
+          sharedBankUpdateCount?: number;
+        }>('/api/auth/heartbeat', {
           method: 'POST',
           json: payload,
-        }).catch(() => undefined);
+        })
+          .then(handleHeartbeatResponse)
+          .catch(() => {
+            // 弱网失败回退秒数，待下轮合并补偿
+            restoreBuckets(snapshot);
+          });
       }
     };
 
+    flushFnRef.current = flushHeartbeat;
+
+    // 首次登录/进入时抢占一次心跳以拉取当日时长与共享题库更新提醒
+    if (document.visibilityState === 'visible') {
+      tryAcquireLeaderLease(true);
+    }
+
     const tickTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        pendingUsageSecRef.current += 1;
-        if (pendingUsageSecRef.current >= 30) {
-          flushHeartbeat(false);
-        }
+      const now = Date.now();
+      const elapsedSec = Math.min(5, Math.max(0, (now - lastTickAtRef.current) / 1000));
+      lastTickAtRef.current = now;
+
+      if (document.visibilityState !== 'visible') return;
+      if (!tryAcquireLeaderLease(false)) return;
+
+      const mode = resolveUsageMode(window.location.pathname);
+      const idleLimit = mode === 'general' ? IDLE_GENERAL_MS : IDLE_STUDY_MS;
+      if (now - lastActivityAtRef.current > idleLimit) {
+        return;
+      }
+
+      bucketsRef.current[mode] += elapsedSec;
+      if (sumBuckets(bucketsRef.current) >= 30) {
+        flushHeartbeat(false);
       }
     }, 1000);
 
+    const onFocus = () => {
+      lastTickAtRef.current = Date.now();
+      markActivity();
+    };
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && pendingUsageSecRef.current >= 5) {
-        flushHeartbeat(true);
+      if (document.visibilityState === 'hidden') {
+        if (sumBuckets(bucketsRef.current) >= 1) {
+          flushHeartbeat(true);
+        }
+        releaseLeaderLease();
+      } else {
+        lastTickAtRef.current = Date.now();
+        markActivity();
       }
     };
-
     const onPageHide = () => {
-      if (pendingUsageSecRef.current >= 5) {
+      if (sumBuckets(bucketsRef.current) >= 1) {
         flushHeartbeat(true);
       }
+      releaseLeaderLease();
     };
 
+    const activityEvents = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'scroll'] as const;
+    for (const evt of activityEvents) {
+      window.addEventListener(evt, markActivity, { passive: true });
+    }
+    window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
     return () => {
       window.clearInterval(tickTimer);
+      for (const evt of activityEvents) {
+        window.removeEventListener(evt, markActivity);
+      }
+      window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
-      pendingUsageSecRef.current = 0;
+      releaseLeaderLease();
+      flushFnRef.current = null;
+      bucketsRef.current = { general: 0, practice: 0, exam: 0 };
     };
   }, [user?.id]);
 
@@ -155,6 +325,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     email: string;
     password: string;
     nickname?: string;
+    emailCode?: string;
   }) => {
     const data = await apiFetch<{ token: string; user: PublicUser }>('/api/auth/register', {
       method: 'POST',
@@ -165,6 +336,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = () => {
+    flushFnRef.current?.(true);
     setAuthToken(null);
     setUser(null);
   };

@@ -6,6 +6,12 @@ import { createRateLimiter } from '../middleware/security.js';
 import { normalizeAnswer } from '../services/grader.js';
 import { exportQuestionsToDocx, exportQuestionsToWorkbook } from '../services/parser.js';
 import { batchInsertQuestionsToBank } from '../services/bankImport.js';
+import {
+  applyBankAnswerAuditFixes,
+  runBankAnswerAuditBatch,
+} from '../services/bankAnswerAudit.js';
+import { getBankAuditJobManager } from '../services/bankAuditJobs.js';
+import { sanitizeAiErrorMessage } from '../services/aiJobs.js';
 import { getAppConfig } from '../config.js';
 import { normalizeCodeInText } from '../../shared/codeFormatter.js';
 import {
@@ -15,9 +21,32 @@ import {
   resolveShareOrigin,
 } from '../services/qrcode.js';
 import {
+  generateWechatUrlLink,
+  generateWechatWxaCodeDataUrl,
+  isWechatMiniProgramConfigured,
+} from '../services/wechat.js';
+import {
+  generatePrefixedShareCode,
+  shareCodeLookupCandidates,
+} from '../../shared/shareCode.js';
+import {
+  alreadyCoversChapters,
+  bumpBankContentVersion,
+  computeExpiryAndCapacity,
+  isUuidString,
+  listBankShareLinks,
+  listBankShareMembers,
+  listSharedBankUpdates,
+  mergeAllowedChapterIds,
+  normalizeBankShareRole,
+  parseUuidArray,
+  resolveBankShareCode,
+  toSharedBankPreview,
+} from '../services/bankShare.js';
+import {
   isPresent,
   sanitizeDisplayName,
-  type BankShareMember,
+  type BankShareSettings,
   type BankStatsSummary,
   type ChapterItem,
   type QuestionBankSummary,
@@ -26,27 +55,42 @@ import {
   type QuestionType,
 } from '../../shared/types.js';
 
-const SHARE_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-
-function generateShareCode(len = 8): string {
-  const bytes = crypto.randomBytes(len);
-  let out = '';
-  for (let i = 0; i < len; i += 1) {
-    out += SHARE_CODE_ALPHABET[bytes[i] % SHARE_CODE_ALPHABET.length];
-  }
-  return out;
+function isUuid(val: string): boolean {
+  return isUuidString(val);
 }
 
 async function generateUniqueBankShareCode(db: DbClient): Promise<string> {
-  for (let i = 0; i < 6; i += 1) {
-    const code = generateShareCode(8);
-    const { rowCount } = await db.query(
-      'SELECT 1 FROM question_banks WHERE UPPER(share_code) = $1',
-      [code]
-    );
-    if (rowCount === 0) return code;
+  for (let i = 0; i < 8; i += 1) {
+    const code = generatePrefixedShareCode('BK', (n) => crypto.randomBytes(n));
+    const [bRes, lRes] = await Promise.all([
+      db.query('SELECT 1 FROM question_banks WHERE UPPER(share_code) = $1', [code]),
+      db.query('SELECT 1 FROM bank_share_links WHERE UPPER(code) = $1', [code]),
+    ]);
+    if (bRes.rowCount === 0 && lRes.rowCount === 0) return code;
   }
-  return `${generateShareCode(6)}${crypto.randomBytes(1)[0].toString(36).toUpperCase().slice(0, 2)}`;
+  return `BK-${crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 6)}`;
+}
+
+function parseOptionalExpiresAt(raw: unknown): { ok: true; value: Date | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined || raw === '') {
+    return { ok: true, value: null };
+  }
+  const d = new Date(String(raw));
+  if (Number.isNaN(d.getTime())) {
+    return { ok: false, error: '有效期时间格式无效' };
+  }
+  return { ok: true, value: d };
+}
+
+function parseOptionalMaxUses(raw: unknown): { ok: true; value: number | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined || raw === '') {
+    return { ok: true, value: null };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || Math.floor(n) < 1) {
+    return { ok: false, error: '最大加入人数必须为正整数' };
+  }
+  return { ok: true, value: Math.floor(n) };
 }
 
 function sanitizeOptions(type: QuestionType, rawOptions: unknown): QuestionOption[] {
@@ -76,7 +120,7 @@ function sanitizeOptions(type: QuestionType, rawOptions: unknown): QuestionOptio
 
 export function createBanksRouter(db: DbClient): Router {
   const router = Router();
-  const { requireAuth } = createAuthMiddlewares(db);
+  const { requireAuth, optionalAuth } = createAuthMiddlewares(db);
   const shareAccessLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 40,
@@ -85,6 +129,7 @@ export function createBanksRouter(db: DbClient): Router {
   });
 
   async function findBankWithAccess(bankId: string, userId: string, role: string) {
+    if (!isUuid(bankId)) return null;
     const { rows } = await db.query<{
       id: string;
       owner_id: string;
@@ -98,7 +143,15 @@ export function createBanksRouter(db: DbClient): Router {
       share_code: string | null;
       share_password: string;
       share_enabled: boolean;
+      share_expires_at: string | Date | null;
+      share_max_uses: number | null;
+      content_version: number;
+      last_change_summary: string;
+      last_content_updated_at: string | Date | null;
       is_shared_with_me: boolean;
+      my_share_role: string | null;
+      my_allowed_chapter_ids: unknown;
+      my_last_seen_version: number | null;
       shared_user_count: number | string;
       created_at: string;
       updated_at: string;
@@ -111,50 +164,93 @@ export function createBanksRouter(db: DbClient): Router {
            ELSE BTRIM(u.nickname)
          END AS owner_name,
          u.username AS owner_username,
-         EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2) AS is_shared_with_me,
-         (SELECT COUNT(*) FROM bank_shares bs WHERE bs.bank_id = b.id) AS shared_user_count
+         (bs.user_id IS NOT NULL) AS is_shared_with_me,
+         bs.role AS my_share_role,
+         bs.allowed_chapter_ids AS my_allowed_chapter_ids,
+         bs.last_seen_version AS my_last_seen_version,
+         (SELECT COUNT(*) FROM bank_shares bs2 WHERE bs2.bank_id = b.id) AS shared_user_count
        FROM question_banks b
        JOIN users u ON u.id = b.owner_id
+       LEFT JOIN bank_shares bs ON bs.bank_id = b.id AND bs.user_id = $2
        WHERE b.id = $1`,
       [bankId, userId]
     );
     const bank = rows[0];
     if (!bank) return null;
     bank.owner_name = sanitizeDisplayName(bank.owner_name, sanitizeDisplayName(bank.owner_username, '匿名'));
-    const isSharedWithMe = Boolean(bank.is_shared_with_me) && bank.owner_id !== userId;
+    const isOwner = bank.owner_id === userId;
+    const isAdmin = role === 'admin';
+    const isOwnerOrAdmin = isOwner || isAdmin;
+    const isSharedWithMe = Boolean(bank.is_shared_with_me) && !isOwner;
+    const memberRole = normalizeBankShareRole(bank.my_share_role);
     const canRead =
       bank.visibility === 'public' ||
-      bank.owner_id === userId ||
+      isOwner ||
       Boolean(bank.is_shared_with_me) ||
-      role === 'admin';
-    const canEdit = bank.owner_id === userId || role === 'admin';
-    return { bank, canRead, canEdit, isSharedWithMe };
+      isAdmin;
+    const canManageShare = isOwnerOrAdmin;
+    const canEdit = isOwnerOrAdmin || (Boolean(bank.is_shared_with_me) && memberRole === 'editor');
+    const shareRole: 'owner' | 'admin' | 'editor' | 'viewer' | null = isOwner
+      ? 'owner'
+      : isAdmin
+        ? 'admin'
+        : bank.is_shared_with_me
+          ? memberRole
+          : null;
+    const allowedChapterIds =
+      isOwnerOrAdmin || bank.visibility === 'public' || !bank.is_shared_with_me
+        ? []
+        : parseUuidArray(bank.my_allowed_chapter_ids);
+    const contentVersion = Number(bank.content_version ?? 1);
+    const lastSeenVersion = Number(bank.my_last_seen_version ?? contentVersion);
+    const updateCount = isSharedWithMe ? Math.max(0, contentVersion - lastSeenVersion) : 0;
+
+    return {
+      bank,
+      canRead,
+      canEdit,
+      canManageShare,
+      isSharedWithMe,
+      shareRole,
+      allowedChapterIds,
+      contentVersion,
+      updateCount,
+      hasUpdate: updateCount > 0,
+    };
   }
 
-  async function listBankShareMembers(bankId: string): Promise<BankShareMember[]> {
-    const { rows } = await db.query<{
-      user_id: string;
-      username: string;
-      email: string;
-      nickname: string;
-      via: string;
-      created_at: string;
-    }>(
-      `SELECT bs.user_id, u.username, u.email, u.nickname, bs.via, bs.created_at
-       FROM bank_shares bs
-       JOIN users u ON u.id = bs.user_id
-       WHERE bs.bank_id = $1
-       ORDER BY bs.created_at DESC`,
-      [bankId]
-    );
-    return rows.map((r) => ({
-      userId: String(r.user_id),
-      username: String(r.username),
-      email: String(r.email),
-      nickname: sanitizeDisplayName(r.nickname, String(r.username)),
-      via: r.via === 'code' ? 'code' : 'direct',
-      createdAt: new Date(String(r.created_at)).toISOString(),
-    }));
+  async function buildShareSettingsPayload(bank: {
+    id: string;
+    share_enabled: boolean;
+    share_code: string | null;
+    share_password: string;
+    share_expires_at: string | Date | null;
+    share_max_uses: number | null;
+  }): Promise<BankShareSettings> {
+    const [members, links, cntRes] = await Promise.all([
+      listBankShareMembers(db, bank.id),
+      listBankShareLinks(db, bank.id),
+      db.query<{ cnt: string | number }>(
+        `SELECT COUNT(*) AS cnt FROM bank_shares WHERE bank_id = $1 AND via = 'code' AND link_id IS NULL`,
+        [bank.id]
+      ),
+    ]);
+    const mainMeta = computeExpiryAndCapacity({
+      expiresAt: bank.share_expires_at,
+      maxUses: bank.share_max_uses,
+      usedCount: Number(cntRes.rows[0]?.cnt ?? 0),
+    });
+    return {
+      bankId: bank.id,
+      shareEnabled: Boolean(bank.share_enabled),
+      shareCode: bank.share_code || '',
+      hasSharePassword: Boolean(bank.share_password && bank.share_password.trim()),
+      shareExpiresAt: mainMeta.expiresAt,
+      shareMaxUses: mainMeta.maxUses,
+      mainLinkUsedCount: mainMeta.usedCount,
+      links,
+      members,
+    };
   }
 
   router.get('/', requireAuth, async (req, res) => {
@@ -169,17 +265,13 @@ export function createBanksRouter(db: DbClient): Router {
       if (scope === 'mine') {
         clauses.push(`b.owner_id = $1`);
       } else if (scope === 'shared') {
-        clauses.push(
-          `b.owner_id <> $1 AND EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1)`
-        );
+        clauses.push(`b.owner_id <> $1 AND bs_me.user_id IS NOT NULL`);
       } else if (scope === 'public') {
         clauses.push(`b.visibility = 'public'`);
       } else if (scope === 'admin' && req.user!.role === 'admin') {
         clauses.push(`1 = 1`);
       } else {
-        clauses.push(
-          `(b.owner_id = $1 OR b.visibility = 'public' OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1))`
-        );
+        clauses.push(`(b.owner_id = $1 OR b.visibility = 'public' OR bs_me.user_id IS NOT NULL)`);
       }
 
       if (category && category !== '全部') {
@@ -200,42 +292,89 @@ export function createBanksRouter(db: DbClient): Router {
             ELSE BTRIM(u.nickname)
           END AS owner_name,
           u.username AS owner_username,
-          (SELECT COUNT(*) FROM questions q WHERE q.bank_id = b.id) AS question_count,
-          (SELECT COUNT(*) FROM chapters c WHERE c.bank_id = b.id) AS chapter_count,
+          bs_me.role AS my_share_role,
+          bs_me.allowed_chapter_ids AS my_allowed_chapter_ids,
+          bs_me.last_seen_version AS my_last_seen_version,
+          (SELECT COUNT(*) FROM questions q WHERE q.bank_id = b.id AND (
+            b.owner_id = $1 OR b.visibility = 'public' OR bs_me.user_id IS NULL
+            OR jsonb_array_length(COALESCE(bs_me.allowed_chapter_ids, '[]'::jsonb)) = 0
+            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(bs_me.allowed_chapter_ids, '[]'::jsonb)) v WHERE v = q.chapter_id::text)
+          )) AS question_count,
+          (SELECT COUNT(*) FROM chapters c WHERE c.bank_id = b.id AND (
+            b.owner_id = $1 OR b.visibility = 'public' OR bs_me.user_id IS NULL
+            OR jsonb_array_length(COALESCE(bs_me.allowed_chapter_ids, '[]'::jsonb)) = 0
+            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(bs_me.allowed_chapter_ids, '[]'::jsonb)) v WHERE v = c.id::text)
+          )) AS chapter_count,
           (SELECT COUNT(*) FROM user_question_records r WHERE r.bank_id = b.id AND r.user_id = $1 AND r.answered_count > 0) AS practiced_count,
           (SELECT COUNT(*) FROM user_question_records r WHERE r.bank_id = b.id AND r.user_id = $1 AND r.in_mistake_book = TRUE) AS mistake_count,
           (SELECT COUNT(*) FROM user_question_records r WHERE r.bank_id = b.id AND r.user_id = $1 AND r.is_mastered = TRUE) AS mastered_count,
           COALESCE((SELECT p.last_question_index FROM user_bank_progress p WHERE p.bank_id = b.id AND p.user_id = $1), 0) AS last_progress_index,
-          (b.owner_id <> $1 AND EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1)) AS shared_with_me,
-          (SELECT COUNT(*) FROM bank_shares bs WHERE bs.bank_id = b.id) AS shared_user_count
+          (b.owner_id <> $1 AND bs_me.user_id IS NOT NULL) AS shared_with_me,
+          (SELECT COUNT(*) FROM bank_shares bs2 WHERE bs2.bank_id = b.id) AS shared_user_count
         FROM question_banks b
         JOIN users u ON u.id = b.owner_id
+        LEFT JOIN bank_shares bs_me ON bs_me.bank_id = b.id AND bs_me.user_id = $1
         WHERE ${clauses.join(' AND ')}
         ORDER BY b.updated_at DESC
       `;
 
       const { rows } = await db.query<Record<string, unknown>>(sql, params);
-      const banks: QuestionBankSummary[] = rows.map((r) => ({
-        id: String(r.id),
-        ownerId: String(r.owner_id),
-        ownerName: sanitizeDisplayName(r.owner_name, sanitizeDisplayName(r.owner_username, '匿名')),
-        title: String(r.title),
-        description: String(r.description || ''),
-        category: String(r.category || '默认分类'),
-        visibility: (r.visibility as 'private' | 'public') || 'private',
-        cloneCount: Number(r.clone_count ?? 0),
-        questionCount: Number(r.question_count ?? 0),
-        chapterCount: Number(r.chapter_count ?? 0),
-        practicedCount: Number(r.practiced_count ?? 0),
-        mistakeCount: Number(r.mistake_count ?? 0),
-        masteredCount: Number(r.mastered_count ?? 0),
-        lastProgressIndex: Number(r.last_progress_index ?? 0),
-        sharedWithMe: Boolean(r.shared_with_me),
-        sharedUserCount: Number(r.shared_user_count ?? 0),
-        shareEnabled: Boolean(r.share_enabled),
-        createdAt: new Date(String(r.created_at)).toISOString(),
-        updatedAt: new Date(String(r.updated_at)).toISOString(),
-      }));
+      const isAdmin = req.user!.role === 'admin';
+      const banks: QuestionBankSummary[] = rows.map((r) => {
+        const isOwner = String(r.owner_id) === req.user!.userId;
+        const sharedWithMe = Boolean(r.shared_with_me);
+        const memberRole = normalizeBankShareRole(r.my_share_role);
+        const shareRole: 'owner' | 'admin' | 'editor' | 'viewer' | null = isOwner
+          ? 'owner'
+          : isAdmin
+            ? 'admin'
+            : sharedWithMe
+              ? memberRole
+              : null;
+        return {
+          id: String(r.id),
+          ownerId: String(r.owner_id),
+          ownerName: sanitizeDisplayName(r.owner_name, sanitizeDisplayName(r.owner_username, '匿名')),
+          title: String(r.title),
+          description: String(r.description || ''),
+          category: String(r.category || '默认分类'),
+          visibility: (r.visibility as 'private' | 'public') || 'private',
+          cloneCount: Number(r.clone_count ?? 0),
+          questionCount: Number(r.question_count ?? 0),
+          chapterCount: Number(r.chapter_count ?? 0),
+          practicedCount: Number(r.practiced_count ?? 0),
+          mistakeCount: Number(r.mistake_count ?? 0),
+          masteredCount: Number(r.mastered_count ?? 0),
+          lastProgressIndex: Number(r.last_progress_index ?? 0),
+          sharedWithMe,
+          shareRole,
+          canEdit: isOwner || isAdmin || (sharedWithMe && memberRole === 'editor'),
+          canManageShare: isOwner || isAdmin,
+          allowedChapterIds:
+            isOwner || isAdmin || r.visibility === 'public' || !sharedWithMe
+              ? []
+              : parseUuidArray(r.my_allowed_chapter_ids),
+          sharedUserCount: Number(r.shared_user_count ?? 0),
+          shareEnabled: Boolean(r.share_enabled),
+          contentVersion: Number(r.content_version ?? 1),
+          lastChangeSummary: String(r.last_change_summary || ''),
+          lastContentUpdatedAt: r.last_content_updated_at
+            ? new Date(String(r.last_content_updated_at)).toISOString()
+            : new Date(String(r.updated_at)).toISOString(),
+          hasUpdate:
+            sharedWithMe &&
+            Number(r.content_version ?? 1) > Number(r.my_last_seen_version ?? r.content_version ?? 1),
+          updateCount: sharedWithMe
+            ? Math.max(
+                0,
+                Number(r.content_version ?? 1) -
+                  Number(r.my_last_seen_version ?? r.content_version ?? 1)
+              )
+            : 0,
+          createdAt: new Date(String(r.created_at)).toISOString(),
+          updatedAt: new Date(String(r.updated_at)).toISOString(),
+        };
+      });
 
       res.json({ banks });
     } catch (err) {
@@ -244,69 +383,29 @@ export function createBanksRouter(db: DbClient): Router {
     }
   });
 
-  // 静态分享码查询与加入接口必须在 /:id 之前声明，防止 Express 将 "share" 当作 :id
-  router.get('/share/:code', requireAuth, shareAccessLimiter, async (req, res) => {
+  // 获取当前用户「共享给我」中有原题库新增/改题更新的快捷方式通知列表（必须在 /:id 前声明）
+  router.get('/shared-updates', requireAuth, async (req, res) => {
     try {
-      const code = String(req.params.code || '').trim().toUpperCase();
-      if (!code) {
-        res.status(404).json({ error: '分享码无效或分享已关闭' });
-        return;
-      }
+      const updates = await listSharedBankUpdates(db, req.user!.userId);
+      res.json({ updates, count: updates.length });
+    } catch (err) {
+      console.error('[shared bank updates]', err);
+      res.status(500).json({ error: '获取共享题库更新列表失败' });
+    }
+  });
 
-      const { rows } = await db.query<{
-        id: string;
-        owner_id: string;
-        owner_name: string;
-        owner_username: string;
-        title: string;
-        description: string;
-        category: string;
-        visibility: 'private' | 'public';
-        share_password: string;
-        share_enabled: boolean;
-        question_count: number | string;
-        is_shared: boolean;
-      }>(
-        `SELECT
-           b.id, b.owner_id,
-           CASE
-             WHEN BTRIM(COALESCE(u.nickname, '')) = '' OR LOWER(BTRIM(u.nickname)) IN ('null', 'undefined')
-             THEN u.username
-             ELSE BTRIM(u.nickname)
-           END AS owner_name,
-           u.username AS owner_username,
-           b.title, b.description,
-           b.category, b.visibility, b.share_password, b.share_enabled,
-           (SELECT COUNT(*) FROM questions q WHERE q.bank_id = b.id) AS question_count,
-           EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2) AS is_shared
-         FROM question_banks b
-         JOIN users u ON u.id = b.owner_id
-         WHERE UPPER(b.share_code) = $1 AND (b.share_enabled = TRUE OR b.visibility = 'public')`,
-        [code, req.user!.userId]
-      );
-
-      if (rows.length === 0) {
+  // 静态分享码查询与加入接口必须在 /:id 之前声明，防止 Express 将 "share" 当作 :id
+  // 支持未登录预览（optionalAuth）及多条独立/一次性/按章节邀请链接
+  router.get('/share/:code', optionalAuth, shareAccessLimiter, async (req, res) => {
+    try {
+      const resolved = await resolveBankShareCode(db, String(req.params.code || ''), req.user || null);
+      if (!resolved) {
         res.status(404).json({ error: '分享码无效或题库分享已关闭' });
         return;
       }
 
-      const bank = rows[0];
       res.json({
-        bank: {
-          id: bank.id,
-          title: bank.title,
-          description: bank.description || '',
-          category: bank.category || '默认分类',
-          ownerName: sanitizeDisplayName(bank.owner_name, sanitizeDisplayName(bank.owner_username, '匿名')),
-          visibility: bank.visibility,
-          questionCount: Number(bank.question_count ?? 0),
-          requiresPassword: Boolean(bank.share_password && bank.share_password.trim()),
-          alreadyAccessible:
-            bank.owner_id === req.user!.userId ||
-            Boolean(bank.is_shared) ||
-            bank.visibility === 'public' ||
-            req.user!.role === 'admin',
-        },
+        bank: toSharedBankPreview(resolved, Boolean(req.user)),
       });
     } catch (err) {
       console.error('[preview shared bank]', err);
@@ -316,51 +415,133 @@ export function createBanksRouter(db: DbClient): Router {
 
   router.post('/share/join', requireAuth, shareAccessLimiter, async (req, res) => {
     try {
-      const code = String(req.body?.shareCode ?? req.body?.code ?? '').trim().toUpperCase();
+      const rawCode = String(req.body?.shareCode ?? req.body?.code ?? '');
       const password = String(req.body?.password ?? '').trim();
-      if (!code) {
+      if (shareCodeLookupCandidates(rawCode).length === 0) {
         res.status(400).json({ error: '请输入题库分享码' });
         return;
       }
 
-      const { rows } = await db.query<{
-        id: string;
-        owner_id: string;
-        title: string;
-        visibility: 'private' | 'public';
-        share_password: string;
-      }>(
-        `SELECT id, owner_id, title, visibility, share_password
-         FROM question_banks
-         WHERE UPPER(share_code) = $1 AND (share_enabled = TRUE OR visibility = 'public')`,
-        [code]
-      );
+      const outcome = await db.withTransaction(async (tx) => {
+        const resolved = await resolveBankShareCode(tx, rawCode, req.user!);
+        if (!resolved) {
+          return { status: 404 as const, error: '分享码无效或题库分享已关闭' };
+        }
 
-      if (rows.length === 0) {
-        res.status(404).json({ error: '分享码无效或题库分享已关闭' });
-        return;
-      }
+        const userId = req.user!.userId;
+        if (resolved.ownerId === userId) {
+          return {
+            status: 200 as const,
+            bankId: resolved.bankId,
+            title: resolved.title,
+            visibility: resolved.visibility,
+            shareRole: resolved.role,
+          };
+        }
 
-      const bank = rows[0];
-      const requiredPwd = (bank.share_password || '').trim();
-      if (requiredPwd && bank.owner_id !== req.user!.userId && password !== requiredPwd) {
-        res.status(403).json({ error: '私密访问口令不正确，请向分享者确认后重试' });
-        return;
-      }
+        if (resolved.isExpired) {
+          return { status: 410 as const, error: '该分享链接已过期，请联系作者重新获取' };
+        }
 
-      if (bank.owner_id !== req.user!.userId) {
-        await db.query(
-          `INSERT INTO bank_shares (bank_id, user_id, granted_by, via)
-           VALUES ($1, $2, $3, 'code')
-           ON CONFLICT (bank_id, user_id) DO NOTHING`,
-          [bank.id, req.user!.userId, bank.owner_id]
+        if (resolved.password && password !== resolved.password) {
+          return { status: 403 as const, error: '私密访问口令不正确，请向分享者确认后重试' };
+        }
+
+        const { rows: existingRows } = await tx.query<{
+          role: string;
+          allowed_chapter_ids: unknown;
+          link_id: string | null;
+        }>(
+          'SELECT role, allowed_chapter_ids, link_id FROM bank_shares WHERE bank_id = $1 AND user_id = $2 FOR UPDATE',
+          [resolved.bankId, userId]
         );
+        const existing = existingRows[0];
+
+        if (resolved.source === 'link' && resolved.linkId) {
+          const alreadyUsedThisLink = existing?.link_id === resolved.linkId;
+          if (!alreadyUsedThisLink) {
+            const { rowCount } = await tx.query(
+              `UPDATE bank_share_links
+               SET used_count = used_count + 1
+               WHERE id = $1
+                 AND is_active = TRUE
+                 AND (max_uses IS NULL OR used_count < max_uses)
+               RETURNING used_count`,
+              [resolved.linkId]
+            );
+            if (rowCount === 0) {
+              return { status: 410 as const, error: '该分享链接加入名额已满（或一次性链接已被使用）' };
+            }
+          }
+        } else if (resolved.maxUses !== null && !existing) {
+          const { rows: cntRows } = await tx.query<{ cnt: string | number }>(
+            `SELECT COUNT(*) AS cnt FROM bank_shares WHERE bank_id = $1 AND via = 'code' AND link_id IS NULL`,
+            [resolved.bankId]
+          );
+          if (Number(cntRows[0]?.cnt ?? 0) >= resolved.maxUses) {
+            return { status: 410 as const, error: '该分享链接已达到最大加入人数上限' };
+          }
+        }
+
+        if (!existing) {
+          await tx.query(
+            `INSERT INTO bank_shares (bank_id, user_id, granted_by, via, role, allowed_chapter_ids, link_id, last_seen_version)
+             VALUES (
+               $1, $2, $3, 'code', $4, $5::jsonb, $6,
+               COALESCE((SELECT content_version FROM question_banks WHERE id = $1), 1)
+             )`,
+            [
+              resolved.bankId,
+              userId,
+              resolved.ownerId,
+              resolved.role,
+              JSON.stringify(resolved.chapterIds),
+              resolved.linkId,
+            ]
+          );
+        } else {
+          const mergedRole =
+            normalizeBankShareRole(existing.role) === 'editor' || resolved.role === 'editor'
+              ? 'editor'
+              : 'viewer';
+          const mergedChapters = mergeAllowedChapterIds(
+            parseUuidArray(existing.allowed_chapter_ids),
+            resolved.chapterIds
+          );
+          const nextLinkId = existing.link_id || resolved.linkId;
+          await tx.query(
+            `UPDATE bank_shares
+             SET role = $1,
+                 allowed_chapter_ids = $2::jsonb,
+                 link_id = $3,
+                 last_seen_version = GREATEST(
+                   COALESCE(last_seen_version, 1),
+                   COALESCE((SELECT content_version FROM question_banks WHERE id = $4), 1)
+                 )
+             WHERE bank_id = $4 AND user_id = $5`,
+            [mergedRole, JSON.stringify(mergedChapters), nextLinkId, resolved.bankId, userId]
+          );
+        }
+
+        return {
+          status: 200 as const,
+          bankId: resolved.bankId,
+          title: resolved.title,
+          visibility: resolved.visibility,
+          shareRole: resolved.role,
+        };
+      });
+
+      if (outcome.status !== 200) {
+        res.status(outcome.status).json({ error: outcome.error });
+        return;
       }
 
       res.json({
-        bankId: bank.id,
-        title: bank.title,
-        visibility: bank.visibility,
+        bankId: outcome.bankId,
+        title: outcome.title,
+        visibility: outcome.visibility,
+        shareRole: outcome.shareRole,
       });
     } catch (err) {
       console.error('[join shared bank]', err);
@@ -403,12 +584,18 @@ export function createBanksRouter(db: DbClient): Router {
         return;
       }
 
+      const restrictedChapters = access.allowedChapterIds.length > 0;
       const { rows: chapterRows } = await db.query<Record<string, unknown>>(
-        `SELECT c.*, (SELECT COUNT(*) FROM questions q WHERE q.chapter_id = c.id) AS question_count
-         FROM chapters c
-         WHERE c.bank_id = $1
-         ORDER BY c.sort_order ASC, c.created_at ASC`,
-        [bankId]
+        restrictedChapters
+          ? `SELECT c.*, (SELECT COUNT(*) FROM questions q WHERE q.chapter_id = c.id) AS question_count
+             FROM chapters c
+             WHERE c.bank_id = $1 AND c.id = ANY($2::uuid[])
+             ORDER BY c.sort_order ASC, c.created_at ASC`
+          : `SELECT c.*, (SELECT COUNT(*) FROM questions q WHERE q.chapter_id = c.id) AS question_count
+             FROM chapters c
+             WHERE c.bank_id = $1
+             ORDER BY c.sort_order ASC, c.created_at ASC`,
+        restrictedChapters ? [bankId, access.allowedChapterIds] : [bankId]
       );
 
       const chapters: ChapterItem[] = chapterRows.map((c) => ({
@@ -421,6 +608,11 @@ export function createBanksRouter(db: DbClient): Router {
 
       const qParams: unknown[] = [bankId, req.user!.userId];
       const qClauses: string[] = ['q.bank_id = $1'];
+      if (restrictedChapters) {
+        qParams.push(access.allowedChapterIds);
+        qClauses.push(`q.chapter_id = ANY($${qParams.length}::uuid[])`);
+      }
+
       const chapterFilter = String(req.query.chapterId || '').trim();
       const typeFilter = String(req.query.type || '').trim();
       const difficultyTier = String(req.query.difficultyTier || '').trim();
@@ -472,8 +664,8 @@ export function createBanksRouter(db: DbClient): Router {
            COALESCE(AVG(difficulty), 2) AS avg_difficulty,
            COALESCE(AVG(NULLIF(star_rating, 0)), 0) AS avg_star_rating
          FROM questions
-         WHERE bank_id = $1`,
-        [bankId]
+         WHERE bank_id = $1${restrictedChapters ? ' AND chapter_id = ANY($2::uuid[])' : ''}`,
+        restrictedChapters ? [bankId, access.allowedChapterIds] : [bankId]
       );
       const st = statsRows[0] || {};
       const bankStats: BankStatsSummary = {
@@ -558,13 +750,23 @@ export function createBanksRouter(db: DbClient): Router {
           visibility: access.bank.visibility,
           cloneCount: Number(access.bank.clone_count ?? 0),
           canEdit: access.canEdit,
+          canManageShare: access.canManageShare,
+          shareRole: access.shareRole,
+          allowedChapterIds: access.allowedChapterIds,
           isSharedWithMe: access.isSharedWithMe,
-          sharedUserCount: access.canEdit ? Number(access.bank.shared_user_count ?? 0) : 0,
-          shareEnabled: access.canEdit ? Boolean(access.bank.share_enabled) : false,
-          ...(access.canEdit || access.bank.visibility === 'public'
+          contentVersion: access.contentVersion,
+          lastChangeSummary: String(access.bank.last_change_summary || ''),
+          lastContentUpdatedAt: access.bank.last_content_updated_at
+            ? new Date(access.bank.last_content_updated_at).toISOString()
+            : new Date(access.bank.updated_at).toISOString(),
+          hasUpdate: access.hasUpdate,
+          updateCount: access.updateCount,
+          sharedUserCount: access.canManageShare ? Number(access.bank.shared_user_count ?? 0) : 0,
+          shareEnabled: access.canManageShare ? Boolean(access.bank.share_enabled) : false,
+          ...(access.canManageShare || access.bank.visibility === 'public'
             ? {
                 shareCode: access.bank.share_code || '',
-                hasSharePassword: access.canEdit
+                hasSharePassword: access.canManageShare
                   ? Boolean(access.bank.share_password && access.bank.share_password.trim())
                   : false,
               }
@@ -586,8 +788,8 @@ export function createBanksRouter(db: DbClient): Router {
   router.put('/:id', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
-        res.status(403).json({ error: '无权修改该题库' });
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库作者或管理员可修改题库基本设置' });
         return;
       }
 
@@ -625,8 +827,8 @@ export function createBanksRouter(db: DbClient): Router {
   router.delete('/:id', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
-        res.status(403).json({ error: '无权删除该题库' });
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库作者或管理员可删除题库' });
         return;
       }
       await db.query('DELETE FROM question_banks WHERE id = $1', [access.bank.id]);
@@ -637,28 +839,137 @@ export function createBanksRouter(db: DbClient): Router {
     }
   });
 
+  router.post('/:id/subscribe', requireAuth, async (req, res) => {
+    try {
+      const bankId = String(req.params.id);
+      const access = await findBankWithAccess(bankId, req.user!.userId, req.user!.role);
+      if (!access || !access.canRead) {
+        res.status(404).json({ error: '题库不存在或无权加入' });
+        return;
+      }
+
+      const alreadyOwner = access.bank.owner_id === req.user!.userId;
+      if (!alreadyOwner) {
+        await db.query(
+          `INSERT INTO bank_shares (bank_id, user_id, granted_by, via, last_seen_version)
+           VALUES (
+             $1, $2, $3, 'subscribe',
+             COALESCE((SELECT content_version FROM question_banks WHERE id = $1), 1)
+           )
+           ON CONFLICT (bank_id, user_id) DO NOTHING`,
+          [bankId, req.user!.userId, access.bank.owner_id]
+        );
+      }
+
+      res.json({
+        bankId: access.bank.id,
+        title: access.bank.title,
+        subscribed: true,
+        alreadyOwner,
+      });
+    } catch (err) {
+      console.error('[subscribe bank]', err);
+      res.status(500).json({ error: '加入共享题库失败' });
+    }
+  });
+
+  // 确认已同步查看共享题库的最新版本，清除未读更新提醒
+  router.post('/:id/ack-update', requireAuth, async (req, res) => {
+    try {
+      const bankId = String(req.params.id);
+      if (!isUuid(bankId)) {
+        res.status(404).json({ error: '题库不存在' });
+        return;
+      }
+      const { rows } = await db.query<{ content_version: number }>(
+        'SELECT COALESCE(content_version, 1) AS content_version FROM question_banks WHERE id = $1',
+        [bankId]
+      );
+      if (rows.length === 0) {
+        res.status(404).json({ error: '题库不存在' });
+        return;
+      }
+      const latestVer = Number(rows[0].content_version ?? 1);
+      await db.query(
+        `UPDATE bank_shares
+         SET last_seen_version = $1
+         WHERE bank_id = $2 AND user_id = $3`,
+        [latestVer, bankId, req.user!.userId]
+      );
+      res.json({ ok: true, lastSeenVersion: latestVer });
+    } catch (err) {
+      console.error('[ack shared bank update]', err);
+      res.status(500).json({ error: '确认题库更新失败' });
+    }
+  });
+
+  router.delete('/:id/subscribe', requireAuth, async (req, res) => {
+    try {
+      const bankId = String(req.params.id);
+      await db.query('DELETE FROM bank_shares WHERE bank_id = $1 AND user_id = $2', [
+        bankId,
+        req.user!.userId,
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[unsubscribe bank]', err);
+      res.status(500).json({ error: '移出共享题库失败' });
+    }
+  });
+
   router.post('/:id/clone', requireAuth, async (req, res) => {
     try {
       const bankId = String(req.params.id);
+      const force = Boolean(req.body?.force);
       const access = await findBankWithAccess(bankId, req.user!.userId, req.user!.role);
       if (!access || !access.canRead) {
         res.status(404).json({ error: '题库不存在或未公开' });
         return;
       }
 
+      if (!force && access.bank.owner_id === req.user!.userId) {
+        res.json({
+          id: bankId,
+          reused: true,
+          message: '该题库已在「我的题库」中，无需重复克隆',
+        });
+        return;
+      }
+
+      if (!force) {
+        const { rows: existingClones } = await db.query<{ id: string; title: string }>(
+          `SELECT id, title FROM question_banks
+           WHERE owner_id = $1 AND source_bank_id = $2
+           ORDER BY updated_at DESC
+           LIMIT 1`,
+          [req.user!.userId, bankId]
+        );
+        if (existingClones.length > 0) {
+          res.json({
+            id: existingClones[0].id,
+            reused: true,
+            message: '您已克隆过该题库，已直接为您打开现有副本',
+          });
+          return;
+        }
+      }
+
+      const restrictedChapters = access.allowedChapterIds.length > 0;
       const newBankId = await db.withTransaction(async (tx) => {
         const customTitle = String(req.body?.title ?? '').trim() || `${access.bank.title}（我的副本）`;
         const { rows: newBankRows } = await tx.query<{ id: string }>(
-          `INSERT INTO question_banks (owner_id, title, description, category, visibility)
-           VALUES ($1, $2, $3, $4, 'private')
+          `INSERT INTO question_banks (owner_id, title, description, category, visibility, source_bank_id)
+           VALUES ($1, $2, $3, $4, 'private', $5)
            RETURNING id`,
-          [req.user!.userId, customTitle, access.bank.description, access.bank.category]
+          [req.user!.userId, customTitle, access.bank.description, access.bank.category, bankId]
         );
         const targetId = newBankRows[0].id;
 
         const { rows: oldChapters } = await tx.query<{ id: string; title: string; sort_order: number }>(
-          'SELECT id, title, sort_order FROM chapters WHERE bank_id = $1 ORDER BY sort_order ASC',
-          [bankId]
+          restrictedChapters
+            ? 'SELECT id, title, sort_order FROM chapters WHERE bank_id = $1 AND id = ANY($2::uuid[]) ORDER BY sort_order ASC'
+            : 'SELECT id, title, sort_order FROM chapters WHERE bank_id = $1 ORDER BY sort_order ASC',
+          restrictedChapters ? [bankId, access.allowedChapterIds] : [bankId]
         );
         const chapterIdMap = new Map<string, string>();
         for (const ch of oldChapters) {
@@ -682,7 +993,12 @@ export function createBanksRouter(db: DbClient): Router {
           rated_at: Date | string | null;
           tags: string[];
           sort_order: number;
-        }>('SELECT * FROM questions WHERE bank_id = $1 ORDER BY sort_order ASC, created_at ASC', [bankId]);
+        }>(
+          restrictedChapters
+            ? 'SELECT * FROM questions WHERE bank_id = $1 AND chapter_id = ANY($2::uuid[]) ORDER BY sort_order ASC, created_at ASC'
+            : 'SELECT * FROM questions WHERE bank_id = $1 ORDER BY sort_order ASC, created_at ASC',
+          restrictedChapters ? [bankId, access.allowedChapterIds] : [bankId]
+        );
 
         for (const q of oldQuestions) {
           const mappedCh = q.chapter_id ? chapterIdMap.get(q.chapter_id) ?? null : null;
@@ -711,14 +1027,14 @@ export function createBanksRouter(db: DbClient): Router {
         return targetId;
       });
 
-      res.status(201).json({ id: newBankId });
+      res.status(201).json({ id: newBankId, reused: false });
     } catch (err) {
       console.error('[clone bank]', err);
       res.status(500).json({ error: '克隆题库失败' });
     }
   });
 
-  // 题库二维码分享（公开题库所有有读权限成员可生成；私有题库作者可一键开启并生成）
+  // 题库二维码分享（公开题库所有有读权限成员可生成；私有题库作者可一键开启并生成，也支持 ?code= 指定独立邀请链接）
   router.get('/:id/share-qrcode', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
@@ -728,30 +1044,61 @@ export function createBanksRouter(db: DbClient): Router {
       }
 
       const isPublic = access.bank.visibility === 'public';
-      if (!isPublic && !access.canEdit && !access.bank.share_enabled) {
-        res.status(403).json({ error: '该私有题库暂未开启二维码分享，请联系作者开启' });
-        return;
-      }
-
-      let shareCode = String(access.bank.share_code || '').trim();
+      const requestedCode = String(req.query.code || '').trim().toUpperCase();
+      let shareCode = '';
       let shareEnabled = Boolean(access.bank.share_enabled);
-      if (!shareCode || (!shareEnabled && (isPublic || access.canEdit))) {
-        if (!shareCode) {
-          shareCode = await generateUniqueBankShareCode(db);
+      let requiresPassword = !isPublic && Boolean(access.bank.share_password && access.bank.share_password.trim());
+      let linkChapterIds: string[] = [];
+
+      if (requestedCode) {
+        if (!access.canManageShare) {
+          res.status(403).json({ error: '无权查看指定邀请链接的二维码' });
+          return;
         }
-        shareEnabled = true;
-        await db.query(
-          `UPDATE question_banks
-           SET share_code = $1, share_enabled = TRUE, updated_at = NOW()
-           WHERE id = $2`,
-          [shareCode, access.bank.id]
+        const { rows: linkRows } = await db.query<{
+          code: string;
+          password: string;
+          chapter_ids: unknown;
+          is_active: boolean;
+        }>(
+          'SELECT code, password, chapter_ids, is_active FROM bank_share_links WHERE bank_id = $1 AND UPPER(code) = $2 LIMIT 1',
+          [access.bank.id, requestedCode]
         );
+        if (linkRows.length === 0) {
+          res.status(404).json({ error: '未找到对应的独立邀请链接' });
+          return;
+        }
+        shareCode = String(linkRows[0].code);
+        shareEnabled = Boolean(linkRows[0].is_active);
+        requiresPassword = Boolean(String(linkRows[0].password || '').trim());
+        linkChapterIds = parseUuidArray(linkRows[0].chapter_ids);
+      } else {
+        if (!isPublic && !access.canManageShare && !access.bank.share_enabled) {
+          res.status(403).json({ error: '该私有题库暂未开启二维码分享，请联系作者开启' });
+          return;
+        }
+
+        shareCode = String(access.bank.share_code || '').trim();
+        if (!shareCode || (!shareEnabled && (isPublic || access.canManageShare))) {
+          if (!shareCode) {
+            shareCode = await generateUniqueBankShareCode(db);
+          }
+          shareEnabled = true;
+          await db.query(
+            `UPDATE question_banks
+             SET share_code = $1, share_enabled = TRUE, updated_at = NOW()
+             WHERE id = $2`,
+            [shareCode, access.bank.id]
+          );
+        }
       }
 
       const cfg = getAppConfig();
       const origin = resolveShareOrigin(req, cfg);
-      const shareUrl = `${origin}/banks/share/${shareCode}`;
-      const miniProgramPath = `/pages/bank-share/bank-share?code=${shareCode}`;
+      const encodedCode = encodeURIComponent(shareCode);
+      const shareUrl = `${origin}/s/${encodedCode}`;
+      const wxacodeUrl = `${origin}/api/share/${encodedCode}/wxacode.png`;
+      const miniProgramPath = `/pages/share-entry/share-entry?code=${encodedCode}`;
       const format = String(req.query.format || 'json').trim().toLowerCase();
 
       if (format === 'png') {
@@ -769,11 +1116,27 @@ export function createBanksRouter(db: DbClient): Router {
         return;
       }
 
-      const qrDataUrl = await generateQrDataUrl(shareUrl, 420);
-      const { rows: cntRows } = await db.query<{ cnt: string | number }>(
-        'SELECT COUNT(*) AS cnt FROM questions WHERE bank_id = $1',
-        [access.bank.id]
-      );
+      const effectiveChapterFilter =
+        linkChapterIds.length > 0 ? linkChapterIds : access.allowedChapterIds;
+
+      const [qrDataUrl, wxacodeDataUrl, wxaUrlLink, cntRes] = await Promise.all([
+        generateQrDataUrl(shareUrl, 420),
+        generateWechatWxaCodeDataUrl({
+          scene: shareCode,
+          page: 'pages/share-entry/share-entry',
+          width: 440,
+        }),
+        generateWechatUrlLink({
+          path: 'pages/bank-share/bank-share',
+          query: `code=${shareCode}`,
+        }),
+        db.query<{ cnt: string | number }>(
+          effectiveChapterFilter.length > 0
+            ? 'SELECT COUNT(*) AS cnt FROM questions WHERE bank_id = $1 AND chapter_id = ANY($2::uuid[])'
+            : 'SELECT COUNT(*) AS cnt FROM questions WHERE bank_id = $1',
+          effectiveChapterFilter.length > 0 ? [access.bank.id, effectiveChapterFilter] : [access.bank.id]
+        ),
+      ]);
 
       res.json({
         bankId: access.bank.id,
@@ -781,11 +1144,15 @@ export function createBanksRouter(db: DbClient): Router {
         visibility: access.bank.visibility,
         shareCode,
         shareEnabled,
-        requiresPassword: !isPublic && Boolean(access.bank.share_password && access.bank.share_password.trim()),
-        questionCount: Number(cntRows[0]?.cnt ?? 0),
+        requiresPassword,
+        questionCount: Number(cntRes.rows[0]?.cnt ?? 0),
         shareUrl,
         miniProgramPath,
+        wxaUrlLink,
         qrDataUrl,
+        wxacodeUrl,
+        wxacodeDataUrl,
+        wxacodeAvailable: Boolean(wxacodeDataUrl) || isWechatMiniProgramConfigured(cfg),
       });
     } catch (err) {
       console.error('[bank share qrcode]', err);
@@ -837,7 +1204,12 @@ export function createBanksRouter(db: DbClient): Router {
           }
         }
         if (formattedCount > 0) {
-          await tx.query('UPDATE question_banks SET updated_at = NOW() WHERE id = $1', [access.bank.id]);
+          await bumpBankContentVersion(
+            tx,
+            access.bank.id,
+            `规范了 ${formattedCount} 道代码题格式`,
+            req.user!.userId
+          );
         }
       });
 
@@ -852,23 +1224,247 @@ export function createBanksRouter(db: DbClient): Router {
     }
   });
 
+  // 题库作者或管理员：分批一键核验题库答案
+  router.post('/:id/ai-audit-answers', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可使用一键核验答案功能' });
+        return;
+      }
+
+      const result = await runBankAnswerAuditBatch(db, {
+        bankId: access.bank.id,
+        bankTitle: String(access.bank.title),
+        userId: req.user!.userId,
+        offset: Number(req.body?.offset ?? 0) || 0,
+        limit: Number(req.body?.limit ?? 12) || 12,
+        autoApplyHighConfidence: Boolean(req.body?.autoApplyHighConfidence),
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('[bank ai-audit-answers]', err);
+      const msg = err instanceof Error ? err.message : 'AI 一键核验答案失败';
+      const status = msg.includes('API Key') ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // 题库作者或管理员：采纳 AI 核验答案修正并写入题库
+  router.post('/:id/ai-audit-answers/apply', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可写入答案修正' });
+        return;
+      }
+
+      const rawFixes = Array.isArray(req.body?.fixes)
+        ? (req.body.fixes as Array<Record<string, unknown>>)
+        : [];
+      if (rawFixes.length === 0) {
+        res.status(400).json({ error: '请至少选择 1 道需要修正的题目' });
+        return;
+      }
+
+      const result = await applyBankAnswerAuditFixes(db, access.bank.id, rawFixes);
+      res.json(result);
+    } catch (err) {
+      console.error('[bank apply ai-audit-answers]', err);
+      res.status(500).json({ error: '应用答案修正失败' });
+    }
+  });
+
+  // 题库作者或管理员：查询该题库的 AI 校题后台任务列表
+  router.get('/:id/ai-audit-jobs', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可查看 AI 校题任务' });
+        return;
+      }
+
+      const limit = Math.min(30, Math.max(1, Number(req.query?.limit ?? 10) || 10));
+      const jobs = await getBankAuditJobManager(db).listBankJobs(access.bank.id, limit);
+      res.json({ jobs });
+    } catch (err) {
+      console.error('[list bank ai-audit-jobs]', err);
+      res.status(500).json({ error: '获取 AI 校题任务列表失败' });
+    }
+  });
+
+  // 题库作者或管理员：提交异步 AI 校题后台任务（立即返回 202，避免 502 超时）
+  router.post('/:id/ai-audit-jobs', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可提交 AI 校题任务' });
+        return;
+      }
+
+      const result = await getBankAuditJobManager(db).createJob({
+        bankId: access.bank.id,
+        bankTitle: String(access.bank.title),
+        userId: req.user!.userId,
+        userRole: req.user!.role,
+        autoApplyHighConfidence: Boolean(req.body?.autoApplyHighConfidence),
+      });
+      res.status(202).json(result);
+    } catch (err) {
+      console.error('[create bank ai-audit-job]', err);
+      const msg = sanitizeAiErrorMessage(
+        err,
+        req.user!.role,
+        undefined,
+        '提交 AI 校题任务失败'
+      );
+      const status =
+        msg.includes('API Key') || msg.includes('暂无题目') || msg.includes('无需')
+          ? 400
+          : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // 题库作者或管理员：获取指定 AI 校题任务进度与结果明细
+  router.get('/:id/ai-audit-jobs/:jobId', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可查看 AI 校题进度' });
+        return;
+      }
+
+      const jobId = String(req.params.jobId || '');
+      if (!isUuid(jobId)) {
+        res.status(404).json({ error: '校题任务不存在' });
+        return;
+      }
+
+      const job = await getBankAuditJobManager(db).getJobDetail(access.bank.id, jobId);
+      if (!job) {
+        res.status(404).json({ error: '校题任务不存在' });
+        return;
+      }
+      res.json({ job });
+    } catch (err) {
+      console.error('[get bank ai-audit-job]', err);
+      res.status(500).json({ error: '获取 AI 校题进度失败' });
+    }
+  });
+
+  // 题库作者或管理员：取消进行中/排队中的 AI 校题任务
+  router.post('/:id/ai-audit-jobs/:jobId/cancel', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可取消 AI 校题任务' });
+        return;
+      }
+
+      const jobId = String(req.params.jobId || '');
+      if (!isUuid(jobId)) {
+        res.status(404).json({ error: '校题任务不存在' });
+        return;
+      }
+
+      const job = await getBankAuditJobManager(db).cancelJob(access.bank.id, jobId);
+      if (!job) {
+        res.status(404).json({ error: '校题任务不存在' });
+        return;
+      }
+      res.json({ job });
+    } catch (err) {
+      console.error('[cancel bank ai-audit-job]', err);
+      res.status(500).json({ error: '取消 AI 校题任务失败' });
+    }
+  });
+
+  // 题库作者或管理员：暂存手动修改后的错题建议答案与解析
+  router.put('/:id/ai-audit-jobs/:jobId/items/:questionId', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可编辑校题修正内容' });
+        return;
+      }
+
+      const jobId = String(req.params.jobId || '');
+      const questionId = String(req.params.questionId || '');
+      if (!isUuid(jobId) || !isUuid(questionId)) {
+        res.status(404).json({ error: '校题任务或题目不存在' });
+        return;
+      }
+
+      const job = await getBankAuditJobManager(db).updateJobItem(access.bank.id, jobId, questionId, {
+        suggestedAnswer:
+          req.body?.suggestedAnswer !== undefined
+            ? String(req.body.suggestedAnswer)
+            : req.body?.answer !== undefined
+              ? String(req.body.answer)
+              : undefined,
+        suggestedExplanation:
+          req.body?.suggestedExplanation !== undefined
+            ? String(req.body.suggestedExplanation)
+            : req.body?.explanation !== undefined
+              ? String(req.body.explanation)
+              : undefined,
+      });
+      if (!job) {
+        res.status(404).json({ error: '校题任务不存在' });
+        return;
+      }
+      res.json({ job });
+    } catch (err) {
+      console.error('[update bank ai-audit-job item]', err);
+      const msg = err instanceof Error ? err.message : '保存校题修正草稿失败';
+      res.status(msg.includes('未在') ? 404 : 500).json({ error: msg });
+    }
+  });
+
+  // 题库作者或管理员：将已核验/手工修改后的错题答案合并进当前题库
+  router.post('/:id/ai-audit-jobs/:jobId/apply', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库作者或管理员可合并答案修正' });
+        return;
+      }
+
+      const jobId = String(req.params.jobId || '');
+      if (!isUuid(jobId)) {
+        res.status(404).json({ error: '校题任务不存在' });
+        return;
+      }
+
+      const rawFixes = Array.isArray(req.body?.fixes)
+        ? (req.body.fixes as Array<Record<string, unknown>>)
+        : [];
+      if (rawFixes.length === 0) {
+        res.status(400).json({ error: '请至少选择 1 道需要合并修正的题目' });
+        return;
+      }
+
+      const result = await getBankAuditJobManager(db).applyJobFixes(access.bank.id, jobId, rawFixes);
+      res.json(result);
+    } catch (err) {
+      console.error('[apply bank ai-audit-job fixes]', err);
+      const msg = err instanceof Error ? err.message : '合并答案修正进题库失败';
+      res.status(msg.includes('不存在') ? 404 : 500).json({ error: msg });
+    }
+  });
+
   // 私有题库私密分享管理（仅作者或管理员可读写分享设置；被分享者仅允许移除自己）
   router.get('/:id/shares', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
-        res.status(403).json({ error: '仅题库创建者可管理私密分享设置' });
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库创建者或管理员可管理分享与协作设置' });
         return;
       }
 
-      const members = await listBankShareMembers(access.bank.id);
-      res.json({
-        bankId: access.bank.id,
-        shareEnabled: Boolean(access.bank.share_enabled),
-        shareCode: access.bank.share_code || '',
-        hasSharePassword: Boolean(access.bank.share_password && access.bank.share_password.trim()),
-        members,
-      });
+      const payload = await buildShareSettingsPayload(access.bank);
+      res.json(payload);
     } catch (err) {
       console.error('[get bank shares]', err);
       res.status(500).json({ error: '获取私密分享设置失败' });
@@ -878,8 +1474,8 @@ export function createBanksRouter(db: DbClient): Router {
   router.put('/:id/share-settings', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
-        res.status(403).json({ error: '仅题库创建者可修改私密分享设置' });
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库创建者或管理员可修改私密分享设置' });
         return;
       }
 
@@ -901,33 +1497,261 @@ export function createBanksRouter(db: DbClient): Router {
         nextPassword = String(req.body.sharePassword).trim();
       }
 
+      let nextExpiresAt: Date | null = access.bank.share_expires_at
+        ? new Date(access.bank.share_expires_at)
+        : null;
+      if (req.body?.shareExpiresAt !== undefined) {
+        const parsedExp = parseOptionalExpiresAt(req.body.shareExpiresAt);
+        if (!parsedExp.ok) {
+          res.status(400).json({ error: parsedExp.error });
+          return;
+        }
+        nextExpiresAt = parsedExp.value;
+      }
+
+      let nextMaxUses: number | null =
+        access.bank.share_max_uses !== null && access.bank.share_max_uses !== undefined
+          ? Number(access.bank.share_max_uses)
+          : null;
+      if (req.body?.shareMaxUses !== undefined) {
+        const parsedMax = parseOptionalMaxUses(req.body.shareMaxUses);
+        if (!parsedMax.ok) {
+          res.status(400).json({ error: parsedMax.error });
+          return;
+        }
+        nextMaxUses = parsedMax.value;
+      }
+
       // 严禁私密分享改变 visibility（保持原题库私有性质）
       await db.query(
         `UPDATE question_banks
-         SET share_enabled = $1, share_code = NULLIF($2, ''), share_password = $3, updated_at = NOW()
-         WHERE id = $4`,
-        [nextEnabled, nextCode, nextPassword, access.bank.id]
+         SET share_enabled = $1,
+             share_code = NULLIF($2, ''),
+             share_password = $3,
+             share_expires_at = $4,
+             share_max_uses = $5,
+             updated_at = NOW()
+         WHERE id = $6`,
+        [nextEnabled, nextCode, nextPassword, nextExpiresAt, nextMaxUses, access.bank.id]
       );
 
-      const members = await listBankShareMembers(access.bank.id);
-      res.json({
-        bankId: access.bank.id,
-        shareEnabled: nextEnabled,
-        shareCode: nextCode,
-        hasSharePassword: Boolean(nextPassword),
-        members,
+      const payload = await buildShareSettingsPayload({
+        id: access.bank.id,
+        share_enabled: nextEnabled,
+        share_code: nextCode,
+        share_password: nextPassword,
+        share_expires_at: nextExpiresAt,
+        share_max_uses: nextMaxUses,
       });
+      res.json(payload);
     } catch (err) {
       console.error('[update bank share settings]', err);
       res.status(500).json({ error: '更新私密分享设置失败' });
     }
   });
 
+  // 创建独立 / 一次性 / 协作者 / 按章节邀请链接
+  router.post('/:id/share-links', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库创建者或管理员可创建独立邀请链接' });
+        return;
+      }
+
+      const label = String(req.body?.label ?? '').trim().slice(0, 60);
+      const role = normalizeBankShareRole(req.body?.role);
+      const password = String(req.body?.password ?? '').trim();
+      const parsedExp = parseOptionalExpiresAt(req.body?.expiresAt);
+      if (!parsedExp.ok) {
+        res.status(400).json({ error: parsedExp.error });
+        return;
+      }
+      const parsedMax = parseOptionalMaxUses(req.body?.maxUses);
+      if (!parsedMax.ok) {
+        res.status(400).json({ error: parsedMax.error });
+        return;
+      }
+
+      const requestedChapterIds = parseUuidArray(req.body?.chapterIds);
+      let validChapterIds: string[] = [];
+      if (requestedChapterIds.length > 0) {
+        const { rows: chRows } = await db.query<{ id: string }>(
+          'SELECT id FROM chapters WHERE bank_id = $1 AND id = ANY($2::uuid[])',
+          [access.bank.id, requestedChapterIds]
+        );
+        validChapterIds = chRows.map((c) => String(c.id));
+        if (validChapterIds.length === 0) {
+          res.status(400).json({ error: '所选章节均不存在于当前题库' });
+          return;
+        }
+      }
+
+      const code = await generateUniqueBankShareCode(db);
+      const { rows } = await db.query<{ id: string }>(
+        `INSERT INTO bank_share_links (bank_id, code, label, role, password, expires_at, max_uses, chapter_ids, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+         RETURNING id`,
+        [
+          access.bank.id,
+          code,
+          label,
+          role,
+          password,
+          parsedExp.value,
+          parsedMax.value,
+          JSON.stringify(validChapterIds),
+          req.user!.userId,
+        ]
+      );
+
+      const settings = await buildShareSettingsPayload(access.bank);
+      const link = settings.links.find((l) => l.id === String(rows[0].id)) || null;
+      res.status(201).json({ link, settings });
+    } catch (err) {
+      console.error('[create bank share link]', err);
+      res.status(500).json({ error: '创建独立邀请链接失败' });
+    }
+  });
+
+  router.put('/:id/share-links/:linkId', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库创建者或管理员可修改邀请链接' });
+        return;
+      }
+      const linkId = String(req.params.linkId || '');
+      if (!isUuid(linkId)) {
+        res.status(404).json({ error: '邀请链接不存在' });
+        return;
+      }
+
+      const { rows: existingRows } = await db.query<{
+        id: string;
+        label: string;
+        role: string;
+        password: string;
+        expires_at: Date | string | null;
+        max_uses: number | null;
+        chapter_ids: unknown;
+        is_active: boolean;
+      }>('SELECT * FROM bank_share_links WHERE id = $1 AND bank_id = $2 LIMIT 1', [
+        linkId,
+        access.bank.id,
+      ]);
+      if (existingRows.length === 0) {
+        res.status(404).json({ error: '邀请链接不存在' });
+        return;
+      }
+      const existing = existingRows[0];
+
+      const nextLabel = isPresent(req.body?.label)
+        ? String(req.body.label).trim().slice(0, 60)
+        : String(existing.label || '');
+      const nextRole = isPresent(req.body?.role)
+        ? normalizeBankShareRole(req.body.role)
+        : normalizeBankShareRole(existing.role);
+      const nextActive = isPresent(req.body?.isActive)
+        ? Boolean(req.body.isActive)
+        : Boolean(existing.is_active);
+      let nextPassword = String(existing.password || '');
+      if (Boolean(req.body?.clearPassword)) {
+        nextPassword = '';
+      } else if (isPresent(req.body?.password)) {
+        nextPassword = String(req.body.password).trim();
+      }
+
+      let nextExpiresAt: Date | null = existing.expires_at ? new Date(existing.expires_at) : null;
+      if (req.body?.expiresAt !== undefined) {
+        const parsedExp = parseOptionalExpiresAt(req.body.expiresAt);
+        if (!parsedExp.ok) {
+          res.status(400).json({ error: parsedExp.error });
+          return;
+        }
+        nextExpiresAt = parsedExp.value;
+      }
+
+      let nextMaxUses: number | null =
+        existing.max_uses !== null && existing.max_uses !== undefined ? Number(existing.max_uses) : null;
+      if (req.body?.maxUses !== undefined) {
+        const parsedMax = parseOptionalMaxUses(req.body.maxUses);
+        if (!parsedMax.ok) {
+          res.status(400).json({ error: parsedMax.error });
+          return;
+        }
+        nextMaxUses = parsedMax.value;
+      }
+
+      let nextChapterIds = parseUuidArray(existing.chapter_ids);
+      if (req.body?.chapterIds !== undefined) {
+        const requestedChapterIds = parseUuidArray(req.body.chapterIds);
+        if (requestedChapterIds.length > 0) {
+          const { rows: chRows } = await db.query<{ id: string }>(
+            'SELECT id FROM chapters WHERE bank_id = $1 AND id = ANY($2::uuid[])',
+            [access.bank.id, requestedChapterIds]
+          );
+          nextChapterIds = chRows.map((c) => String(c.id));
+        } else {
+          nextChapterIds = [];
+        }
+      }
+
+      await db.query(
+        `UPDATE bank_share_links
+         SET label = $1, role = $2, password = $3, expires_at = $4, max_uses = $5, chapter_ids = $6::jsonb, is_active = $7
+         WHERE id = $8 AND bank_id = $9`,
+        [
+          nextLabel,
+          nextRole,
+          nextPassword,
+          nextExpiresAt,
+          nextMaxUses,
+          JSON.stringify(nextChapterIds),
+          nextActive,
+          linkId,
+          access.bank.id,
+        ]
+      );
+
+      const settings = await buildShareSettingsPayload(access.bank);
+      const link = settings.links.find((l) => l.id === linkId) || null;
+      res.json({ link, settings });
+    } catch (err) {
+      console.error('[update bank share link]', err);
+      res.status(500).json({ error: '更新邀请链接失败' });
+    }
+  });
+
+  router.delete('/:id/share-links/:linkId', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库创建者或管理员可删除邀请链接' });
+        return;
+      }
+      const linkId = String(req.params.linkId || '');
+      if (!isUuid(linkId)) {
+        res.status(404).json({ error: '邀请链接不存在' });
+        return;
+      }
+      await db.query('DELETE FROM bank_share_links WHERE id = $1 AND bank_id = $2', [
+        linkId,
+        access.bank.id,
+      ]);
+      const settings = await buildShareSettingsPayload(access.bank);
+      res.json({ ok: true, settings });
+    } catch (err) {
+      console.error('[delete bank share link]', err);
+      res.status(500).json({ error: '删除邀请链接失败' });
+    }
+  });
+
   router.post('/:id/shares', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
-        res.status(403).json({ error: '仅题库创建者可添加定向分享对象' });
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库创建者或管理员可添加定向分享对象' });
         return;
       }
 
@@ -935,6 +1759,17 @@ export function createBanksRouter(db: DbClient): Router {
       if (!account) {
         res.status(400).json({ error: '请输入需要分享的对方用户名或邮箱' });
         return;
+      }
+
+      const role = normalizeBankShareRole(req.body?.role);
+      const requestedChapterIds = parseUuidArray(req.body?.allowedChapterIds ?? req.body?.chapterIds);
+      let validChapterIds: string[] = [];
+      if (requestedChapterIds.length > 0) {
+        const { rows: chRows } = await db.query<{ id: string }>(
+          'SELECT id FROM chapters WHERE bank_id = $1 AND id = ANY($2::uuid[])',
+          [access.bank.id, requestedChapterIds]
+        );
+        validChapterIds = chRows.map((c) => String(c.id));
       }
 
       const { rows: targetRows } = await db.query<{ id: string }>(
@@ -955,17 +1790,80 @@ export function createBanksRouter(db: DbClient): Router {
       }
 
       await db.query(
-        `INSERT INTO bank_shares (bank_id, user_id, granted_by, via)
-         VALUES ($1, $2, $3, 'direct')
-         ON CONFLICT (bank_id, user_id) DO NOTHING`,
-        [access.bank.id, targetUserId, req.user!.userId]
+        `INSERT INTO bank_shares (bank_id, user_id, granted_by, via, role, allowed_chapter_ids, last_seen_version)
+         VALUES (
+           $1, $2, $3, 'direct', $4, $5::jsonb,
+           COALESCE((SELECT content_version FROM question_banks WHERE id = $1), 1)
+         )
+         ON CONFLICT (bank_id, user_id) DO UPDATE
+         SET role = EXCLUDED.role, allowed_chapter_ids = EXCLUDED.allowed_chapter_ids`,
+        [access.bank.id, targetUserId, req.user!.userId, role, JSON.stringify(validChapterIds)]
       );
 
-      const members = await listBankShareMembers(access.bank.id);
+      const members = await listBankShareMembers(db, access.bank.id);
       res.status(201).json({ members });
     } catch (err) {
       console.error('[add bank share member]', err);
       res.status(500).json({ error: '添加定向分享成员失败' });
+    }
+  });
+
+  router.put('/:id/shares/:targetUserId', requireAuth, async (req, res) => {
+    try {
+      const bankId = String(req.params.id);
+      const targetUserId = String(req.params.targetUserId);
+      const access = await findBankWithAccess(bankId, req.user!.userId, req.user!.role);
+      if (!access || !access.canManageShare) {
+        res.status(403).json({ error: '仅题库创建者或管理员可调整成员权限' });
+        return;
+      }
+      if (!isUuid(targetUserId)) {
+        res.status(404).json({ error: '成员不存在' });
+        return;
+      }
+
+      const { rows: existingRows } = await db.query<{
+        role: string;
+        allowed_chapter_ids: unknown;
+      }>('SELECT role, allowed_chapter_ids FROM bank_shares WHERE bank_id = $1 AND user_id = $2 LIMIT 1', [
+        access.bank.id,
+        targetUserId,
+      ]);
+      if (existingRows.length === 0) {
+        res.status(404).json({ error: '该用户不在已授权成员列表中' });
+        return;
+      }
+
+      const nextRole = isPresent(req.body?.role)
+        ? normalizeBankShareRole(req.body.role)
+        : normalizeBankShareRole(existingRows[0].role);
+      let nextChapters = parseUuidArray(existingRows[0].allowed_chapter_ids);
+      const rawChapters = req.body?.allowedChapterIds ?? req.body?.chapterIds;
+      if (rawChapters !== undefined) {
+        const reqIds = parseUuidArray(rawChapters);
+        if (reqIds.length > 0) {
+          const { rows: chRows } = await db.query<{ id: string }>(
+            'SELECT id FROM chapters WHERE bank_id = $1 AND id = ANY($2::uuid[])',
+            [access.bank.id, reqIds]
+          );
+          nextChapters = chRows.map((c) => String(c.id));
+        } else {
+          nextChapters = [];
+        }
+      }
+
+      await db.query(
+        `UPDATE bank_shares
+         SET role = $1, allowed_chapter_ids = $2::jsonb
+         WHERE bank_id = $3 AND user_id = $4`,
+        [nextRole, JSON.stringify(nextChapters), access.bank.id, targetUserId]
+      );
+
+      const members = await listBankShareMembers(db, access.bank.id);
+      res.json({ ok: true, members });
+    } catch (err) {
+      console.error('[update bank share member]', err);
+      res.status(500).json({ error: '修改成员权限失败' });
     }
   });
 
@@ -980,7 +1878,7 @@ export function createBanksRouter(db: DbClient): Router {
       }
 
       const isSelfExit = targetUserId === req.user!.userId;
-      if (!access.canEdit && !isSelfExit) {
+      if (!access.canManageShare && !isSelfExit) {
         res.status(403).json({ error: '无权撤销他人的分享访问权限' });
         return;
       }
@@ -990,7 +1888,7 @@ export function createBanksRouter(db: DbClient): Router {
         targetUserId,
       ]);
 
-      const members = access.canEdit ? await listBankShareMembers(access.bank.id) : [];
+      const members = access.canManageShare ? await listBankShareMembers(db, access.bank.id) : [];
       res.json({ ok: true, members });
     } catch (err) {
       console.error('[remove bank share member]', err);
@@ -1002,7 +1900,7 @@ export function createBanksRouter(db: DbClient): Router {
   router.post('/:id/chapters', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
+      if (!access || !access.canEdit || access.allowedChapterIds.length > 0) {
         res.status(403).json({ error: '无权管理此题库章节' });
         return;
       }
@@ -1020,6 +1918,12 @@ export function createBanksRouter(db: DbClient): Router {
         'INSERT INTO chapters (bank_id, title, sort_order) VALUES ($1, $2, $3) RETURNING id',
         [access.bank.id, title, nextOrder]
       );
+      await bumpBankContentVersion(
+        db,
+        access.bank.id,
+        `新增章节「${title.slice(0, 24)}」`,
+        req.user!.userId
+      );
       res.status(201).json({ id: rows[0].id, bankId: access.bank.id, title, sortOrder: nextOrder, questionCount: 0 });
     } catch (err) {
       console.error('[create chapter]', err);
@@ -1034,6 +1938,11 @@ export function createBanksRouter(db: DbClient): Router {
         res.status(403).json({ error: '无权修改此章节' });
         return;
       }
+      const chId = String(req.params.chapterId);
+      if (access.allowedChapterIds.length > 0 && !access.allowedChapterIds.includes(chId)) {
+        res.status(403).json({ error: '无权修改未授权的章节' });
+        return;
+      }
       const title = String(req.body?.title ?? '').trim();
       if (!title) {
         res.status(400).json({ error: '章节名称不能为空' });
@@ -1041,9 +1950,15 @@ export function createBanksRouter(db: DbClient): Router {
       }
       await db.query('UPDATE chapters SET title = $1 WHERE id = $2 AND bank_id = $3', [
         title,
-        req.params.chapterId,
+        chId,
         access.bank.id,
       ]);
+      await bumpBankContentVersion(
+        db,
+        access.bank.id,
+        `重命名章节为「${title.slice(0, 24)}」`,
+        req.user!.userId
+      );
       res.json({ ok: true });
     } catch (err) {
       console.error('[update chapter]', err);
@@ -1054,7 +1969,7 @@ export function createBanksRouter(db: DbClient): Router {
   router.delete('/:id/chapters/:chapterId', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
+      if (!access || !access.canEdit || access.allowedChapterIds.length > 0) {
         res.status(403).json({ error: '无权删除此章节' });
         return;
       }
@@ -1062,6 +1977,7 @@ export function createBanksRouter(db: DbClient): Router {
         req.params.chapterId,
         access.bank.id,
       ]);
+      await bumpBankContentVersion(db, access.bank.id, '删除了 1 个章节', req.user!.userId);
       res.json({ ok: true });
     } catch (err) {
       console.error('[delete chapter]', err);
@@ -1084,6 +2000,14 @@ export function createBanksRouter(db: DbClient): Router {
         res.status(400).json({ error: '题干不能为空' });
         return;
       }
+      const chapterId = req.body?.chapterId ? String(req.body.chapterId) : null;
+      if (
+        access.allowedChapterIds.length > 0 &&
+        (!chapterId || !access.allowedChapterIds.includes(chapterId))
+      ) {
+        res.status(403).json({ error: '仅限在已授权的章节内添加题目' });
+        return;
+      }
       const stem = normalizeCodeInText(rawStem);
       const options = sanitizeOptions(type, req.body?.options).map((opt) =>
         opt.content.includes('```') || opt.content.includes('\n')
@@ -1097,7 +2021,6 @@ export function createBanksRouter(db: DbClient): Router {
       const starRating = Math.min(5, Math.max(0, Math.round(Number(req.body?.starRating ?? 0) || 0)));
       const ratingReason = String(req.body?.ratingReason ?? '').trim().slice(0, 80);
       const tags = Array.isArray(req.body?.tags) ? req.body.tags.map(String) : [];
-      const chapterId = req.body?.chapterId ? String(req.body.chapterId) : null;
 
       const { rows: maxRows } = await db.query<{ max_order: number | null }>(
         'SELECT MAX(sort_order) AS max_order FROM questions WHERE bank_id = $1',
@@ -1125,7 +2048,7 @@ export function createBanksRouter(db: DbClient): Router {
           sortOrder,
         ]
       );
-      await db.query('UPDATE question_banks SET updated_at = NOW() WHERE id = $1', [access.bank.id]);
+      await bumpBankContentVersion(db, access.bank.id, '新增了 1 道题目', req.user!.userId);
 
       res.status(201).json({ id: rows[0].id });
     } catch (err) {
@@ -1137,7 +2060,7 @@ export function createBanksRouter(db: DbClient): Router {
   router.post('/:id/questions/batch', requireAuth, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
-      if (!access || !access.canEdit) {
+      if (!access || !access.canEdit || access.allowedChapterIds.length > 0) {
         res.status(403).json({ error: '无权批量导入题目到该题库' });
         return;
       }
@@ -1196,14 +2119,30 @@ export function createBanksRouter(db: DbClient): Router {
       const chapterId = req.body?.chapterId ? String(req.body.chapterId) : null;
 
       const { rows: prevRows } = await db.query<{
+        chapter_id: string | null;
         star_rating: number;
         rating_reason: string;
         rated_at: Date | string | null;
-      }>('SELECT star_rating, rating_reason, rated_at FROM questions WHERE id = $1 AND bank_id = $2', [
+      }>('SELECT chapter_id, star_rating, rating_reason, rated_at FROM questions WHERE id = $1 AND bank_id = $2', [
         req.params.qid,
         access.bank.id,
       ]);
       const prevRating = prevRows[0];
+      if (!prevRating) {
+        res.status(404).json({ error: '题目不存在' });
+        return;
+      }
+      if (access.allowedChapterIds.length > 0) {
+        const oldCh = prevRating.chapter_id ? String(prevRating.chapter_id) : '';
+        if (
+          !access.allowedChapterIds.includes(oldCh) ||
+          (chapterId && !access.allowedChapterIds.includes(chapterId))
+        ) {
+          res.status(403).json({ error: '无权编辑未授权章节的题目' });
+          return;
+        }
+      }
+
       const starRating = isPresent(req.body?.starRating)
         ? Math.min(5, Math.max(0, Math.round(Number(req.body.starRating) || 0)))
         : Number(prevRating?.star_rating ?? 0);
@@ -1239,7 +2178,7 @@ export function createBanksRouter(db: DbClient): Router {
           access.bank.id,
         ]
       );
-      await db.query('UPDATE question_banks SET updated_at = NOW() WHERE id = $1', [access.bank.id]);
+      await bumpBankContentVersion(db, access.bank.id, '更新了题目内容或答案', req.user!.userId);
 
       res.json({ ok: true });
     } catch (err) {
@@ -1255,10 +2194,22 @@ export function createBanksRouter(db: DbClient): Router {
         res.status(403).json({ error: '无权删除此题目' });
         return;
       }
+      if (access.allowedChapterIds.length > 0) {
+        const { rows: qRows } = await db.query<{ chapter_id: string | null }>(
+          'SELECT chapter_id FROM questions WHERE id = $1 AND bank_id = $2',
+          [req.params.qid, access.bank.id]
+        );
+        const oldCh = qRows[0]?.chapter_id ? String(qRows[0].chapter_id) : '';
+        if (qRows.length > 0 && !access.allowedChapterIds.includes(oldCh)) {
+          res.status(403).json({ error: '无权删除未授权章节的题目' });
+          return;
+        }
+      }
       await db.query('DELETE FROM questions WHERE id = $1 AND bank_id = $2', [
         req.params.qid,
         access.bank.id,
       ]);
+      await bumpBankContentVersion(db, access.bank.id, '删除了 1 道题目', req.user!.userId);
       res.json({ ok: true });
     } catch (err) {
       console.error('[delete question]', err);
@@ -1274,6 +2225,7 @@ export function createBanksRouter(db: DbClient): Router {
         return;
       }
       const onlyMistakes = req.query.onlyMistakes === 'true';
+      const restrictedChapters = access.allowedChapterIds.length > 0;
 
       const { rows } = await db.query<Record<string, unknown>>(
         `SELECT q.*, c.title AS chapter_title
@@ -1281,8 +2233,11 @@ export function createBanksRouter(db: DbClient): Router {
          LEFT JOIN chapters c ON c.id = q.chapter_id
          LEFT JOIN user_question_records r ON r.question_id = q.id AND r.user_id = $2
          WHERE q.bank_id = $1 ${onlyMistakes ? 'AND r.in_mistake_book = TRUE' : ''}
+           ${restrictedChapters ? 'AND q.chapter_id = ANY($3::uuid[])' : ''}
          ORDER BY q.sort_order ASC, q.created_at ASC`,
-        [access.bank.id, req.user!.userId]
+        restrictedChapters
+          ? [access.bank.id, req.user!.userId, access.allowedChapterIds]
+          : [access.bank.id, req.user!.userId]
       );
 
       const items = rows.map((q) => ({
@@ -1319,6 +2274,7 @@ export function createBanksRouter(db: DbClient): Router {
         return;
       }
       const onlyMistakes = req.query.onlyMistakes === 'true';
+      const restrictedChapters = access.allowedChapterIds.length > 0;
 
       const { rows } = await db.query<Record<string, unknown>>(
         `SELECT q.*, c.title AS chapter_title
@@ -1326,8 +2282,11 @@ export function createBanksRouter(db: DbClient): Router {
          LEFT JOIN chapters c ON c.id = q.chapter_id
          LEFT JOIN user_question_records r ON r.question_id = q.id AND r.user_id = $2
          WHERE q.bank_id = $1 ${onlyMistakes ? 'AND r.in_mistake_book = TRUE' : ''}
+           ${restrictedChapters ? 'AND q.chapter_id = ANY($3::uuid[])' : ''}
          ORDER BY q.sort_order ASC, q.created_at ASC`,
-        [access.bank.id, req.user!.userId]
+        restrictedChapters
+          ? [access.bank.id, req.user!.userId, access.allowedChapterIds]
+          : [access.bank.id, req.user!.userId]
       );
 
       const items = rows.map((q) => ({

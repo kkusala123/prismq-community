@@ -106,9 +106,9 @@ export const App: React.FC = () => {
             <Route
               path="/banks/share/:code"
               element={
-                <ProtectedRoute>
+                <PublicOrAuthShell>
                   <BankShareJoinPage />
-                </ProtectedRoute>
+                </PublicOrAuthShell>
               }
             />
             <Route

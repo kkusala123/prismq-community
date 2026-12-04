@@ -68,19 +68,51 @@ export const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS share_code TEXT;`,
   `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS share_password TEXT NOT NULL DEFAULT '';`,
   `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS share_enabled BOOLEAN NOT NULL DEFAULT FALSE;`,
+  `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS share_expires_at TIMESTAMPTZ;`,
+  `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS share_max_uses INTEGER;`,
+  `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS content_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS last_change_summary TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS last_content_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();`,
+  `ALTER TABLE question_banks ADD COLUMN IF NOT EXISTS source_bank_id UUID REFERENCES question_banks(id) ON DELETE SET NULL;`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_question_banks_share_code_unique ON question_banks(share_code) WHERE share_code IS NOT NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_question_banks_owner_source ON question_banks(owner_id, source_bank_id);`,
 
   `CREATE TABLE IF NOT EXISTS bank_shares (
     bank_id UUID NOT NULL REFERENCES question_banks(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     granted_by UUID REFERENCES users(id) ON DELETE SET NULL,
     via TEXT NOT NULL DEFAULT 'direct',
+    role TEXT NOT NULL DEFAULT 'viewer',
+    allowed_chapter_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    link_id UUID,
+    last_seen_version INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (bank_id, user_id)
   );`,
+  `ALTER TABLE bank_shares ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'viewer';`,
+  `ALTER TABLE bank_shares ADD COLUMN IF NOT EXISTS allowed_chapter_ids JSONB NOT NULL DEFAULT '[]'::jsonb;`,
+  `ALTER TABLE bank_shares ADD COLUMN IF NOT EXISTS link_id UUID;`,
+  `ALTER TABLE bank_shares ADD COLUMN IF NOT EXISTS last_seen_version INTEGER NOT NULL DEFAULT 1;`,
 
   `CREATE INDEX IF NOT EXISTS idx_bank_shares_user ON bank_shares(user_id, created_at DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_bank_shares_bank ON bank_shares(bank_id);`,
+
+  `CREATE TABLE IF NOT EXISTS bank_share_links (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    bank_id UUID NOT NULL REFERENCES question_banks(id) ON DELETE CASCADE,
+    code TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'viewer',
+    password TEXT NOT NULL DEFAULT '',
+    expires_at TIMESTAMPTZ,
+    max_uses INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    chapter_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_by UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_bank_share_links_bank ON bank_share_links(bank_id, created_at DESC);`,
 
   `CREATE TABLE IF NOT EXISTS chapters (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -263,4 +295,50 @@ export const SCHEMA_STATEMENTS: string[] = [
     last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `CREATE INDEX IF NOT EXISTS idx_exam_sessions_exam_status ON exam_sessions(exam_id, status);`,
+
+  // 邮箱验证码记录表（注册验证 / 忘记密码重置）
+  `CREATE TABLE IF NOT EXISTS email_verification_codes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    email TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    request_ip TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_email_verification_codes_lookup ON email_verification_codes(email, purpose, created_at DESC);`,
+
+  // 题库 AI 答案校题后台异步任务表
+  `CREATE TABLE IF NOT EXISTS bank_audit_jobs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    bank_id UUID NOT NULL REFERENCES question_banks(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'queued',
+    total_questions INTEGER NOT NULL DEFAULT 0,
+    processed_count INTEGER NOT NULL DEFAULT 0,
+    correct_count INTEGER NOT NULL DEFAULT 0,
+    suspect_count INTEGER NOT NULL DEFAULT 0,
+    incorrect_count INTEGER NOT NULL DEFAULT 0,
+    applied_count INTEGER NOT NULL DEFAULT 0,
+    auto_apply_high_confidence BOOLEAN NOT NULL DEFAULT FALSE,
+    progress_pct INTEGER NOT NULL DEFAULT 0,
+    progress_message TEXT NOT NULL DEFAULT '已加入后台队列，等待校题...',
+    model_used TEXT NOT NULL DEFAULT '',
+    items JSONB NOT NULL DEFAULT '[]'::jsonb,
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_bank_audit_jobs_bank_created ON bank_audit_jobs(bank_id, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_bank_audit_jobs_status ON bank_audit_jobs(status);`,
+
+  // 全服考试与一键开考预设标记
+  `ALTER TABLE exams ADD COLUMN IF NOT EXISTS is_global BOOLEAN NOT NULL DEFAULT FALSE;`,
+  `ALTER TABLE exams ADD COLUMN IF NOT EXISTS preset_key TEXT NOT NULL DEFAULT '';`,
+  `CREATE INDEX IF NOT EXISTS idx_exams_global_status ON exams(is_global, status, created_at DESC);`,
+  `UPDATE exams SET is_global = TRUE WHERE exam_type = 'global' AND is_global = FALSE;`,
 ];

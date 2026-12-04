@@ -146,26 +146,52 @@ const BOOLEAN_FALSE_TOKENS = new Set([
   '否',
 ]);
 
+function extractStrictChoiceLetters(raw: string): string[] | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^(?:参考)?答案\s*[:：]?\s*|^选\s*/i, '')
+    .replace(/^[（(\[【\s]+|[）)\]】\s.。、,，]+$/g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const upper = cleaned.toUpperCase();
+  if (/^[A-H](?:[\s,，、/|｜+与和]*[A-H])*$/.test(upper)) {
+    return upper.match(/[A-H]/g);
+  }
+
+  const prefixMatch = upper.match(/^([A-H])(?:\s*[.、．:：)）]|\s+[\u4e00-\u9fa5])/);
+  if (prefixMatch) {
+    return [prefixMatch[1]];
+  }
+  return null;
+}
+
 export function normalizeCanonicalAnswer(type: QuestionType, raw: string): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return '';
 
   if (type === 'single') {
-    const letters = trimmed.toUpperCase().match(/[A-H]/g);
-    return letters && letters.length > 0 ? letters[0] : trimmed.toUpperCase();
+    const letters = extractStrictChoiceLetters(trimmed);
+    return letters && letters.length > 0 ? letters[0] : trimmed;
   }
   if (type === 'multiple') {
-    const letters = Array.from(new Set(trimmed.toUpperCase().match(/[A-H]/g) || [])).sort();
-    return letters.join('');
+    const letters = extractStrictChoiceLetters(trimmed);
+    if (letters && letters.length > 0) {
+      return Array.from(new Set(letters)).sort().join('');
+    }
+    return trimmed;
   }
   if (type === 'boolean') {
-    const upper = trimmed
+    const stripped = trimmed
+      .replace(/^(?:参考)?答案\s*[:：]?\s*/i, '')
       .replace(/^[（(\[【\s]+|[）)\]】\s.。、,，]+$/g, '')
       .trim()
       .toUpperCase();
-    if (BOOLEAN_TRUE_TOKENS.has(upper)) return 'A';
-    if (BOOLEAN_FALSE_TOKENS.has(upper)) return 'B';
-    return upper;
+    if (BOOLEAN_TRUE_TOKENS.has(stripped)) return 'A';
+    if (BOOLEAN_FALSE_TOKENS.has(stripped)) return 'B';
+    const prefixMatch = stripped.match(/^([AB])(?:\s*[.、．:：)）\s]|$)/);
+    if (prefixMatch) return prefixMatch[1];
+    return stripped;
   }
   if (type === 'fill') {
     return trimmed
@@ -179,9 +205,11 @@ export function normalizeCanonicalAnswer(type: QuestionType, raw: string): strin
 
 export function cleanStemText(rawStem: string, type: QuestionType): string {
   let stem = (rawStem ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .replace(/\u00A0/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 
   const tagRe =
@@ -211,11 +239,21 @@ export function normalizeOptionsForType(
   if (type === 'fill' || type === 'short') {
     return [];
   }
-  if (!Array.isArray(rawOptions)) return [];
+
+  let optionList: unknown[] = [];
+  if (Array.isArray(rawOptions)) {
+    optionList = rawOptions;
+  } else if (rawOptions && typeof rawOptions === 'object') {
+    optionList = Object.entries(rawOptions as Record<string, unknown>)
+      .sort(([ka], [kb]) => ka.localeCompare(kb))
+      .map(([k, v]) => ({ key: k, content: String(v ?? '') }));
+  } else {
+    return [];
+  }
 
   const seenKeys = new Set<string>();
   const cleaned: QuestionOption[] = [];
-  rawOptions.forEach((opt, idx) => {
+  optionList.forEach((opt, idx) => {
     let key = String.fromCharCode(65 + idx);
     let content = '';
     if (typeof opt === 'string') {
@@ -234,6 +272,7 @@ export function normalizeOptionsForType(
         .replace(/^[A-H][.、．:：)）]\s*/, '')
         .trim();
     }
+    content = content.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
     if (content && !seenKeys.has(key)) {
       seenKeys.add(key);
       cleaned.push({ key, content });

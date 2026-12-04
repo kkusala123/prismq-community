@@ -1,0 +1,17 @@
+<view class="page-wrap share-entry-wrap">
+    <view wx:if="{{loading}}" class="card state-card">
+        <view class="spinner"></view>
+        <text class="state-title">正在识别分享内容…</text>
+        <text class="state-desc" wx:if="{{code}}">分享码：{{code}}</text>
+    </view>
+
+    <view wx:elif="{{errorText}}" class="card state-card">
+        <text class="state-icon">!</text>
+        <text class="state-title">未能进入分享内容</text>
+        <text class="state-desc">{{errorText}}</text>
+        <view class="btn-group">
+            <button class="btn btn-primary btn-block" bindtap="retry">重新识别</button>
+            <button class="btn btn-outline btn-block" bindtap="goHome">返回首页</button>
+        </view>
+    </view>
+</view>

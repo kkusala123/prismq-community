@@ -24,6 +24,27 @@ const BRACE_LANGS = new Set([
   'code',
 ]);
 
+const LANG_ALIASES: Record<string, string> = {
+  'c++': 'cpp',
+  py: 'python',
+  js: 'javascript',
+  ts: 'typescript',
+  cs: 'csharp',
+  htm: 'html',
+  sh: 'bash',
+  shell: 'bash',
+  text: '',
+  plaintext: '',
+  txt: '',
+};
+
+export function normalizeLanguageTag(raw?: string, codeForFallback = ''): string {
+  const lower = (raw ?? '').trim().toLowerCase();
+  const mapped = lower in LANG_ALIASES ? LANG_ALIASES[lower] : lower;
+  if (mapped) return mapped;
+  return codeForFallback ? detectCodeLanguage(codeForFallback) : 'code';
+}
+
 export function detectCodeLanguage(code: string): string {
   const s = code.trim();
   if (!s) return 'code';
@@ -71,8 +92,38 @@ function dedentLines(text: string): string[] {
   });
 }
 
-function normalizeInlineDeclarationSpacing(line: string): string {
-  // Normalize comma spacing outside string literals (e.g. `int a[],b;` -> `int a[], b;`)
+const SPACED_MULTI_OPS = [
+  '===',
+  '!==',
+  '>>>',
+  '<<=',
+  '>>=',
+  '==',
+  '!=',
+  '<=',
+  '>=',
+  '+=',
+  '-=',
+  '*=',
+  '/=',
+  '%=',
+  '&=',
+  '|=',
+  '^=',
+  '&&',
+  '||',
+  '=>',
+];
+
+const CONTROL_PARENS_RE = /^(?:if|for|while|switch|catch)$/;
+
+function trimTrailingSpaces(buf: string[]): void {
+  while (buf.length > 0 && (buf[buf.length - 1] === ' ' || buf[buf.length - 1] === '\t')) {
+    buf.pop();
+  }
+}
+
+function normalizeInlineCommaOnly(line: string): string {
   let out = '';
   let quote: string | null = null;
   for (let i = 0; i < line.length; i += 1) {
@@ -93,11 +144,14 @@ function normalizeInlineDeclarationSpacing(line: string): string {
       continue;
     }
     if (ch === ',') {
-      out += ',';
-      const next = line[i + 1];
-      if (next && next !== ' ' && next !== '\t' && next !== '\n' && next !== ')' && next !== ']') {
+      out = out.replace(/[ \t]+$/, '') + ',';
+      let j = i + 1;
+      while (j < line.length && (line[j] === ' ' || line[j] === '\t')) j += 1;
+      const next = line[j];
+      if (next && next !== '\n' && next !== ')' && next !== ']') {
         out += ' ';
       }
+      i = j - 1;
       continue;
     }
     out += ch;
@@ -105,7 +159,210 @@ function normalizeInlineDeclarationSpacing(line: string): string {
   return out;
 }
 
-function formatBraceCode(code: string): string {
+function normalizeCodeLineSpacing(line: string, lang = 'code'): string {
+  const trimmed = line.trim();
+  if (!trimmed) return '';
+
+  // Preprocessor lines: `#include<stdio.h>` -> `#include <stdio.h>`, leave other `#` directives untouched
+  if (trimmed.startsWith('#')) {
+    const incMatch = trimmed.match(/^#\s*include\s*(<[^>]+>|"[^"]+")(.*)$/);
+    if (incMatch) {
+      return `#include ${incMatch[1]}${incMatch[2]}`;
+    }
+    return trimmed;
+  }
+
+  if (lang === 'css') {
+    return normalizeInlineCommaOnly(trimmed);
+  }
+
+  const out: string[] = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    const next = trimmed[i + 1] ?? '';
+
+    // 1. Preserve line comments verbatim
+    if (ch === '/' && next === '/') {
+      out.push(trimmed.slice(i));
+      break;
+    }
+
+    // 2. Preserve block comments verbatim
+    if (ch === '/' && next === '*') {
+      const endIdx = trimmed.indexOf('*/', i + 2);
+      if (endIdx >= 0) {
+        out.push(trimmed.slice(i, endIdx + 2));
+        i = endIdx + 2;
+      } else {
+        out.push(trimmed.slice(i));
+        break;
+      }
+      continue;
+    }
+
+    // 3. Preserve string / char / template literals verbatim
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out.push(ch);
+      i += 1;
+      while (i < trimmed.length) {
+        const sc = trimmed[i];
+        out.push(sc);
+        if (sc === '\\' && i + 1 < trimmed.length) {
+          i += 1;
+          out.push(trimmed[i]);
+          i += 1;
+          continue;
+        }
+        i += 1;
+        if (sc === quote) break;
+      }
+      continue;
+    }
+
+    // 4. Control keywords followed by `(` -> `kw (`
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_') {
+      const prevOut = out.length > 0 ? out[out.length - 1] : '';
+      const isWordStart = !prevOut || !/[A-Za-z0-9_$]/.test(prevOut);
+      let j = i;
+      while (j < trimmed.length && /[A-Za-z0-9_$]/.test(trimmed[j])) j += 1;
+      const ident = trimmed.slice(i, j);
+      if (isWordStart && CONTROL_PARENS_RE.test(ident)) {
+        let k = j;
+        while (k < trimmed.length && (trimmed[k] === ' ' || trimmed[k] === '\t')) k += 1;
+        if (trimmed[k] === '(') {
+          out.push(ident, ' ', '(');
+          i = k + 1;
+          continue;
+        }
+      }
+      out.push(ident);
+      i = j;
+      continue;
+    }
+
+    // 5. Collapse horizontal spaces
+    if (ch === ' ' || ch === '\t') {
+      if (out.length > 0 && out[out.length - 1] !== ' ') {
+        out.push(' ');
+      }
+      i += 1;
+      continue;
+    }
+
+    // 6. Comma spacing
+    if (ch === ',') {
+      trimTrailingSpaces(out);
+      out.push(',');
+      let j = i + 1;
+      while (j < trimmed.length && (trimmed[j] === ' ' || trimmed[j] === '\t')) j += 1;
+      const after = trimmed[j];
+      if (after && after !== ')' && after !== ']' && after !== '}') {
+        out.push(' ');
+      }
+      i = j;
+      continue;
+    }
+
+    // 7. Semicolon spacing (for loop headers & inline comments)
+    if (ch === ';') {
+      trimTrailingSpaces(out);
+      out.push(';');
+      let j = i + 1;
+      while (j < trimmed.length && (trimmed[j] === ' ' || trimmed[j] === '\t')) j += 1;
+      const after = trimmed[j];
+      if (after && after !== ')' && after !== ';') {
+        out.push(' ');
+      }
+      i = j;
+      continue;
+    }
+
+    // 8. Non-spaced 2-char symbolic operators (`->`, `::`, `<<`, `>>`, `++`, `--`, `**`)
+    const twoChar = trimmed.slice(i, i + 2);
+    if (
+      twoChar === '->' ||
+      twoChar === '::' ||
+      twoChar === '++' ||
+      twoChar === '--' ||
+      twoChar === '**'
+    ) {
+      out.push(twoChar);
+      i += 2;
+      continue;
+    }
+
+    // 9. Multi-char assignment / comparison / logical operators
+    let matchedOp = '';
+    for (const op of SPACED_MULTI_OPS) {
+      if (trimmed.startsWith(op, i)) {
+        matchedOp = op;
+        break;
+      }
+    }
+    if (!matchedOp && ch === '=') {
+      matchedOp = '=';
+    }
+    if (matchedOp) {
+      trimTrailingSpaces(out);
+      if (out.length > 0) out.push(' ');
+      out.push(matchedOp);
+      let j = i + matchedOp.length;
+      while (j < trimmed.length && (trimmed[j] === ' ' || trimmed[j] === '\t')) j += 1;
+      const after = trimmed[j];
+      if (after && after !== ';' && after !== ')' && after !== ',') {
+        out.push(' ');
+      }
+      i = j;
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return out.join('').trim();
+}
+
+function isDoWhileTail(tail: string): boolean {
+  if (!/^while\b/.test(tail)) return false;
+  let i = 5;
+  while (i < tail.length && /\s/.test(tail[i])) i += 1;
+  if (tail[i] !== '(') return false;
+  let depth = 0;
+  let quote: string | null = null;
+  while (i < tail.length) {
+    const c = tail[i];
+    if (quote) {
+      if (c === '\\' && i + 1 < tail.length) {
+        i += 2;
+        continue;
+      }
+      if (c === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      i += 1;
+      continue;
+    }
+    if (c === '(') depth += 1;
+    else if (c === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        i += 1;
+        break;
+      }
+    }
+    i += 1;
+  }
+  while (i < tail.length && /\s/.test(tail[i])) i += 1;
+  return tail[i] === ';';
+}
+
+function formatBraceCode(code: string, lang = 'code'): string {
   const rawLines = dedentLines(code);
   const rawJoined = rawLines.join('\n').trim();
   if (!rawJoined) return '';
@@ -126,7 +383,7 @@ function formatBraceCode(code: string): string {
     buf = '';
     if (!trimmed) return;
     const safeIndent = Math.max(0, indent + levelOffset);
-    outLines.push(`${'  '.repeat(safeIndent)}${normalizeInlineDeclarationSpacing(trimmed)}`);
+    outLines.push(`${'  '.repeat(safeIndent)}${normalizeCodeLineSpacing(trimmed, lang)}`);
   };
 
   for (let i = 0; i < rawJoined.length; i += 1) {
@@ -148,6 +405,12 @@ function formatBraceCode(code: string): string {
         buf += '/';
         i += 1;
         inBlockComment = false;
+        if (/^\/\*/.test(buf.trim())) {
+          const restSameLine = rawJoined.slice(i + 1).split('\n')[0];
+          if (!restSameLine.trim()) {
+            pushLine();
+          }
+        }
       }
       continue;
     }
@@ -160,6 +423,12 @@ function formatBraceCode(code: string): string {
         inSingle = false;
       } else if (inDouble && ch === '"') {
         inDouble = false;
+        if (/^#\s*include\b/.test(buf.trim())) {
+          const restSameLine = rawJoined.slice(i + 1).split('\n')[0].trim();
+          if (restSameLine && !restSameLine.startsWith('//') && !restSameLine.startsWith('/*')) {
+            pushLine();
+          }
+        }
       } else if (inTemplate && ch === '`') {
         inTemplate = false;
       }
@@ -207,11 +476,28 @@ function formatBraceCode(code: string): string {
 
     if (ch === '\r') continue;
 
+    // Split `#include<stdio.h> int main()` onto its own line
+    if (ch === '>' && /^#\s*include\s*</.test(buf.trim())) {
+      buf += '>';
+      const restSameLine = rawJoined.slice(i + 1).split('\n')[0].trim();
+      if (restSameLine && !restSameLine.startsWith('//') && !restSameLine.startsWith('/*')) {
+        pushLine();
+      }
+      continue;
+    }
+
     if (ch === '\n') {
-      // Preserve single preprocessor/import/comment line boundaries
+      // Preserve single preprocessor/import/comment/case/multiline boundaries
       const t = buf.trim();
       if (t) {
-        if (t.startsWith('#') || t.startsWith('@') || t.startsWith('import ') || t.startsWith('package ') || t.startsWith('//')) {
+        if (
+          t.startsWith('#') ||
+          t.startsWith('@') ||
+          t.startsWith('import ') ||
+          t.startsWith('package ') ||
+          t.startsWith('//') ||
+          /^(?:case\b[^:]*|default)\s*:$/.test(t)
+        ) {
           pushLine();
         } else if (rawLines.length > 1 && !t.endsWith('{') && !t.endsWith(';') && !t.endsWith(',')) {
           // Keep existing newline if it's already multi-line formatted code
@@ -223,6 +509,18 @@ function formatBraceCode(code: string): string {
       continue;
     }
 
+    if (ch === ':' && parenDepth === 0) {
+      const candidate = buf.trim();
+      if (/^(?:case\s+[^:]+|default)$/.test(candidate)) {
+        buf += ':';
+        const restSameLine = rawJoined.slice(i + 1).split('\n')[0].trim();
+        if (!restSameLine.startsWith('//')) {
+          pushLine();
+        }
+        continue;
+      }
+    }
+
     if (ch === '{') {
       // Check for array initializer like `new int[]{1, 2}` vs block
       const before = buf.trim();
@@ -232,11 +530,15 @@ function formatBraceCode(code: string): string {
         before.endsWith('=') ||
         before.endsWith('[]') ||
         before.endsWith('return') ||
-        (closeIdx >= 0 && closeIdx <= 40 && !restSlice.slice(0, closeIdx).includes(';') && !restSlice.slice(0, closeIdx).includes('\n') && /[\w"']/.test(restSlice.slice(0, closeIdx)));
+        (closeIdx >= 0 &&
+          closeIdx <= 40 &&
+          !restSlice.slice(0, closeIdx).includes(';') &&
+          !restSlice.slice(0, closeIdx).includes('\n') &&
+          /[\w"']/.test(restSlice.slice(0, closeIdx)));
 
       if (looksLikeInlineArrayInit && closeIdx >= 0) {
         const inner = restSlice.slice(0, closeIdx);
-        buf += `{${normalizeInlineDeclarationSpacing(inner.trim())}}`;
+        buf += `{${normalizeInlineCommaOnly(inner.trim())}}`;
         i += closeIdx + 1;
         continue;
       }
@@ -253,7 +555,7 @@ function formatBraceCode(code: string): string {
         pushLine();
       }
       indent = Math.max(0, indent - 1);
-      // Look ahead for else / catch / finally / while / ;
+      // Look ahead for else / catch / finally / do-while / ;
       let k = i + 1;
       while (k < rawJoined.length && (rawJoined[k] === ' ' || rawJoined[k] === '\t' || rawJoined[k] === '\n')) {
         k += 1;
@@ -262,7 +564,7 @@ function formatBraceCode(code: string): string {
       if (tail.startsWith(';')) {
         outLines.push(`${'  '.repeat(indent)}};`);
         i = k;
-      } else if (/^(?:else|catch|finally|while)\b/.test(tail)) {
+      } else if (/^(?:else|catch|finally)\b/.test(tail) || isDoWhileTail(tail)) {
         buf = '} ';
         i = k - 1;
       } else {
@@ -304,7 +606,7 @@ function formatPythonCode(code: string): string {
       if (!m) return line;
       const spaces = m[1].replace(/\t/g, '    ').length;
       const normalizedIndent = ' '.repeat(Math.round(spaces / 2) * 2);
-      return `${normalizedIndent}${normalizeInlineDeclarationSpacing(m[2].trim())}`;
+      return `${normalizedIndent}${normalizeInlineCommaOnly(m[2].trim())}`;
     })
     .join('\n');
 }
@@ -320,8 +622,8 @@ function formatSqlCode(code: string): string {
 }
 
 export function formatCodeSnippet(code: string, langHint?: string): string {
-  const lang = (langHint || detectCodeLanguage(code)).toLowerCase();
-  if (lang === 'python' || lang === 'py') {
+  const lang = normalizeLanguageTag(langHint, code);
+  if (lang === 'python') {
     return formatPythonCode(code);
   }
   if (lang === 'sql') {
@@ -335,7 +637,7 @@ export function formatCodeSnippet(code: string, langHint?: string): string {
     }
   }
   if (BRACE_LANGS.has(lang)) {
-    return formatBraceCode(code);
+    return formatBraceCode(code, lang);
   }
   return dedentLines(code).join('\n');
 }
@@ -374,7 +676,7 @@ function normalizeUnfencedCodeBlocks(text: string): string {
       const cleaned = expr.trim();
       if (/[\u4e00-\u9fa5]/.test(cleaned)) return full;
       if (!/[;(){}\[\]=+\-*/<>]/.test(cleaned)) return full;
-      return `\`${normalizeInlineDeclarationSpacing(cleaned)}\``;
+      return `\`${normalizeCodeLineSpacing(cleaned)}\``;
     }
   );
 
@@ -434,7 +736,7 @@ function normalizeUnfencedCodeBlocks(text: string): string {
   // 4. Normalize existing inline backticks
   out = out.replace(/`([^`\n]{2,120})`/g, (_m, inner: string) => {
     if (/[\u4e00-\u9fa5]/.test(inner)) return `\`${inner}\``;
-    return `\`${normalizeInlineDeclarationSpacing(inner.trim())}\``;
+    return `\`${normalizeCodeLineSpacing(inner.trim())}\``;
   });
 
   return out;
@@ -460,9 +762,8 @@ export function normalizeCodeInText(raw: string): string {
       if (plainBefore) {
         chunks.push(plainBefore);
       }
-      const rawLang = (m[1] || '').trim().toLowerCase();
       const rawCode = m[2] || '';
-      const lang = rawLang || detectCodeLanguage(rawCode);
+      const lang = normalizeLanguageTag(m[1], rawCode);
       const formatted = formatCodeSnippet(rawCode, lang);
       chunks.push(`\`\`\`${lang}\n${formatted}\n\`\`\``);
       lastIndex = FENCE_RE.lastIndex;
@@ -507,11 +808,12 @@ export function parseRichSegments(raw: string): RichTextSegment[] {
     if (m.index > lastIndex) {
       pushInlineAndText(normalized.slice(lastIndex, m.index).replace(/^\n+|\n+$/g, ''));
     }
-    const lang = (m[1] || '').trim().toLowerCase() || detectCodeLanguage(m[2] || '');
+    const codeBody = (m[2] || '').replace(/^\n+|\n+$/g, '');
+    const lang = normalizeLanguageTag(m[1], codeBody);
     segments.push({
       type: 'code',
       lang,
-      content: (m[2] || '').replace(/^\n+|\n+$/g, ''),
+      content: codeBody,
     });
     lastIndex = FENCE_RE.lastIndex;
   }

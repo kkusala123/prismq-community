@@ -57,6 +57,48 @@ class SecurityAndFormatterTest {
         val block = segments[1] as RichSegment.CodeBlock
         assertEquals("java", block.lang)
         assertTrue(block.code.contains("\n  public static void main"))
+        assertTrue(block.code.contains("    int x = 1;"))
+
+        val flatJavaSample = """
+            对于Test.java,下列叙述正确的是( )。
+            ```java
+            public class Test {
+            public static void main(String args[]){
+            boolean boo =false;
+            if(boo =true){
+            System.out.print("hello");
+            System.out.print("你好");
+            }else {
+            System.out.print("ok");
+            System.out.print("yes");
+            }
+            }
+            }
+            ```
+        """.trimIndent()
+        val flatSegments = ContentCodeParser.parseSegments(flatJavaSample)
+        val flatBlock = flatSegments.filterIsInstance<RichSegment.CodeBlock>().single()
+        assertEquals(
+            listOf(
+                "public class Test {",
+                "  public static void main(String args[]) {",
+                "    boolean boo = false;",
+                "    if (boo = true) {",
+                "      System.out.print(\"hello\");",
+                "      System.out.print(\"你好\");",
+                "    } else {",
+                "      System.out.print(\"ok\");",
+                "      System.out.print(\"yes\");",
+                "    }",
+                "  }",
+                "}"
+            ).joinToString("\n"),
+            flatBlock.code
+        )
+
+        val cppSample = ContentCodeParser.formatCode("#include<stdio.h> int main(){int x=1;return 0;}", "cpp")
+        assertTrue(cppSample.startsWith("#include <stdio.h>\nint main() {"))
+        assertTrue(cppSample.contains("  int x = 1;"))
 
         val plainSegments = ContentCodeParser.parseSegments("这是一道普通的概念判断题。")
         assertEquals(1, plainSegments.size)

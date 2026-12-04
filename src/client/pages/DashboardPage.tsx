@@ -7,7 +7,8 @@ import {
   Search,
   ClipboardCheck,
   Play,
-  Copy,
+  Plus,
+  Check,
   ArrowRight,
   KeyRound,
   ChevronRight,
@@ -16,7 +17,8 @@ import {
   Wand2,
 } from 'lucide-react';
 import { sanitizeDisplayName } from '../../shared/types.js';
-import { apiFetch } from '../lib/api';
+import { extractShareCode } from '../../shared/shareCode.js';
+import { apiFetch, resolveShareCode } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { Badge, Button, Card, CardHeader, EmptyState } from '../components/ui';
 
@@ -102,7 +104,8 @@ export const DashboardPage: React.FC = () => {
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [joinCode, setJoinCode] = useState('');
-  const [cloningId, setCloningId] = useState<string | null>(null);
+  const [subscribingId, setSubscribingId] = useState<string | null>(null);
+  const [subscribedIds, setSubscribedIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     apiFetch<DashboardData>('/api/practice/dashboard')
@@ -110,21 +113,34 @@ export const DashboardPage: React.FC = () => {
       .finally(() => setLoading(false));
   }, []);
 
-  const handleClone = async (bankId: string) => {
-    setCloningId(bankId);
+  const handleSubscribe = async (bankId: string) => {
+    if (subscribedIds[bankId]) {
+      navigate(`/banks/${bankId}`);
+      return;
+    }
+    setSubscribingId(bankId);
     try {
-      const res = await apiFetch<{ id: string }>(`/api/banks/${bankId}/clone`, { method: 'POST' });
-      navigate(`/banks/${res.id}`);
+      await apiFetch(`/api/banks/${bankId}/subscribe`, { method: 'POST' });
+      setSubscribedIds((prev) => ({ ...prev, [bankId]: true }));
     } finally {
-      setCloningId(null);
+      setSubscribingId(null);
     }
   };
 
-  const handleJoinByCode = (e: React.FormEvent) => {
+  const handleJoinByCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    const code = joinCode.trim().toUpperCase();
+    const code = extractShareCode(joinCode);
     if (!code) return;
-    navigate(`/exam/join/${code}`);
+    try {
+      const target = await resolveShareCode(code);
+      navigate(target.webPath);
+    } catch {
+      if (code.startsWith('BK-')) {
+        navigate(`/banks/share/${encodeURIComponent(code)}`);
+      } else {
+        navigate(`/exam/join/${encodeURIComponent(code)}`);
+      }
+    }
   };
 
   if (loading) {
@@ -290,11 +306,11 @@ export const DashboardPage: React.FC = () => {
                 type="text"
                 value={joinCode}
                 onChange={(e) => setJoinCode(e.target.value)}
-                placeholder="输入 8 位考场分享码"
-                className="h-10 min-w-0 flex-1 rounded-lg border border-[#D8DEE8] bg-[#F7F8FA] px-3 text-base uppercase text-[#1E293B] placeholder:text-[#909399] focus:border-brand-600 focus:bg-white focus:outline-none sm:h-9 sm:w-44 sm:flex-none sm:text-xs"
+                placeholder="输入分享码或粘贴分享文案"
+                className="h-10 min-w-0 flex-1 rounded-lg border border-[#D8DEE8] bg-[#F7F8FA] px-3 text-base uppercase text-[#1E293B] placeholder:text-[#909399] focus:border-brand-600 focus:bg-white focus:outline-none sm:h-9 sm:w-52 sm:flex-none sm:text-xs"
               />
               <Button type="submit" size="md" className="shrink-0">
-                进考场
+                识别进入
               </Button>
             </form>
           </div>
@@ -451,12 +467,20 @@ export const DashboardPage: React.FC = () => {
                   <div className="flex shrink-0 gap-2">
                     <Button
                       size="sm"
-                      variant="outline"
-                      loading={cloningId === pb.id}
-                      icon={cloningId !== pb.id ? <Copy className="h-3 w-3" /> : undefined}
-                      onClick={() => void handleClone(pb.id)}
+                      variant={subscribedIds[pb.id] ? 'secondary' : 'outline'}
+                      loading={subscribingId === pb.id}
+                      icon={
+                        subscribingId !== pb.id ? (
+                          subscribedIds[pb.id] ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Plus className="h-3 w-3" />
+                          )
+                        ) : undefined
+                      }
+                      onClick={() => void handleSubscribe(pb.id)}
                     >
-                      克隆
+                      {subscribedIds[pb.id] ? '已加入' : '加入学习'}
                     </Button>
                     <Button
                       size="sm"
@@ -473,7 +497,7 @@ export const DashboardPage: React.FC = () => {
             <EmptyState
               icon={<Sparkles className="h-8 w-8" />}
               title="暂无公共共享题库"
-              description="将任意自建题库设为「公开共享」后，团队成员即可在此发现并克隆使用"
+              description="将任意自建题库设为「公开共享」后，团队成员即可在此发现并直接加入学习"
             />
           )}
         </Card>

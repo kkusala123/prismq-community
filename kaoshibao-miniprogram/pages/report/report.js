@@ -73,8 +73,20 @@ Page({
         this.setData({ submission: null, items: [], errorText: '' });
     },
 
-    load(submissionId) {
-        this.setData({ loading: true, errorText: '' });
+    onPullDownRefresh() {
+        if (!this.reportId) {
+            wx.stopPullDownRefresh();
+            return;
+        }
+        this.load(this.reportId, true);
+    },
+
+    load(submissionId, fromPull) {
+        if (!fromPull && !this.data.submission) {
+            this.setData({ loading: true, errorText: '' });
+        } else {
+            this.setData({ errorText: '' });
+        }
 
         service
             .fetchReport(submissionId)
@@ -82,6 +94,7 @@ Page({
                 const sub = (res && res.submission) || null;
                 if (!sub) {
                     this.setData({ loading: false, errorText: '未找到成绩记录' });
+                    if (fromPull) wx.stopPullDownRefresh();
                     return;
                 }
 
@@ -114,14 +127,15 @@ Page({
                     scoreText: String(summary.score),
                 });
 
-                this.loadQuestions(sub);
+                this.loadQuestions(sub, fromPull);
             })
             .catch((err) => {
                 this.setData({ loading: false, errorText: (err && err.message) || '成绩加载失败' });
+                if (fromPull) wx.stopPullDownRefresh();
             });
     },
 
-    loadQuestions(sub) {
+    loadQuestions(sub, fromPull) {
         const detail = sub.gradingDetail || {};
 
         service
@@ -181,6 +195,9 @@ Page({
                     };
                 });
                 this.setData({ loading: false, items: items });
+            })
+            .then(() => {
+                if (fromPull) wx.stopPullDownRefresh();
             });
     },
 

@@ -154,10 +154,31 @@ function register(payload) {
                 email: p.email || '',
                 password: p.password || '',
                 nickname: p.nickname || '',
+                emailCode: p.emailCode || '',
             },
             { anonymous: true }
         )
         .then(applyAuth);
+}
+
+function sendEmailCode(email, purpose) {
+    return api.post(
+        '/api/auth/email-code/send',
+        { email: String(email || '').trim(), purpose: purpose || 'register' },
+        { anonymous: true }
+    );
+}
+
+function resetPassword(email, code, newPassword) {
+    return api.post(
+        '/api/auth/password/reset',
+        {
+            email: String(email || '').trim(),
+            code: String(code || '').trim(),
+            newPassword: String(newPassword || ''),
+        },
+        { anonymous: true }
+    );
 }
 
 function loginDemo() {
@@ -545,6 +566,16 @@ function explainQuestion(payload) {
     });
 }
 
+function resolveShareTarget(rawCode) {
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (!code) {
+        return Promise.reject({ code: 'INVALID_SHARE_CODE', message: '请输入有效分享码' });
+    }
+    // api.get(path, params, options)：匿名标记必须放第 3 个参数，
+    // 放在第 2 个会被当成 GET query data，且 Authorization 仍会带上。
+    return api.get('/api/share/' + encodeURIComponent(code), {}, { anonymous: !api.getToken() });
+}
+
 module.exports = {
     DEMO_USER: DEMO_USER,
     isOnline: isOnline,
@@ -559,6 +590,8 @@ module.exports = {
     login: login,
     loginDemo: loginDemo,
     register: register,
+    sendEmailCode: sendEmailCode,
+    resetPassword: resetPassword,
     fetchMe: fetchMe,
     updateSettings: updateSettings,
     logout: logout,
@@ -589,4 +622,5 @@ module.exports = {
     getLastReport: getLastReport,
     saveLocalSubmission: saveLocalSubmission,
     wechatLogin: wechatLogin,
+    resolveShareTarget: resolveShareTarget,
 };

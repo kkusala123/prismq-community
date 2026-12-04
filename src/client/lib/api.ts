@@ -115,3 +115,41 @@ export async function downloadWithAuth(url: string, fallbackName: string): Promi
   a.remove();
   URL.revokeObjectURL(objectUrl);
 }
+
+export interface ShareResolveResult {
+  kind: 'bank' | 'exam';
+  code: string;
+  id: string;
+  title: string;
+  description: string;
+  ownerName: string;
+  questionCount: number;
+  durationMinutes: number | null;
+  requiresPassword: boolean;
+  alreadyAccessible: boolean;
+  webPath: string;
+  miniProgramPath: string;
+  shareUrl: string;
+  wxacodeUrl: string;
+  wxacodeAvailable: boolean;
+}
+
+export interface ShareQrInfo {
+  bankId?: string;
+  examId?: string;
+  title: string;
+  shareCode: string;
+  shareUrl: string;
+  qrDataUrl: string;
+  wxacodeUrl?: string;
+  wxacodeDataUrl?: string | null;
+  wxacodeAvailable?: boolean;
+  miniProgramPath?: string;
+  questionCount?: number;
+  durationMinutes?: number;
+  requiresPassword?: boolean;
+}
+
+export async function resolveShareCode(code: string): Promise<ShareResolveResult> {
+  return apiFetch<ShareResolveResult>(`/api/share/${encodeURIComponent(code.trim().toUpperCase())}`);
+}

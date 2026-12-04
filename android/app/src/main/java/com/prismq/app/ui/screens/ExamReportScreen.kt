@@ -62,6 +62,7 @@ import com.prismq.app.ui.components.KsbBadge
 import com.prismq.app.ui.components.KsbBanner
 import com.prismq.app.ui.components.KsbCard
 import com.prismq.app.ui.components.KsbLoadingView
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -76,21 +77,29 @@ fun ExamReportScreen(
     var detail by remember { mutableStateOf<ExamSubmissionDetailResponse?>(null) }
     var onlyWrong by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val aiResults = remember { mutableStateMapOf<String, AiExplainResponse>() }
     val aiLoadingMap = remember { mutableStateMapOf<String, Boolean>() }
     val aiErrors = remember { mutableStateMapOf<String, String>() }
 
-    LaunchedEffect(submissionId) {
-        loading = true
-        errorMsg = null
-        try {
-            detail = viewModel.api().getSubmissionDetail(submissionId)
-        } catch (e: Exception) {
-            errorMsg = ApiClient.parseError(e)
-        } finally {
-            loading = false
+    fun loadReport(fromPull: Boolean = false) {
+        scope.launch {
+            if (fromPull) isRefreshing = true else loading = true
+            errorMsg = null
+            try {
+                detail = viewModel.api().getSubmissionDetail(submissionId)
+            } catch (e: Exception) {
+                errorMsg = ApiClient.parseError(e)
+            } finally {
+                loading = false
+                isRefreshing = false
+            }
         }
+    }
+
+    LaunchedEffect(submissionId) {
+        loadReport(fromPull = false)
     }
 
     Scaffold(
@@ -108,8 +117,8 @@ fun ExamReportScreen(
         }
     ) { innerPad ->
         when {
-            loading -> Box(modifier = Modifier.padding(innerPad)) { KsbLoadingView("正在载入成绩报告...") }
-            errorMsg != null -> Column(
+            loading && detail == null -> Box(modifier = Modifier.padding(innerPad)) { KsbLoadingView("正在载入成绩报告...") }
+            errorMsg != null && detail == null -> Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPad)
@@ -124,13 +133,18 @@ fun ExamReportScreen(
                     rep.questions.filter { q -> sub.gradingDetail[q.questionId]?.isCorrect != true }
                 } else rep.questions
 
-                LazyColumn(
+                KsbPullRefreshBox(
+                    isRefreshing = isRefreshing,
+                    onRefresh = { loadReport(fromPull = true) },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPad),
-                    contentPadding = PaddingValues(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(innerPad)
                 ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
                     item {
                         KsbCard(
                             containerColor = if (sub.isPassed) palette.successBg else palette.errorBg,
@@ -449,6 +463,7 @@ fun ExamReportScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

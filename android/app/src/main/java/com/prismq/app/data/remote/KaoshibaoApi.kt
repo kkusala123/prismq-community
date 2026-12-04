@@ -1,6 +1,17 @@
 package com.prismq.app.data.remote
 
+import com.prismq.app.data.model.AckBankUpdateResponse
 import com.prismq.app.data.model.AddBankShareMemberRequest
+import com.prismq.app.data.model.ApplyBankAuditJobFixesRequest
+import com.prismq.app.data.model.ApplyBankAuditJobFixesResponse
+import com.prismq.app.data.model.BankAuditJobSingleResponse
+import com.prismq.app.data.model.BankAuditJobsListResponse
+import com.prismq.app.data.model.CreateBankAuditJobRequest
+import com.prismq.app.data.model.UpdateBankAuditItemRequest
+import com.prismq.app.data.model.AdminAiAuditApplyRequest
+import com.prismq.app.data.model.AdminAiAuditApplyResponse
+import com.prismq.app.data.model.AdminAiAuditRequest
+import com.prismq.app.data.model.AdminAiAuditResponse
 import com.prismq.app.data.model.AdminAiConfigResponse
 import com.prismq.app.data.model.AdminAiJobsResponse
 import com.prismq.app.data.model.AdminAuditLogsResponse
@@ -35,8 +46,12 @@ import com.prismq.app.data.model.BootstrapStatusResponse
 import com.prismq.app.data.model.ChangePasswordRequest
 import com.prismq.app.data.model.CreateAiJobTextRequest
 import com.prismq.app.data.model.CreateBankRequest
+import com.prismq.app.data.model.CreateBankShareLinkRequest
+import com.prismq.app.data.model.CreateBankShareLinkResponse
 import com.prismq.app.data.model.CreateExamRequest
 import com.prismq.app.data.model.CreateExamResponse
+import com.prismq.app.data.model.DeleteBankShareLinkResponse
+import com.prismq.app.data.model.SubscribeBankResponse
 import com.prismq.app.data.model.DashboardResponse
 import com.prismq.app.data.model.ExamAnalyticsResponse
 import com.prismq.app.data.model.ExamAssemblyPreviewRequest
@@ -44,6 +59,8 @@ import com.prismq.app.data.model.ExamAssemblyPreviewResponse
 import com.prismq.app.data.model.ExamHeartbeatRequest
 import com.prismq.app.data.model.ExamHeartbeatResponse
 import com.prismq.app.data.model.ExamJoinResponse
+import com.prismq.app.data.model.ExamLeaderboardResponse
+import com.prismq.app.data.model.ExamPresetsResponse
 import com.prismq.app.data.model.ExamStartRequest
 import com.prismq.app.data.model.ExamStartResponse
 import com.prismq.app.data.model.ExamSubmissionDetailResponse
@@ -51,6 +68,8 @@ import com.prismq.app.data.model.ExamSubmitRequest
 import com.prismq.app.data.model.ExamSubmitResponse
 import com.prismq.app.data.model.ExamTerminateResponse
 import com.prismq.app.data.model.ExamsListResponse
+import com.prismq.app.data.model.QuickCreateExamRequest
+import com.prismq.app.data.model.ResourcePackCheckResponse
 import com.prismq.app.data.model.HealthResponse
 import com.prismq.app.data.model.HeartbeatRequest
 import com.prismq.app.data.model.HeartbeatResponse
@@ -66,19 +85,25 @@ import com.prismq.app.data.model.ParseTextRequest
 import com.prismq.app.data.model.ParseTextResponse
 import com.prismq.app.data.model.PracticeSessionResponse
 import com.prismq.app.data.model.RegisterRequest
+import com.prismq.app.data.model.ResetPasswordRequest
 import com.prismq.app.data.model.ResetPracticeProgressRequest
 import com.prismq.app.data.model.ResetPracticeProgressResponse
 import com.prismq.app.data.model.SaveNoteRequest
 import com.prismq.app.data.model.SavePracticeProgressRequest
 import com.prismq.app.data.model.SearchResponse
+import com.prismq.app.data.model.SendEmailCodeRequest
+import com.prismq.app.data.model.SendEmailCodeResponse
 import com.prismq.app.data.model.ShareQrInfoResponse
+import com.prismq.app.data.model.ShareResolveResponse
 import com.prismq.app.data.model.SharedBankPreviewResponse
+import com.prismq.app.data.model.SharedBankUpdatesResponse
 import com.prismq.app.data.model.SubmitPracticeAnswerRequest
 import com.prismq.app.data.model.SubmitPracticeAnswerResponse
 import com.prismq.app.data.model.SystemPolicyDto
 import com.prismq.app.data.model.ToggleQuestionRequest
 import com.prismq.app.data.model.ToggleQuestionResponse
 import com.prismq.app.data.model.UpdateAdminAiConfigRequest
+import com.prismq.app.data.model.UpdateBankShareMemberRequest
 import com.prismq.app.data.model.UpdateBankShareRequest
 import com.prismq.app.data.model.UpdateBankVisibilityRequest
 import com.prismq.app.data.model.UpdateSettingsRequest
@@ -110,6 +135,12 @@ interface KaoshibaoApi {
     @POST("api/auth/login")
     suspend fun login(@Body body: LoginRequest): AuthResponse
 
+    @POST("api/auth/email-code/send")
+    suspend fun sendEmailCode(@Body body: SendEmailCodeRequest): SendEmailCodeResponse
+
+    @POST("api/auth/password/reset")
+    suspend fun resetPassword(@Body body: ResetPasswordRequest): OkResponse
+
     @GET("api/auth/me")
     suspend fun me(): MeResponse
 
@@ -135,6 +166,12 @@ interface KaoshibaoApi {
         @Query("scope") scope: String = "mine",
         @Query("q") q: String? = null
     ): BanksListResponse
+
+    @GET("api/banks/shared-updates")
+    suspend fun getSharedBankUpdates(): SharedBankUpdatesResponse
+
+    @POST("api/banks/{id}/ack-update")
+    suspend fun ackSharedBankUpdate(@Path("id") id: String): AckBankUpdateResponse
 
     @GET("api/banks/share/{code}")
     suspend fun previewSharedBank(@Path("code") shareCode: String): SharedBankPreviewResponse
@@ -167,6 +204,12 @@ interface KaoshibaoApi {
     @POST("api/banks/{id}/clone")
     suspend fun cloneBank(@Path("id") id: String): IdResponse
 
+    @POST("api/banks/{id}/subscribe")
+    suspend fun subscribeBank(@Path("id") id: String): SubscribeBankResponse
+
+    @DELETE("api/banks/{id}/subscribe")
+    suspend fun unsubscribeBank(@Path("id") id: String): OkResponse
+
     @POST("api/banks/{id}/questions/batch")
     suspend fun batchImportQuestions(
         @Path("id") bankId: String,
@@ -182,10 +225,29 @@ interface KaoshibaoApi {
         @Body body: UpdateBankShareRequest
     ): BankShareSettings
 
+    @POST("api/banks/{id}/share-links")
+    suspend fun createBankShareLink(
+        @Path("id") id: String,
+        @Body body: CreateBankShareLinkRequest
+    ): CreateBankShareLinkResponse
+
+    @DELETE("api/banks/{id}/share-links/{linkId}")
+    suspend fun deleteBankShareLink(
+        @Path("id") id: String,
+        @Path("linkId") linkId: String
+    ): DeleteBankShareLinkResponse
+
     @POST("api/banks/{id}/shares")
     suspend fun addBankShareMember(
         @Path("id") id: String,
         @Body body: AddBankShareMemberRequest
+    ): BankShareMembersResponse
+
+    @PUT("api/banks/{id}/shares/{targetUserId}")
+    suspend fun updateBankShareMember(
+        @Path("id") id: String,
+        @Path("targetUserId") targetUserId: String,
+        @Body body: UpdateBankShareMemberRequest
     ): BankShareMembersResponse
 
     @DELETE("api/banks/{id}/shares/{targetUserId}")
@@ -195,10 +257,55 @@ interface KaoshibaoApi {
     ): BankShareMembersResponse
 
     @GET("api/banks/{id}/share-qrcode")
-    suspend fun getBankShareQr(@Path("id") id: String): ShareQrInfoResponse
+    suspend fun getBankShareQr(
+        @Path("id") id: String,
+        @Query("code") code: String? = null
+    ): ShareQrInfoResponse
+
+    @GET("api/share/{code}")
+    suspend fun resolveShareCode(@Path("code") code: String): ShareResolveResponse
 
     @POST("api/banks/{id}/format-code")
     suspend fun formatBankCode(@Path("id") id: String): BankFormatCodeResponse
+
+    @GET("api/banks/{id}/ai-audit-jobs")
+    suspend fun listBankAuditJobs(
+        @Path("id") bankId: String,
+        @Query("limit") limit: Int = 10
+    ): BankAuditJobsListResponse
+
+    @POST("api/banks/{id}/ai-audit-jobs")
+    suspend fun createBankAuditJob(
+        @Path("id") bankId: String,
+        @Body body: CreateBankAuditJobRequest
+    ): BankAuditJobSingleResponse
+
+    @GET("api/banks/{id}/ai-audit-jobs/{jobId}")
+    suspend fun getBankAuditJob(
+        @Path("id") bankId: String,
+        @Path("jobId") jobId: String
+    ): BankAuditJobSingleResponse
+
+    @POST("api/banks/{id}/ai-audit-jobs/{jobId}/cancel")
+    suspend fun cancelBankAuditJob(
+        @Path("id") bankId: String,
+        @Path("jobId") jobId: String
+    ): BankAuditJobSingleResponse
+
+    @PUT("api/banks/{id}/ai-audit-jobs/{jobId}/items/{questionId}")
+    suspend fun updateBankAuditJobItem(
+        @Path("id") bankId: String,
+        @Path("jobId") jobId: String,
+        @Path("questionId") questionId: String,
+        @Body body: UpdateBankAuditItemRequest
+    ): BankAuditJobSingleResponse
+
+    @POST("api/banks/{id}/ai-audit-jobs/{jobId}/apply")
+    suspend fun applyBankAuditJobFixes(
+        @Path("id") bankId: String,
+        @Path("jobId") jobId: String,
+        @Body body: ApplyBankAuditJobFixesRequest
+    ): ApplyBankAuditJobFixesResponse
 
     /* -------------------- Practice, Mistakes & Search -------------------- */
 
@@ -267,11 +374,20 @@ interface KaoshibaoApi {
     @GET("api/exams")
     suspend fun listExams(): ExamsListResponse
 
+    @GET("api/exams/presets")
+    suspend fun getExamPresets(): ExamPresetsResponse
+
+    @POST("api/exams/quick-create")
+    suspend fun quickCreateExam(@Body body: QuickCreateExamRequest): CreateExamResponse
+
     @POST("api/exams/preview-assembly")
     suspend fun previewExamAssembly(@Body body: ExamAssemblyPreviewRequest): ExamAssemblyPreviewResponse
 
     @POST("api/exams")
     suspend fun createExam(@Body body: CreateExamRequest): CreateExamResponse
+
+    @GET("api/exams/{id}/leaderboard")
+    suspend fun getExamLeaderboard(@Path("id") examId: String): ExamLeaderboardResponse
 
     @GET("api/exams/{id}/analytics")
     suspend fun getExamAnalytics(@Path("id") examId: String): ExamAnalyticsResponse
@@ -398,6 +514,18 @@ interface KaoshibaoApi {
     @DELETE("api/admin/banks/{id}")
     suspend fun deleteAdminBank(@Path("id") id: String): OkResponse
 
+    @POST("api/admin/banks/{id}/ai-audit-answers")
+    suspend fun auditAdminBankAnswers(
+        @Path("id") id: String,
+        @Body body: AdminAiAuditRequest
+    ): AdminAiAuditResponse
+
+    @POST("api/admin/banks/{id}/ai-audit-answers/apply")
+    suspend fun applyAdminBankAnswerFixes(
+        @Path("id") id: String,
+        @Body body: AdminAiAuditApplyRequest
+    ): AdminAiAuditApplyResponse
+
     @GET("api/admin/exams")
     suspend fun listAdminExams(): AdminExamsResponse
 
@@ -429,6 +557,12 @@ interface KaoshibaoApi {
         @Query("currentVersion") currentVersion: String,
         @Query("currentVersionCode") currentVersionCode: Int
     ): com.prismq.app.data.model.AppUpdateCheckResponse
+
+    @GET("api/app-update/resource-pack/latest")
+    suspend fun getLatestResourcePack(
+        @Query("currentPackVersion") currentPackVersion: Int,
+        @Query("appVersionCode") appVersionCode: Int
+    ): ResourcePackCheckResponse
 
     @POST("api/app-update/admin/sync")
     suspend fun syncAdminAppUpdate(): com.prismq.app.data.model.AppUpdateSyncResponse

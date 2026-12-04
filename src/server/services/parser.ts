@@ -369,10 +369,19 @@ export function extractAnswerKeySection(rawText: string): {
   }
 
   // 只从文档 30% 位置以后寻找独立答案区标题，避免误伤开篇书名/卷头或单题“答案：A”
+  // 若标题之后仍包含大量带完整 A./B. 选项的新题干，说明这是某一章自带的小节答案而非文末总答案区
   const minLineIndex = Math.floor(lines.length * 0.3);
   let splitIdx = -1;
   for (let i = minLineIndex; i < lines.length; i += 1) {
-    if (ANSWER_KEY_HEADER_RE.test(lines[i].trim())) {
+    if (!ANSWER_KEY_HEADER_RE.test(lines[i].trim())) continue;
+    let trailingOptionLines = 0;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (/^\s*[A-H]\s*[.、．)）]\s*\S/.test(lines[j])) {
+        trailingOptionLines += 1;
+        if (trailingOptionLines >= 4) break;
+      }
+    }
+    if (trailingOptionLines < 4) {
       splitIdx = i;
       break;
     }
@@ -385,6 +394,68 @@ export function extractAnswerKeySection(rawText: string): {
   const bodyText = lines.slice(0, splitIdx).join('\n').trim();
   const answerKeyText = lines.slice(splitIdx).join('\n').trim();
   return { bodyText, answerKeyText };
+}
+
+/**
+ * 按当前文本块涉及的章节标题，从总参考答案区精准裁出对应章节答案（避免全书截断丢失后半部章节）
+ */
+export function extractChapterAnswerKeySlice(
+  answerKeyText: string,
+  chapterHints: string[],
+  maxLength = 6000
+): string {
+  const trimmed = answerKeyText.trim();
+  if (!trimmed) return '';
+  if (!chapterHints.length) return trimmed.slice(0, 8000);
+
+  const hintPairs = chapterHints
+    .map((c) => ({
+      full: normalizeChapterKey(c),
+      core: extractCoreChapterKey(c),
+    }))
+    .filter((h) => Boolean(h.full));
+  if (hintPairs.length === 0) return trimmed.slice(0, 8000);
+
+  const sections: Array<{ fullKey: string; coreKey: string; lines: string[] }> = [];
+  let current: { fullKey: string; coreKey: string; lines: string[] } | null = null;
+
+  for (const rawLine of trimmed.split('\n')) {
+    const ch = matchChapterHeading(rawLine);
+    if (ch) {
+      current = {
+        fullKey: normalizeChapterKey(ch),
+        coreKey: extractCoreChapterKey(ch),
+        lines: [rawLine],
+      };
+      sections.push(current);
+      continue;
+    }
+    if (current) {
+      current.lines.push(rawLine);
+    }
+  }
+
+  if (sections.length === 0) {
+    return trimmed.slice(0, 8000);
+  }
+
+  const matched = sections.filter((sec) =>
+    hintPairs.some(
+      (h) =>
+        sec.fullKey === h.full ||
+        sec.coreKey === h.core ||
+        (h.core.length >= 2 && (sec.fullKey.includes(h.core) || h.full.includes(sec.coreKey)))
+    )
+  );
+
+  if (matched.length === 0) {
+    return trimmed.slice(0, 8000);
+  }
+
+  return matched
+    .map((sec) => sec.lines.join('\n'))
+    .join('\n\n')
+    .slice(0, maxLength);
 }
 
 export interface StructuredAnswerKey {
@@ -517,7 +588,7 @@ export function parseAnswerKeyMap(answerKeyText: string): Map<number, string> {
   return parseStructuredAnswerKey(answerKeyText).flat;
 }
 
-function lookupHierarchicalAnswer(
+export function lookupHierarchicalAnswer(
   answerKey: StructuredAnswerKey,
   chapterTitle: string,
   tentativeType: QuestionType | null,

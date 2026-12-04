@@ -4,10 +4,14 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,7 +21,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -25,6 +28,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -35,6 +39,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,12 +71,14 @@ import com.prismq.app.data.model.QuestionBankSummary
 import com.prismq.app.data.model.questionTypeLabel
 import com.prismq.app.data.remote.ApiClient
 import com.prismq.app.ui.MainViewModel
+import com.prismq.app.ui.components.FormattedContentText
 import com.prismq.app.ui.components.KsbBadge
 import com.prismq.app.ui.components.KsbBanner
 import com.prismq.app.ui.components.KsbCard
 import com.prismq.app.ui.components.KsbEmptyView
 import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
+import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.components.KsbSegmentedControl
 import com.prismq.app.ui.theme.KsbTheme
 import kotlinx.coroutines.Dispatchers
@@ -82,7 +89,83 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun normalizeDraftAnswer(type: String, raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    return when (type) {
+        "single" -> trimmed.uppercase().firstOrNull { it in 'A'..'H' }?.toString() ?: trimmed.uppercase()
+        "multiple" -> trimmed.uppercase().filter { it in 'A'..'H' }.toSet().sorted().joinToString("")
+        "boolean" -> {
+            val u = trimmed.replace(Regex("[（(\\[【\\s）)\\]】.。、,，]"), "").uppercase()
+            when (u) {
+                "A", "对", "正确", "√", "✓", "✔", "T", "TRUE", "YES", "Y", "1", "是" -> "A"
+                "B", "错", "错误", "×", "✗", "X", "✘", "✕", "✖", "F", "FALSE", "NO", "N", "0", "否" -> "B"
+                else -> u
+            }
+        }
+        "fill" -> trimmed.split(Regex("[|｜\\n]+")).joinToString("|") { it.trim() }
+        else -> trimmed
+    }
+}
+
+private fun revalidateEditedDraft(draft: ParsedQuestionDraft): ParsedQuestionDraft {
+    val cleanStem = draft.stem.trim()
+    val normAnswer = normalizeDraftAnswer(draft.type, draft.answer)
+    val errors = mutableListOf<String>()
+    if (cleanStem.isEmpty()) {
+        errors.add("题干为空")
+    }
+    if (draft.type == "single" || draft.type == "multiple") {
+        if (draft.options.size < 2) {
+            errors.add("选择题有效选项不足 2 项")
+        }
+    }
+    val validKeys = draft.options.map { it.key.uppercase() }.toSet()
+    if (normAnswer.isEmpty()) {
+        errors.add("缺少标准答案，请补充后入库")
+    } else when (draft.type) {
+        "single" -> {
+            if (normAnswer.length != 1 || (validKeys.isNotEmpty() && normAnswer !in validKeys)) {
+                errors.add("单选题答案「$normAnswer」不在选项范围内")
+            }
+        }
+        "multiple" -> {
+            val invalid = normAnswer.filter { validKeys.isNotEmpty() && it.toString() !in validKeys }
+            if (invalid.isNotEmpty()) {
+                errors.add("多选题答案包含不存在的选项 $invalid")
+            } else if (normAnswer.length < 2) {
+                errors.add("多选题答案仅有 1 项，请改为单选题或补充正确选项")
+            }
+        }
+        "boolean" -> {
+            if (normAnswer != "A" && normAnswer != "B") {
+                errors.add("判断题答案「$normAnswer」无效，应为「正确(A)」或「错误(B)」")
+            }
+        }
+    }
+    return draft.copy(
+        stem = cleanStem,
+        answer = normAnswer,
+        explanation = draft.explanation.trim(),
+        chapterTitle = draft.chapterTitle.trim(),
+        errors = errors
+    )
+}
+
+private fun recomputeDraftSummary(
+    drafts: List<ParsedQuestionDraft>,
+    prev: ImportValidationSummary
+): ImportValidationSummary {
+    val validCount = drafts.count { it.errors.isEmpty() }
+    return prev.copy(
+        total = drafts.size,
+        validCount = validCount,
+        errorCount = drafts.size - validCount,
+        warningCount = drafts.count { it.warnings.isNotEmpty() }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ImportScreen(
     initialBankId: String?,
@@ -109,18 +192,22 @@ fun ImportScreen(
     var detectedFormat by remember { mutableStateOf("") }
     var drafts by remember { mutableStateOf<List<ParsedQuestionDraft>>(emptyList()) }
     var summary by remember { mutableStateOf(ImportValidationSummary()) }
+    var previewFilter by remember { mutableStateOf("all") } // all | valid | error
+    var editingDraftIndex by remember { mutableStateOf<Int?>(null) }
 
     var jobs by remember { mutableStateOf<List<AiJobSummary>>(emptyList()) }
     var activeJobCount by remember { mutableStateOf(0) }
     var jobsLoading by remember { mutableStateOf(false) }
 
     var busy by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var committing by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    fun loadBanksAndJobs() {
+    fun loadBanksAndJobs(fromPull: Boolean = false) {
         scope.launch {
+            if (fromPull) isRefreshing = true
             try {
                 val res = viewModel.api().listBanks(scope = "mine")
                 banks = res.banks
@@ -134,6 +221,8 @@ fun ImportScreen(
                 jobs = jobRes.jobs
                 activeJobCount = jobRes.activeCount
             } catch (_: Exception) {
+            } finally {
+                isRefreshing = false
             }
         }
     }
@@ -194,6 +283,7 @@ fun ImportScreen(
                 if (res.mode == "structured") {
                     drafts = res.drafts
                     summary = res.summary
+                    previewFilter = "all"
                     statusMsg = "已按规范解析「$pickedFilename」共 ${res.count} 题（合格 ${res.summary.validCount} 题）。"
                 } else {
                     pasteText = res.rawText
@@ -207,6 +297,7 @@ fun ImportScreen(
                     )
                     drafts = parsed.drafts
                     summary = parsed.summary
+                    previewFilter = "all"
                     statusMsg = if (parsed.summary.validCount > 0) {
                         "已提取「$pickedFilename」并按规则解析 ${parsed.count} 题。"
                     } else {
@@ -301,11 +392,16 @@ fun ImportScreen(
                 )
             }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            KsbPullRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = { loadBanksAndJobs(fromPull = true) },
+                modifier = Modifier.fillMaxSize()
             ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
             if (errorMsg != null) {
                 item { KsbBanner(text = errorMsg!!, isError = true) }
             }
@@ -429,6 +525,7 @@ fun ImportScreen(
                                         )
                                         drafts = res.drafts
                                         summary = res.summary
+                                        previewFilter = "all"
                                         statusMsg = "解析完成：共 ${res.count} 题，合格 ${res.summary.validCount} 题。"
                                     } catch (e: Exception) {
                                         errorMsg = ApiClient.parseError(e)
@@ -442,25 +539,65 @@ fun ImportScreen(
                 }
 
                 if (drafts.isNotEmpty()) {
+                    val indexedDrafts = drafts.mapIndexed { idx, item -> idx to item }
+                    val filteredDrafts = when (previewFilter) {
+                        "error" -> indexedDrafts.filter { it.second.errors.isNotEmpty() }
+                        "valid" -> indexedDrafts.filter { it.second.errors.isEmpty() }
+                        else -> indexedDrafts
+                    }
+
                     item {
                         KsbCard {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    KsbBadge(text = "总计 ${summary.total}")
-                                    KsbBadge(text = "合格 ${summary.validCount}", containerColor = palette.successBg, contentColor = palette.success)
-                                    if (summary.errorCount > 0) {
-                                        KsbBadge(text = "错误 ${summary.errorCount}", containerColor = palette.errorBg, contentColor = palette.error)
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    FilterCountChip(
+                                        text = "总计 ${summary.total}",
+                                        selected = previewFilter == "all",
+                                        containerColor = palette.brandSoft,
+                                        contentColor = palette.brand,
+                                        onClick = { previewFilter = "all" }
+                                    )
+                                    FilterCountChip(
+                                        text = "合格 ${summary.validCount}",
+                                        selected = previewFilter == "valid",
+                                        containerColor = palette.successBg,
+                                        contentColor = palette.success,
+                                        onClick = {
+                                            previewFilter = if (previewFilter == "valid") "all" else "valid"
+                                        }
+                                    )
+                                    if (summary.errorCount > 0 || previewFilter == "error") {
+                                        FilterCountChip(
+                                            text = if (previewFilter == "error") "错误 ${summary.errorCount} · 显示全部" else "错误 ${summary.errorCount} · 点此排查",
+                                            selected = previewFilter == "error",
+                                            containerColor = palette.errorBg,
+                                            contentColor = palette.error,
+                                            onClick = {
+                                                previewFilter = if (previewFilter == "error") "all" else "error"
+                                            }
+                                        )
                                     }
                                 }
+                                if (previewFilter != "all") {
+                                    Text(
+                                        text = if (previewFilter == "error") {
+                                            "当前仅显示错误题目（${filteredDrafts.size} 题），点击下方卡片可直接编辑修复或删除"
+                                        } else {
+                                            "当前仅显示合格题目（${filteredDrafts.size} 题）"
+                                        },
+                                        fontSize = 11.sp,
+                                        color = palette.textSecondary
+                                    )
+                                }
                                 KsbPrimaryButton(
-                                    text = "入库 (${summary.validCount})",
+                                    text = "入库合格题目 (${summary.validCount} 题)",
                                     containerColor = palette.success,
                                     loading = committing,
                                     enabled = summary.validCount > 0,
+                                    modifier = Modifier.fillMaxWidth(),
                                     onClick = {
                                         committing = true
                                         errorMsg = null
@@ -492,21 +629,57 @@ fun ImportScreen(
                         }
                     }
 
-                    itemsIndexed(drafts) { idx, d ->
+                    items(filteredDrafts, key = { it.first }) { (idx, d) ->
                         KsbCard(
                             borderColor = if (d.errors.isNotEmpty()) palette.error else palette.border
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("#${idx + 1}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.textSecondary)
-                                KsbBadge(text = questionTypeLabel(d.type))
-                                if (d.chapterTitle.isNotBlank()) KsbBadge(text = d.chapterTitle)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text("#${idx + 1}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.textSecondary)
+                                    KsbBadge(text = questionTypeLabel(d.type))
+                                    if (d.chapterTitle.isNotBlank()) KsbBadge(text = d.chapterTitle)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    TextButton(onClick = { editingDraftIndex = idx }) {
+                                        Text(
+                                            text = if (d.errors.isNotEmpty()) "修复" else "编辑",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (d.errors.isNotEmpty()) palette.error else palette.brand
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val updated = drafts.toMutableList().apply { removeAt(idx) }
+                                            drafts = updated
+                                            summary = recomputeDraftSummary(updated, summary)
+                                            if (previewFilter == "error" && summary.errorCount == 0) {
+                                                previewFilter = "all"
+                                            }
+                                        }
+                                    ) {
+                                        Text("删除", fontSize = 12.sp, color = palette.textMuted)
+                                    }
+                                }
                             }
                             if (d.errors.isNotEmpty()) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                KsbBanner(text = d.errors.joinToString("；"), isError = true)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Box(modifier = Modifier.fillMaxWidth().clickable { editingDraftIndex = idx }) {
+                                    KsbBanner(text = "${d.errors.joinToString("；")}（点击此处直接修复）", isError = true)
+                                }
                             }
                             Spacer(modifier = Modifier.height(6.dp))
-                            Text(d.stem, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                            FormattedContentText(
+                                text = d.stem,
+                                fontSize = 14.sp,
+                                lineHeight = 21.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary
+                            )
                             if (d.options.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 d.options.forEach { opt ->
@@ -514,7 +687,12 @@ fun ImportScreen(
                                 }
                             }
                             Spacer(modifier = Modifier.height(6.dp))
-                            Text("答案：${d.answer.ifBlank { "未设置" }}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.success)
+                            Text(
+                                text = "答案：${d.answer.ifBlank { "未设置（点击修复）" }}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (d.answer.isBlank()) palette.error else palette.success
+                            )
                         }
                     }
                 }
@@ -732,6 +910,132 @@ fun ImportScreen(
                     }
                 }
             }
+            }
         }
+    }
+
+    val editIdx = editingDraftIndex
+    if (editIdx != null && editIdx in drafts.indices) {
+        val target = drafts[editIdx]
+        var editStem by remember(editIdx, target) { mutableStateOf(target.stem) }
+        var editAnswer by remember(editIdx, target) { mutableStateOf(target.answer) }
+        var editExplain by remember(editIdx, target) { mutableStateOf(target.explanation) }
+        var editChapter by remember(editIdx, target) { mutableStateOf(target.chapterTitle) }
+
+        AlertDialog(
+            onDismissRequest = { editingDraftIndex = null },
+            title = {
+                Text(
+                    text = "编辑第 #${editIdx + 1} 题（${questionTypeLabel(target.type)}）",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (target.errors.isNotEmpty()) {
+                        KsbBanner(text = target.errors.joinToString("；"), isError = true)
+                    }
+                    OutlinedTextField(
+                        value = editStem,
+                        onValueChange = { editStem = it },
+                        label = { Text("题干") },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (target.options.isNotEmpty()) {
+                        Text(
+                            text = target.options.joinToString("  ") { "${it.key}.${it.content}" },
+                            fontSize = 11.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                    OutlinedTextField(
+                        value = editAnswer,
+                        onValueChange = { editAnswer = it },
+                        label = {
+                            Text(
+                                when (target.type) {
+                                    "single" -> "标准答案（单字母如 B）"
+                                    "multiple" -> "标准答案（多字母如 ABD）"
+                                    "boolean" -> "标准答案（A/正确 或 B/错误）"
+                                    "fill" -> "标准答案（多空用 | 分隔）"
+                                    else -> "标准答案"
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editExplain,
+                        onValueChange = { editExplain = it },
+                        label = { Text("解析（可选）") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editChapter,
+                        onValueChange = { editChapter = it },
+                        label = { Text("章节（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val updatedItem = revalidateEditedDraft(
+                            target.copy(
+                                stem = editStem,
+                                answer = editAnswer,
+                                explanation = editExplain,
+                                chapterTitle = editChapter
+                            )
+                        )
+                        val updatedList = drafts.toMutableList().apply { set(editIdx, updatedItem) }
+                        drafts = updatedList
+                        summary = recomputeDraftSummary(updatedList, summary)
+                        editingDraftIndex = null
+                        if (previewFilter == "error" && summary.errorCount == 0) {
+                            previewFilter = "all"
+                            statusMsg = "全部错误题已修复，共 ${summary.validCount} 题可入库。"
+                        }
+                    }
+                ) {
+                    Text("保存校验", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingDraftIndex = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun FilterCountChip(
+    text: String,
+    selected: Boolean,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = containerColor,
+        border = if (selected) BorderStroke(1.5.dp, contentColor) else null
+    ) {
+        Text(
+            text = text,
+            color = contentColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
     }
 }
