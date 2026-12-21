@@ -4,8 +4,14 @@ import crypto from 'node:crypto';
 import type { DbClient } from '../db/client.js';
 import { getAppConfig } from '../config.js';
 import { createAuthMiddlewares, signAuthToken } from '../middleware/auth.js';
-import { createRateLimiter, validateAiBaseUrlSync } from '../middleware/security.js';
-import { getSystemAIConfig, maskApiKey } from '../services/deepseek.js';
+import {
+  createLoginBruteForceGuard,
+  createRateLimiter,
+  validateAiBaseUrlSync,
+} from '../middleware/security.js';
+import { recordSecurityEvent } from '../services/uploadSecurity.js';
+import { getSystemAIConfig, isDualModelConfigured, maskApiKey } from '../services/deepseek.js';
+import type { AiRoleEndpointConfig } from '../../shared/types.js';
 import {
   isDeliverableEmail,
   isMailEnabled,
@@ -99,6 +105,59 @@ function clampNumber(val: unknown, min: number, max: number, fallback: number): 
   return Math.round(Math.min(max, Math.max(min, num)));
 }
 
+function maskRoleEndpoint(role?: AiRoleEndpointConfig): AiRoleEndpointConfig | undefined {
+  if (!role) return undefined;
+  const baseUrl = (role.baseUrl || '').trim();
+  const model = (role.model || '').trim();
+  const apiKey = (role.apiKey || '').trim();
+  if (!baseUrl && !model && !apiKey) return undefined;
+  return {
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(model ? { model } : {}),
+    ...(apiKey ? { apiKey: maskApiKey(apiKey) } : {}),
+  };
+}
+
+function sanitizeRoleEndpointConfig(
+  incoming: unknown,
+  existing: AiRoleEndpointConfig | undefined,
+  allowPrivate: boolean
+): AiRoleEndpointConfig | undefined {
+  if (!incoming || typeof incoming !== 'object') return undefined;
+  const obj = incoming as { baseUrl?: unknown; apiKey?: unknown; model?: unknown; clearApiKey?: unknown };
+  const rawModel = typeof obj.model === 'string' ? obj.model.trim() : '';
+  const rawBaseUrl = typeof obj.baseUrl === 'string' ? obj.baseUrl.trim() : '';
+  const rawKey = typeof obj.apiKey === 'string' ? obj.apiKey.trim() : '';
+
+  const effectiveKey = obj.clearApiKey
+    ? ''
+    : rawKey && !rawKey.includes('****')
+      ? rawKey
+      : rawKey.includes('****')
+        ? existing?.apiKey || ''
+        : '';
+
+  const safeBaseUrl = rawBaseUrl ? validateAiBaseUrlSync(rawBaseUrl, { allowPrivate }) : '';
+  if (!rawModel && !safeBaseUrl && !effectiveKey) return undefined;
+  return {
+    ...(safeBaseUrl ? { baseUrl: safeBaseUrl } : {}),
+    ...(rawModel ? { model: rawModel } : {}),
+    ...(effectiveKey ? { apiKey: effectiveKey } : {}),
+  };
+}
+
+function computeDualModelAvailable(
+  role: UserRole,
+  personalAi: UserSettings['aiConfig'] | undefined,
+  sysAi: Awaited<ReturnType<typeof getSystemAIConfig>>
+): boolean {
+  if (personalAi?.apiKey && personalAi.apiKey.trim()) {
+    return isDualModelConfigured(personalAi);
+  }
+  if (!computeSystemAiVisible(role, sysAi)) return false;
+  return isDualModelConfigured(sysAi);
+}
+
 function toPublicUser(
   row: UserDbRow,
   sysAi: Awaited<ReturnType<typeof getSystemAIConfig>>
@@ -106,6 +165,8 @@ function toPublicUser(
   const settings = row.settings || { removeAfterCorrectCount: 3, autoNextOnCorrect: true };
   const personalAi = settings.aiConfig;
   const hasPersonalAiKey = Boolean(personalAi?.apiKey && personalAi.apiKey.trim());
+  const maskedPlanner = maskRoleEndpoint(personalAi?.importPlanner);
+  const maskedExecutor = maskRoleEndpoint(personalAi?.importExecutor);
 
   const visibleEmail =
     row.email && row.email.endsWith('@noemail.invalid') ? '' : row.email;
@@ -130,11 +191,17 @@ function toPublicUser(
             baseUrl: personalAi.baseUrl || 'https://api.deepseek.com/v1',
             model: personalAi.model || 'deepseek-chat',
             apiKey: maskApiKey(personalAi.apiKey || ''),
+            ...(maskedPlanner ? { importPlanner: maskedPlanner } : {}),
+            ...(maskedExecutor ? { importExecutor: maskedExecutor } : {}),
+            ...(typeof personalAi.enableImportPlannerExecutor === 'boolean'
+              ? { enableImportPlannerExecutor: personalAi.enableImportPlannerExecutor }
+              : {}),
           }
         : undefined,
     },
     hasPersonalAiKey,
     systemAiAvailable: computeSystemAiVisible(row.role, sysAi),
+    dualModelImportAvailable: computeDualModelAvailable(row.role, personalAi, sysAi),
     createdAt: new Date(row.created_at).toISOString(),
   };
 }
@@ -226,6 +293,11 @@ export function createAuthRouter(db: DbClient): Router {
     max: 15,
     keyPrefix: 'auth:email-code',
     message: '请求验证码过于频繁，请 15 分钟后再试',
+  });
+  const loginLockGuard = createLoginBruteForceGuard({
+    maxFailures: 10,
+    windowMs: 15 * 60 * 1000,
+    lockoutMs: 5 * 60 * 1000,
   });
 
   router.get('/bootstrap-status', async (_req, res) => {
@@ -491,11 +563,32 @@ export function createAuthRouter(db: DbClient): Router {
         return;
       }
 
+      const clientIp = req.ip || req.socket.remoteAddress || '';
+      const lockState = loginLockGuard.checkLocked(account, clientIp);
+      if (lockState.locked) {
+        res.setHeader('Retry-After', String(lockState.retryAfterSec));
+        res.status(429).json({
+          error: `密码连续错误次数过多，账号已被临时保护，请 ${Math.ceil(lockState.retryAfterSec / 60)} 分钟后再试`,
+        });
+        return;
+      }
+
       const { rows } = await db.query<UserDbRow>(
         'SELECT * FROM users WHERE username = $1 OR email = $2 LIMIT 1',
         [account, account.toLowerCase()]
       );
       if (rows.length === 0) {
+        const failRes = loginLockGuard.recordFailure(account, clientIp);
+        if (failRes.lockedNow) {
+          void recordSecurityEvent(db, {
+            eventType: 'login_lockout',
+            severity: 'warn',
+            clientIp,
+            path: '/api/auth/login',
+            method: 'POST',
+            detail: `账号 "${account}" 连续登录失败 ${failRes.failCount} 次，已临时锁定 5 分钟`,
+          });
+        }
         res.status(401).json({ error: '账号或密码错误' });
         return;
       }
@@ -503,6 +596,18 @@ export function createAuthRouter(db: DbClient): Router {
       const row = rows[0];
       const ok = await bcrypt.compare(password, row.password_hash);
       if (!ok) {
+        const failRes = loginLockGuard.recordFailure(account, clientIp);
+        if (failRes.lockedNow) {
+          void recordSecurityEvent(db, {
+            eventType: 'login_lockout',
+            severity: 'warn',
+            userId: row.id,
+            clientIp,
+            path: '/api/auth/login',
+            method: 'POST',
+            detail: `账号 "${account}" 连续密码错误 ${failRes.failCount} 次，已临时锁定 5 分钟`,
+          });
+        }
         res.status(401).json({ error: '账号或密码错误' });
         return;
       }
@@ -512,6 +617,7 @@ export function createAuthRouter(db: DbClient): Router {
         return;
       }
 
+      loginLockGuard.clearSuccess(account, clientIp);
       await db.query('UPDATE users SET last_active_at = NOW() WHERE id = $1', [row.id]);
       row.last_active_at = new Date().toISOString();
 
@@ -794,7 +900,14 @@ export function createAuthRouter(db: DbClient): Router {
       if (req.body?.clearPersonalAiKey) {
         nextAiConfig = undefined;
       } else if (req.body?.aiConfig && typeof req.body.aiConfig === 'object') {
-        const incoming = req.body.aiConfig as { baseUrl?: string; apiKey?: string; model?: string };
+        const incoming = req.body.aiConfig as {
+          baseUrl?: string;
+          apiKey?: string;
+          model?: string;
+          importPlanner?: unknown;
+          importExecutor?: unknown;
+          enableImportPlannerExecutor?: unknown;
+        };
         const rawKey = typeof incoming.apiKey === 'string' ? incoming.apiKey.trim() : '';
         // 如果传入的是脱敏字符串（包含 ****），保留原有真实 key
         const effectiveKey =
@@ -805,20 +918,43 @@ export function createAuthRouter(db: DbClient): Router {
           'https://api.deepseek.com/v1'
         ).trim();
         let safeBaseUrl = rawBaseUrl;
+        let nextPlanner: AiRoleEndpointConfig | undefined = existingSettings.aiConfig?.importPlanner;
+        let nextExecutor: AiRoleEndpointConfig | undefined = existingSettings.aiConfig?.importExecutor;
         try {
-          safeBaseUrl = validateAiBaseUrlSync(rawBaseUrl, {
-            allowPrivate: req.user!.role === 'admin',
-          });
+          const allowPrivate = req.user!.role === 'admin';
+          safeBaseUrl = validateAiBaseUrlSync(rawBaseUrl, { allowPrivate });
+          if (Object.prototype.hasOwnProperty.call(incoming, 'importPlanner')) {
+            nextPlanner = sanitizeRoleEndpointConfig(
+              incoming.importPlanner,
+              existingSettings.aiConfig?.importPlanner,
+              allowPrivate
+            );
+          }
+          if (Object.prototype.hasOwnProperty.call(incoming, 'importExecutor')) {
+            nextExecutor = sanitizeRoleEndpointConfig(
+              incoming.importExecutor,
+              existingSettings.aiConfig?.importExecutor,
+              allowPrivate
+            );
+          }
         } catch (err) {
           res.status(400).json({
             error: err instanceof Error ? err.message : '个人 AI Base URL 不合法',
           });
           return;
         }
+        const nextEnableDual = isPresent(incoming.enableImportPlannerExecutor)
+          ? Boolean(incoming.enableImportPlannerExecutor)
+          : existingSettings.aiConfig?.enableImportPlannerExecutor;
         nextAiConfig = {
           baseUrl: safeBaseUrl,
           model: (incoming.model || existingSettings.aiConfig?.model || 'deepseek-chat').trim(),
           apiKey: effectiveKey,
+          ...(nextPlanner ? { importPlanner: nextPlanner } : {}),
+          ...(nextExecutor ? { importExecutor: nextExecutor } : {}),
+          ...(typeof nextEnableDual === 'boolean'
+            ? { enableImportPlannerExecutor: nextEnableDual }
+            : {}),
         };
       }
 
@@ -926,6 +1062,10 @@ export function createAuthRouter(db: DbClient): Router {
           apiKey: maskApiKey(cfg.apiKey),
           hasApiKey: Boolean(cfg.apiKey),
           allowMemberUseSystemKey: cfg.allowMemberUseSystemKey !== false,
+          importPlanner: maskRoleEndpoint(cfg.importPlanner),
+          importExecutor: maskRoleEndpoint(cfg.importExecutor),
+          enableImportPlannerExecutor: Boolean(cfg.enableImportPlannerExecutor),
+          dualModelConfigured: isDualModelConfigured(cfg),
         },
       });
     } catch (err) {
@@ -948,14 +1088,34 @@ export function createAuthRouter(db: DbClient): Router {
         req.body?.baseUrl || current.baseUrl || 'https://api.deepseek.com/v1'
       ).trim();
       let safeBaseUrl = rawBaseUrl;
+      let nextPlanner: AiRoleEndpointConfig | undefined = current.importPlanner;
+      let nextExecutor: AiRoleEndpointConfig | undefined = current.importExecutor;
       try {
         safeBaseUrl = validateAiBaseUrlSync(rawBaseUrl, { allowPrivate: true });
+        if (Object.prototype.hasOwnProperty.call(req.body || {}, 'importPlanner')) {
+          nextPlanner = sanitizeRoleEndpointConfig(
+            req.body?.importPlanner,
+            current.importPlanner,
+            true
+          );
+        }
+        if (Object.prototype.hasOwnProperty.call(req.body || {}, 'importExecutor')) {
+          nextExecutor = sanitizeRoleEndpointConfig(
+            req.body?.importExecutor,
+            current.importExecutor,
+            true
+          );
+        }
       } catch (err) {
         res.status(400).json({
           error: err instanceof Error ? err.message : '全局 AI Base URL 不合法',
         });
         return;
       }
+
+      const nextEnableDual = isPresent(req.body?.enableImportPlannerExecutor)
+        ? Boolean(req.body.enableImportPlannerExecutor)
+        : current.enableImportPlannerExecutor;
 
       const nextCfg = {
         baseUrl: safeBaseUrl,
@@ -964,6 +1124,11 @@ export function createAuthRouter(db: DbClient): Router {
         allowMemberUseSystemKey: isPresent(req.body?.allowMemberUseSystemKey)
           ? Boolean(req.body.allowMemberUseSystemKey)
           : current.allowMemberUseSystemKey !== false,
+        ...(nextPlanner ? { importPlanner: nextPlanner } : {}),
+        ...(nextExecutor ? { importExecutor: nextExecutor } : {}),
+        ...(typeof nextEnableDual === 'boolean'
+          ? { enableImportPlannerExecutor: nextEnableDual }
+          : {}),
       };
 
       await db.query(
@@ -980,6 +1145,10 @@ export function createAuthRouter(db: DbClient): Router {
           apiKey: maskApiKey(nextCfg.apiKey),
           hasApiKey: Boolean(nextCfg.apiKey),
           allowMemberUseSystemKey: nextCfg.allowMemberUseSystemKey,
+          importPlanner: maskRoleEndpoint(nextCfg.importPlanner),
+          importExecutor: maskRoleEndpoint(nextCfg.importExecutor),
+          enableImportPlannerExecutor: Boolean(nextCfg.enableImportPlannerExecutor),
+          dualModelConfigured: isDualModelConfigured(nextCfg),
         },
       });
     } catch (err) {

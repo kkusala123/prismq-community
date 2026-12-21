@@ -1,5 +1,6 @@
 /node_modules/
 /dist/
+/dist-oj/
 /data/
 .env
 .env.local
@@ -20,4 +21,5 @@ android/*.jks
 android/*.keystore
 android/app/*.jks
 android/app/*.keystore
+android/app/src/main/assets/web/
 /releases/

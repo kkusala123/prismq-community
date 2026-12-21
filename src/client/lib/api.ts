@@ -1,8 +1,49 @@
+import {
+  decodePayloadEnvelope,
+  isEncryptedPayloadEnvelope,
+} from '../../shared/payloadCodec.js';
+
 const TOKEN_KEY = 'kaoshibao_auth_token';
+
+export interface PrismQNativeBridge {
+  getDeviceSecurityInfo?: () => string;
+  setExamSecureMode?: (enabled: boolean) => void;
+  getPackInfo?: () => string;
+  checkResourcePackNow?: () => void;
+  switchToNativeMode?: () => void;
+  syncAuthToken?: (token: string) => void;
+  getAuthToken?: () => string;
+}
+
+declare global {
+  interface Window {
+    PrismQNative?: PrismQNativeBridge;
+  }
+}
+
+export function getPrismQNativeBridge(): PrismQNativeBridge | null {
+  try {
+    if (typeof window !== 'undefined' && window.PrismQNative) {
+      return window.PrismQNative;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 export function getAuthToken(): string | null {
   try {
-    return localStorage.getItem(TOKEN_KEY);
+    const localToken = localStorage.getItem(TOKEN_KEY);
+    if (localToken && localToken.trim()) {
+      return localToken;
+    }
+    const nativeToken = getPrismQNativeBridge()?.getAuthToken?.()?.trim();
+    if (nativeToken) {
+      localStorage.setItem(TOKEN_KEY, nativeToken);
+      return nativeToken;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -15,6 +56,7 @@ export function setAuthToken(token: string | null): void {
     } else {
       localStorage.removeItem(TOKEN_KEY);
     }
+    getPrismQNativeBridge()?.syncAuthToken?.(token ?? '');
   } catch {
     // ignore storage errors
   }
@@ -50,11 +92,26 @@ export async function apiFetch<T = unknown>(
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
+  const reqTs = headers.get('X-PrismQ-Ts') || String(Date.now());
+  if (!headers.has('X-PrismQ-Client')) {
+    headers.set('X-PrismQ-Client', 'web');
+  }
+  if (!headers.has('X-PrismQ-Ts')) {
+    headers.set('X-PrismQ-Ts', reqTs);
+  }
+  if (!headers.has('X-PrismQ-Enc')) {
+    headers.set('X-PrismQ-Enc', '1');
+  }
 
   let body = options.body;
   if (options.json !== undefined) {
     headers.set('Content-Type', 'application/json');
     body = JSON.stringify(options.json);
+  } else if (typeof body === 'string' && !headers.has('Content-Type')) {
+    const trimmed = body.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      headers.set('Content-Type', 'application/json');
+    }
   }
 
   const res = await fetch(url, {
@@ -68,6 +125,9 @@ export async function apiFetch<T = unknown>(
   if (text) {
     try {
       data = JSON.parse(text);
+      if (isEncryptedPayloadEnvelope(data)) {
+        data = decodePayloadEnvelope(data, reqTs);
+      }
     } catch {
       data = { raw: text };
     }
@@ -84,7 +144,10 @@ export async function apiFetch<T = unknown>(
 
 export async function downloadWithAuth(url: string, fallbackName: string): Promise<void> {
   const token = getAuthToken();
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-PrismQ-Client': 'web',
+    'X-PrismQ-Ts': String(Date.now()),
+  };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }

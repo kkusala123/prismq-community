@@ -56,7 +56,17 @@ const STRATEGY_BADGE_MAP: Record<ExamAssemblyStrategy, string> = {
 };
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { readViewCache, writeViewCache } from '../lib/viewCache';
 import { SelfTestModal } from '../components/SelfTestModal';
+import {
+  KsbMobileCard,
+  KsbMobileFab,
+  KsbMobilePill,
+  KsbMobilePrimaryButton,
+  KsbMobileSecondaryButton,
+  KsbMobileSegmented,
+  KsbMobileSkeletonCard,
+} from '../components/MobileNativeKit';
 import {
   Alert,
   Badge,
@@ -77,11 +87,23 @@ export const ExamsPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const initialBankId = searchParams.get('createFromBank') || '';
 
-  const [exams, setExams] = useState<ExamSummary[]>([]);
-  const [submissions, setSubmissions] = useState<ExamSubmissionItem[]>([]);
-  const [banks, setBanks] = useState<QuestionBankSummary[]>([]);
-  const [presets, setPresets] = useState<ExamQuickPresetConfig[]>([]);
-  const [loading, setLoading] = useState(true);
+  interface ExamsOverviewCache {
+    exams: ExamSummary[];
+    submissions: ExamSubmissionItem[];
+    banks: QuestionBankSummary[];
+    presets: ExamQuickPresetConfig[];
+  }
+  const initialExamsCache = readViewCache<ExamsOverviewCache>(user?.id, 'exams:overview');
+  const [exams, setExams] = useState<ExamSummary[]>(() => initialExamsCache?.exams ?? []);
+  const [submissions, setSubmissions] = useState<ExamSubmissionItem[]>(
+    () => initialExamsCache?.submissions ?? []
+  );
+  const [banks, setBanks] = useState<QuestionBankSummary[]>(() => initialExamsCache?.banks ?? []);
+  const [presets, setPresets] = useState<ExamQuickPresetConfig[]>(
+    () => initialExamsCache?.presets ?? []
+  );
+  const [mobileExamTab, setMobileExamTab] = useState<'active' | 'submissions'>('active');
+  const [loading, setLoading] = useState(() => !initialExamsCache);
   const [copiedCode, setCopiedCode] = useState('');
 
   // 一键配置考试状态（最多按一下）
@@ -154,7 +176,16 @@ export const ExamsPage: React.FC = () => {
   const [showSelfTest, setShowSelfTest] = useState(Boolean(initialSelfTestBank));
 
   const loadAll = async () => {
-    setLoading(true);
+    const cached = readViewCache<ExamsOverviewCache>(user?.id, 'exams:overview');
+    if (cached) {
+      setExams(cached.exams);
+      setSubmissions(cached.submissions);
+      setBanks(cached.banks);
+      if (cached.presets.length > 0) setPresets(cached.presets);
+      setLoading(false);
+    } else if (exams.length === 0) {
+      setLoading(true);
+    }
     try {
       const [examRes, bankRes, presetRes] = await Promise.all([
         apiFetch<{ exams: ExamSummary[]; submissions: ExamSubmissionItem[] }>('/api/exams'),
@@ -166,9 +197,16 @@ export const ExamsPage: React.FC = () => {
       setExams(examRes.exams);
       setSubmissions(examRes.submissions);
       setBanks(bankRes.banks);
+      const nextPresets = presetRes.presets.length > 0 ? presetRes.presets : presets;
       if (presetRes.presets.length > 0) {
         setPresets(presetRes.presets);
       }
+      writeViewCache<ExamsOverviewCache>(user?.id, 'exams:overview', {
+        exams: examRes.exams,
+        submissions: examRes.submissions,
+        banks: bankRes.banks,
+        presets: nextPresets,
+      });
       if (!bankId && bankRes.banks.length > 0 && examType !== 'global') {
         setBankId(bankRes.banks[0].id);
       }
@@ -431,6 +469,264 @@ export const ExamsPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {/* ==================== 移动端经典原生考试中心 (< 768px) ==================== */}
+      <div className="min-w-0 space-y-3 md:hidden">
+        <KsbMobileSegmented
+          items={[
+            { key: 'active', label: `在线考场 (${exams.length})` },
+            { key: 'submissions', label: `我的成绩 (${submissions.length})` },
+          ]}
+          selectedKey={mobileExamTab}
+          onSelect={(k) => setMobileExamTab(k)}
+        />
+
+        {mobileExamTab === 'active' ? (
+          <>
+            {/* 全服考试 · 一键开考 */}
+            <div className="w-full max-w-full min-w-0 overflow-hidden rounded-[20px] bg-[#EAF3FF]/85 p-[18px] dark:bg-[#0A2540]/85">
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[15px] font-bold text-[#1C1C1E] dark:text-white">
+                    全服考试 · 一键开考
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                    最多按一下，自动配好题量、时长与全服排行榜
+                  </div>
+                </div>
+                <KsbMobilePill tone="brand">一键直发</KsbMobilePill>
+              </div>
+
+              <div className="mt-3">
+                <select
+                  value={quickBankId}
+                  onChange={(e) => setQuickBankId(e.target.value)}
+                  className="h-10 w-full rounded-[12px] border border-[#CCE3FF] bg-white px-3 text-[13px] text-[#1C1C1E] focus:outline-none dark:border-[#1B3B5F] dark:bg-[#1C1C1E] dark:text-white"
+                >
+                  <option value="all">抽题范围：自动选全服公共题池</option>
+                  {banks.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.title} ({b.questionCount}题)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="mt-2.5 grid grid-cols-2 gap-2">
+                {(presets.length > 0
+                  ? presets
+                  : [
+                      { key: 'global_standard', label: '全服标准场', examType: 'global' as const },
+                      { key: 'global_sprint', label: '全服极速冲刺', examType: 'global' as const },
+                      { key: 'global_hard', label: '全服高难挑战', examType: 'global' as const },
+                      { key: 'mock_quick', label: '个人模拟考', examType: 'mock' as const },
+                    ]
+                ).map((preset) => {
+                  const isBusy = quickCreatingKey === preset.key;
+                  const isGlobal = preset.examType === 'global';
+                  return (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      disabled={Boolean(quickCreatingKey)}
+                      onClick={() => void handleQuickCreate(preset.key)}
+                      className={`flex h-11 min-w-0 items-center justify-center truncate rounded-[14px] border px-2 text-[13px] font-semibold transition active:opacity-80 disabled:opacity-50 ${
+                        isGlobal
+                          ? 'border-[#007AFF] bg-white text-[#007AFF] dark:border-[#0A84FF] dark:bg-[#1C1C1E] dark:text-[#0A84FF]'
+                          : 'border-[#FF9500] bg-white text-[#FF9500] dark:border-[#FF9F0A] dark:bg-[#1C1C1E] dark:text-[#FF9F0A]'
+                      }`}
+                    >
+                      {isBusy ? '生成中...' : preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {quickError && (
+                <div className="mt-2.5 rounded-[12px] bg-[#FFECEB] px-3 py-2 text-[12px] text-[#FF3B30] dark:bg-[#3A1210] dark:text-[#FF453A]">
+                  {quickError}
+                </div>
+              )}
+
+              {quickCreatedNotice && (
+                <KsbMobilePrimaryButton
+                  onClick={() => navigate(`/exam/join/${quickCreatedNotice.shareCode}`)}
+                  className="mt-2.5 w-full"
+                >
+                  立即进入刚发布的全服考试 ({quickCreatedNotice.shareCode})
+                </KsbMobilePrimaryButton>
+              )}
+            </div>
+
+            {/* 自由自测组卷 */}
+            <KsbMobileCard className="flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-bold text-[#1C1C1E] dark:text-white">
+                  自由自测组卷
+                </div>
+                <div className="mt-0.5 text-[11px] text-[#8E8E93]">
+                  自由指定单选/多选/判断/填空等题数，交卷即出解析
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSelfTest(true)}
+                className="inline-flex h-10 shrink-0 items-center justify-center rounded-[14px] border border-[#FF9500] bg-[#FFF4E5]/60 px-3.5 text-[13px] font-semibold text-[#FF9500] active:opacity-80 dark:border-[#FF9F0A] dark:bg-[#382406]/60 dark:text-[#FF9F0A]"
+              >
+                自测组卷
+              </button>
+            </KsbMobileCard>
+
+            {/* 凭考场分享码直接参试 */}
+            <KsbMobileCard className="space-y-2.5">
+              <div className="text-[14px] font-bold text-[#1C1C1E] dark:text-white">
+                凭考场分享码直接参试
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = extractShareCode(joinInput);
+                  if (parsed) navigate(`/exam/join/${encodeURIComponent(parsed)}`);
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={joinInput}
+                  onChange={(e) => setJoinInput(e.target.value)}
+                  placeholder="输入或粘贴分享码/链接/文案"
+                  className="h-11 min-w-0 flex-1 rounded-[12px] bg-[#F2F2F7] px-3 text-[13px] uppercase text-[#1C1C1E] placeholder:text-[#8E8E93] focus:outline-none dark:bg-[#2C2C2E] dark:text-white"
+                />
+                <KsbMobilePrimaryButton
+                  type="submit"
+                  disabled={!extractShareCode(joinInput)}
+                  className="h-11 px-4"
+                >
+                  进入考场
+                </KsbMobilePrimaryButton>
+              </form>
+            </KsbMobileCard>
+
+            {/* 考场列表 */}
+            {loading && exams.length === 0 ? (
+              <div className="space-y-3">
+                <KsbMobileSkeletonCard heightClass="h-[156px]" />
+                <KsbMobileSkeletonCard heightClass="h-[156px]" />
+              </div>
+            ) : exams.length === 0 ? (
+              <KsbMobileCard className="py-10 text-center">
+                <ClipboardCheck className="mx-auto h-10 w-10 text-[#8E8E93]" />
+                <div className="mt-2 text-[15px] font-bold text-[#1C1C1E] dark:text-white">
+                  暂无活跃考场
+                </div>
+                <p className="mt-1 text-[12px] text-[#636366] dark:text-[#AEAEB2]">
+                  点击右下角 + 发起组织考试或模拟测验
+                </p>
+                <KsbMobilePrimaryButton onClick={() => setShowCreate(true)} className="mt-4">
+                  发起考试 / 组卷
+                </KsbMobilePrimaryButton>
+              </KsbMobileCard>
+            ) : (
+              exams.map((ex) => {
+                const isCreator = ex.creatorId === user?.id || user?.role === 'admin';
+                const isGlobalExam = Boolean(ex.isGlobal) || ex.examType === 'global';
+                return (
+                  <KsbMobileCard key={ex.id} className="space-y-2.5">
+                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                        <KsbMobilePill tone="brand">
+                          {isGlobalExam ? '全服考试' : ex.examType === 'published' ? '组织考试' : '模拟测验'}
+                        </KsbMobilePill>
+                        <KsbMobilePill tone="neutral">码 {ex.shareCode}</KsbMobilePill>
+                        {ex.blockEmulator && <KsbMobilePill tone="danger">禁虚拟机</KsbMobilePill>}
+                      </div>
+                      <KsbMobilePill tone={ex.status === 'active' ? 'success' : 'danger'}>
+                        {ex.status === 'active' ? '进行中' : '已终结'}
+                      </KsbMobilePill>
+                    </div>
+
+                    <div className="break-words text-[16px] font-bold text-[#1C1C1E] [overflow-wrap:anywhere] dark:text-white">
+                      {ex.title}
+                    </div>
+                    <div className="text-[12px] text-[#636366] tabular-nums dark:text-[#AEAEB2]">
+                      {ex.questionCount} 题 · {ex.durationMinutes} 分钟 · 及格 {ex.passScore}/{ex.totalScore}
+                      {ex.submissionCount !== undefined && ex.submissionCount > 0
+                        ? ` · 已交卷 ${ex.submissionCount} 人`
+                        : ''}
+                    </div>
+
+                    <div className="flex min-w-0 flex-wrap items-center gap-2 pt-0.5">
+                      <KsbMobilePrimaryButton
+                        onClick={() => navigate(`/exam/join/${ex.shareCode}`)}
+                        className="h-10 min-w-0 flex-1 px-2.5 text-[13px]"
+                      >
+                        开始作答
+                      </KsbMobilePrimaryButton>
+                      <KsbMobileSecondaryButton
+                        onClick={() => void handleOpenQrModal(ex)}
+                        className="h-10 shrink-0 px-2.5 text-[13px]"
+                      >
+                        二维码
+                      </KsbMobileSecondaryButton>
+                      {isGlobalExam && (
+                        <KsbMobileSecondaryButton
+                          onClick={() => void handleOpenLeaderboard(ex.id)}
+                          className="h-10 shrink-0 px-2.5 text-[13px]"
+                        >
+                          排行
+                        </KsbMobileSecondaryButton>
+                      )}
+                      {isCreator && (
+                        <KsbMobileSecondaryButton
+                          onClick={() => navigate(`/exams/${ex.id}/analytics`)}
+                          className="h-10 shrink-0 px-2.5 text-[13px]"
+                        >
+                          考情
+                        </KsbMobileSecondaryButton>
+                      )}
+                    </div>
+                  </KsbMobileCard>
+                );
+              })
+            )}
+          </>
+        ) : submissions.length === 0 ? (
+          <KsbMobileCard className="py-10 text-center">
+            <ClipboardCheck className="mx-auto h-10 w-10 text-[#8E8E93]" />
+            <div className="mt-2 text-[15px] font-bold text-[#1C1C1E] dark:text-white">
+              暂无历史交卷记录
+            </div>
+          </KsbMobileCard>
+        ) : (
+          submissions.map((sub) => (
+            <KsbMobileCard key={sub.id} className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="truncate text-[15px] font-bold text-[#1C1C1E] dark:text-white">
+                  {sub.examTitle}
+                </div>
+                <KsbMobilePill tone={sub.isPassed ? 'success' : 'danger'}>
+                  {sub.isPassed ? '及格' : '未及格'}
+                </KsbMobilePill>
+              </div>
+              <div className="text-[12px] text-[#636366] tabular-nums dark:text-[#AEAEB2]">
+                得分 <strong className="text-[#007AFF] dark:text-[#0A84FF]">{sub.score}</strong> / {sub.totalScore}
+                {' · '}正确 {sub.correctCount}/{sub.totalQuestions}
+                {' · '}{new Date(sub.submittedAt).toLocaleString()}
+              </div>
+              <KsbMobileSecondaryButton
+                onClick={() => navigate(`/exam/report/${sub.id}`)}
+                className="h-10 w-full"
+              >
+                查看详情与解析
+              </KsbMobileSecondaryButton>
+            </KsbMobileCard>
+          ))
+        )}
+
+        <KsbMobileFab onClick={() => setShowCreate(true)} ariaLabel="发起考试" />
+      </div>
+
+      {/* ==================== 桌面端保留原有完整考试大厅 (>= 768px) ==================== */}
+      <div className="hidden space-y-6 md:block">
       <PageHeader
         title="在线考试与模拟组卷中心"
         description="一键生成个人全真模拟考卷，或发布支持分享码、口令验证、防切屏监控与排行看板的组织考场"
@@ -442,16 +738,16 @@ export const ExamsPage: React.FC = () => {
                 const parsed = extractShareCode(joinInput);
                 if (parsed) navigate(`/exam/join/${encodeURIComponent(parsed)}`);
               }}
-              className="flex gap-1.5"
+              className="flex w-full gap-2 sm:w-auto"
             >
               <input
                 type="text"
                 value={joinInput}
                 onChange={(e) => setJoinInput(e.target.value)}
                 placeholder="输入分享码或粘贴分享文案..."
-                className={`${INPUT_CLS} w-48 uppercase`}
+                className={`${INPUT_CLS} min-w-0 flex-1 uppercase sm:w-52 sm:flex-none`}
               />
-              <Button type="submit" variant="secondary">
+              <Button type="submit" variant="secondary" className="shrink-0 whitespace-nowrap">
                 进入考场
               </Button>
             </form>
@@ -470,28 +766,30 @@ export const ExamsPage: React.FC = () => {
       />
 
       {/* 全服考试 · 最多按一下一键开考 */}
-      <Card className="border-brand-200 bg-gradient-to-br from-brand-50/70 via-white to-indigo-50/50">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-brand-600 text-white">
+      <Card className="ksb-quick-exam-card rounded-2xl border-brand-200 bg-gradient-to-br from-brand-50/70 via-white to-indigo-50/50">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="min-w-0 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-brand-600 text-white">
                 <Globe className="h-4 w-4" />
               </span>
               <h2 className="text-sm font-bold text-slate-900 sm:text-base">
                 全服考试 · 一键配置开考（最多按一下）
               </h2>
-              <Badge tone="brand">全站可见 + 实时排行</Badge>
+              <Badge tone="brand" className="shrink-0 whitespace-nowrap">
+                全站可见 + 实时排行
+              </Badge>
             </div>
-            <p className="text-xs text-slate-600">
+            <p className="text-xs leading-relaxed text-slate-600">
               所有预设已预配好题量、时长、难度均衡与防作弊参数，直接点击下方任意按钮即可秒级发起全服统考或个人模拟考。
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-slate-600">抽题范围：</span>
+            <span className="shrink-0 text-xs font-medium text-slate-600">抽题范围：</span>
             <select
               value={quickBankId}
               onChange={(e) => setQuickBankId(e.target.value)}
-              className={`${SELECT_CLS} h-8 text-xs`}
+              className={`${SELECT_CLS} h-8 min-w-0 flex-1 text-xs sm:flex-none`}
             >
               <option value="all">自动选全服公共题池</option>
               {banks.map((b) => (
@@ -541,22 +839,22 @@ export const ExamsPage: React.FC = () => {
                 type="button"
                 disabled={Boolean(quickCreatingKey)}
                 onClick={() => void handleQuickCreate(preset.key)}
-                className={`group flex flex-col justify-between rounded-xl border p-3 text-left transition ${
+                className={`group flex flex-col justify-between rounded-2xl border p-3.5 text-left transition active:scale-[0.99] ${
                   isGlobalPreset
                     ? 'border-brand-200 bg-white hover:border-brand-500 hover:shadow-sm'
-                    : 'border-amber-200 bg-amber-50/40 hover:border-amber-500 hover:shadow-sm'
+                    : 'border-amber-200 bg-amber-50/50 hover:border-amber-500 hover:shadow-sm'
                 } disabled:opacity-60`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
                     <Zap
-                      className={`h-3.5 w-3.5 ${
+                      className={`h-3.5 w-3.5 shrink-0 ${
                         isGlobalPreset ? 'text-brand-600' : 'text-amber-600'
                       }`}
                     />
                     {preset.label}
                   </span>
-                  <Badge tone={isGlobalPreset ? 'brand' : 'warning'}>
+                  <Badge tone={isGlobalPreset ? 'brand' : 'warning'} className="shrink-0 whitespace-nowrap">
                     {isBusy ? '生成中...' : isGlobalPreset ? '一键发全服' : '一键开练'}
                   </Badge>
                 </div>
@@ -865,6 +1163,7 @@ export const ExamsPage: React.FC = () => {
           </div>
         )}
       </Card>
+      </div>
 
       <Modal
         open={showCreate}

@@ -4,6 +4,7 @@ import { createApp } from './app.js';
 import { getAiJobManager } from './services/aiJobs.js';
 import { getBankAuditJobManager } from './services/bankAuditJobs.js';
 import { startAppUpdatePoller, stopAppUpdatePoller } from './services/appUpdate.js';
+import { startLogRetentionScheduler, stopLogRetentionScheduler } from './services/logRetention.js';
 
 const WEAK_JWT_SECRETS = new Set([
   'change-this-to-a-long-random-secret',
@@ -37,8 +38,10 @@ async function bootstrap() {
 
   const app = createApp(db);
   startAppUpdatePoller(db);
-  const server = app.listen(cfg.port, '0.0.0.0', () => {
-    console.log(`[棱题 · PrismQ] Server listening on http://0.0.0.0:${cfg.port} (DB: ${db.engine}, ENV: ${cfg.nodeEnv})`);
+  startLogRetentionScheduler(db);
+  const bindHost = process.env.INTERNAL_HOST || '0.0.0.0';
+  const server = app.listen(cfg.port, bindHost, () => {
+    console.log(`[棱题 · PrismQ] Server listening on http://${bindHost}:${cfg.port} (DB: ${db.engine}, ENV: ${cfg.nodeEnv})`);
   });
   // 与 Nginx/OpenResty 默认 60s upstream keepalive 对齐，避免连接复用竞态 502
   server.keepAliveTimeout = 65000;
@@ -47,6 +50,7 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     console.log(`[棱题 · PrismQ] Received ${signal}, shutting down gracefully...`);
     stopAppUpdatePoller();
+    stopLogRetentionScheduler();
     server.close(async () => {
       await db.close();
       process.exit(0);

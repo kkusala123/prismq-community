@@ -78,6 +78,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
@@ -114,6 +116,144 @@ import kotlinx.coroutines.launch
 import java.util.Random
 
 private val SHEET_TYPE_ORDER = listOf("single", "multiple", "boolean", "fill", "short")
+
+private val ANDROID_STEM_BLANK_REGEX = Regex("_{3,}|＿{3,}|（[\\s_＿]+）|\\(\\s*_{2,}\\s*\\)")
+private val ANDROID_CODE_FILL_REGEX = Regex(
+    "```|(?:^|\\n)\\s*(?:import|from|def|class|for\\s+|while\\s+|with\\s+)\\b|requests\\.|BeautifulSoup|etree\\.|sqlite3\\.|MongoClient|RidgeCV|#\\s*第\\s*\\d+\\s*空|//\\s*第\\s*\\d+\\s*空"
+)
+private val ANDROID_CODE_BOOLEAN_REGEX = Regex(
+    "```|`[^`\\n]{2,}`|\\b(?:requests\\.(?:get|post|Session)|urllib\\.|BeautifulSoup|etree\\.|driver\\.|WebDriverWait|expected_conditions|sqlite3|pymongo|MongoClient|json\\.(?:loads|dumps|load|dump)|re\\.(?:findall|search|sub|compile)|collection\\.|session\\.|conn\\.|System\\.out\\.|console\\.log|printf|scanf|sklearn\\.|xgb\\.)|(?:#\\s*include\\b|CREATE\\s+TABLE|INSERT\\s+INTO|SELECT\\s+.+\\s+FROM|<\\s*(?:script|iframe|input)\\b|//(?:div|ul|a|p)\\b)",
+    RegexOption.IGNORE_CASE
+)
+private val ANDROID_PROGRAM_REGEX = Regex(
+    "(?:^|\\n)\\s*(?:程序设计题|程序编程题|代码编程题|算法编程题|编程大题|编程题|函数题)\\s*\\d*|编写一个完整的.*?(?:函数|程序)|请编写(?:两个工具)?函数|编写函数\\s+[A-Za-z_]\\w*\\s*\\("
+)
+
+private fun collapseAndroidWrappedBlanks(text: String): String {
+    val numTag = "(?:[^\\n_（）()]{1,18}=\\s*)?[（(]\\s*\\d{1,2}\\s*[)）]"
+    val blankTok = "(?:_{2,}|＿{2,}|（____）)"
+    val re = Regex("$blankTok\\s*$numTag\\s*$blankTok|$numTag(?:\\s*$blankTok)+|$blankTok\\s*$numTag")
+    return text.replace(re, "（____）")
+}
+
+private fun normalizeAndroidSlotAlt(slot: String): String {
+    val trimmed = slot.trim()
+    val m = Regex("^(.+?)\\s*[（(]\\s*(?:或|或者)\\s*(.+?)\\s*[)）]\\s*$").find(trimmed)
+    return if (m != null) {
+        val a = m.groupValues[1].trim()
+        val b = m.groupValues[2].trim()
+        if (a.isNotEmpty() && b.isNotEmpty() && a != b) "$a//$b" else trimmed
+    } else trimmed
+}
+
+private fun formatAndroidSlotDisplay(slot: String): String {
+    val alts = slot.split(Regex("//|\\s*[;；]\\s*")).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    return when {
+        alts.size <= 1 -> alts.firstOrNull() ?: slot
+        else -> "${alts[0]} (或 ${alts.drop(1).joinToString(" / ")})"
+    }
+}
+
+private fun splitAndroidFillSlots(rawAnswer: String?, expectedSlots: Int = 1): List<String> {
+    val raw = rawAnswer.orEmpty().trim()
+    if (raw.isEmpty()) return listOf("")
+    val parts = when {
+        raw.contains('|') || raw.contains('｜') || raw.contains('\n') -> raw.split(Regex("[|｜\\n]+"))
+        Regex("\\s+[;；]\\s+|；").containsMatchIn(raw) || (expectedSlots > 1 && raw.contains(';')) ->
+            raw.split(Regex("\\s*[;；]\\s*"))
+        else -> listOf(raw)
+    }
+    val norm = parts.map { normalizeAndroidSlotAlt(it) }.filterIndexed { idx, p -> p.isNotEmpty() || parts.size == 1 && idx == 0 }
+    return norm.ifEmpty { listOf("") }
+}
+
+private fun countAndroidStemBlanks(stem: String): Int {
+    val withoutImages = stem.replace(Regex("!\\[[^\\]]*\\]\\([^)]+\\)"), " ")
+    return ANDROID_STEM_BLANK_REGEX.findAll(collapseAndroidWrappedBlanks(withoutImages)).count()
+}
+
+private fun extractAndroidCodeHints(stem: String, slotCount: Int): List<String> {
+    val hints = MutableList(maxOf(1, slotCount)) { "" }
+    val lines = stem.replace("\r\n", "\n").split('\n')
+    var seqIdx = 0
+    val explicitRe = Regex("(?:#|//)\\s*第\\s*(\\d+)\\s*空\\s*[:：]\\s*(.+)$")
+    val commentRe = Regex("(?:#|//)\\s*(.+)$")
+    for (line in lines) {
+        val m = explicitRe.find(line)
+        if (m != null) {
+            val idx = (m.groupValues[1].toIntOrNull() ?: 1) - 1
+            val hint = m.groupValues[2].trim()
+            if (idx in 0 until 16) {
+                while (hints.size <= idx) hints.add("")
+                if (hint.isNotEmpty()) hints[idx] = hint
+            }
+            if (ANDROID_STEM_BLANK_REGEX.containsMatchIn(line)) {
+                seqIdx = maxOf(seqIdx + 1, idx + 1)
+            }
+            continue
+        }
+        if (ANDROID_STEM_BLANK_REGEX.containsMatchIn(line)) {
+            val cm = commentRe.find(line)
+            if (cm != null && seqIdx < hints.size && hints[seqIdx].isEmpty()) {
+                hints[seqIdx] = cm.groupValues[1].trim()
+            }
+            seqIdx += 1
+        }
+    }
+    return hints.take(maxOf(1, slotCount))
+}
+
+private fun resolveAndroidSubtype(question: QuestionItem): Pair<String, String> {
+    val tagText = (question.tags + question.chapterTitle).joinToString(" ").lowercase()
+    return when {
+        tagText.contains("程序判断") || tagText.contains("代码判断") -> "code_boolean" to "程序判断题"
+        tagText.contains("程序填空") || tagText.contains("代码填空") -> "code_fill" to "程序填空题"
+        tagText.contains("程序设计") || tagText.contains("编程题") || tagText.contains("函数题") -> "program" to "程序设计题"
+        tagText.contains("看片段写结果") || tagText.contains("写结果") -> "code_output" to "看片段写结果"
+        tagText.contains("代码纠错") || tagText.contains("改错") -> "code_debug" to "代码纠错题"
+        tagText.contains("场景选型") -> "scenario" to "场景选型题"
+        question.type == "boolean" && ANDROID_CODE_BOOLEAN_REGEX.containsMatchIn(question.stem) ->
+            "code_boolean" to "程序判断题"
+        question.type == "fill" && (
+            (ANDROID_STEM_BLANK_REGEX.containsMatchIn(question.stem) &&
+                ANDROID_CODE_FILL_REGEX.containsMatchIn(question.stem)) ||
+                question.stem.contains("```")
+            ) -> "code_fill" to "程序填空题"
+        question.type == "short" && (
+            ANDROID_PROGRAM_REGEX.containsMatchIn(question.stem) ||
+                (Regex("(?:^|\\n)\\s*(?:```[a-z]*\\s*\\n)?\\s*(?:def\\s+|import\\s+|from\\s+\\w+\\s+import)").containsMatchIn(question.answer) &&
+                    question.answer.lines().size >= 4)
+            ) -> "program" to "程序设计题"
+        question.type == "short" && Regex("写出.*?(?:输出|结果)").containsMatchIn(question.stem) -> "code_output" to "看片段写结果"
+        question.type == "short" && Regex("指出下面.*?(?:问题|错误)").containsMatchIn(question.stem) -> "code_debug" to "代码纠错题"
+        question.type == "short" && Regex("^\\s*(?:\\d+\\s*[.、．]\\s*)?场景\\s*[:：]").containsMatchIn(question.stem) -> "scenario" to "场景选型题"
+        else -> question.type to questionTypeLabel(question.type)
+    }
+}
+
+private fun injectAndroidFilledBlanks(stem: String, slots: List<String>): String {
+    if (slots.isEmpty()) return stem
+    val imgs = mutableListOf<String>()
+    val masked = Regex("!\\[[^\\]]*\\]\\([^)]+\\)").replace(stem) { m ->
+        val tok = "\uE000IMG${imgs.size}\uE001"
+        imgs.add(m.value)
+        tok
+    }
+    var idx = 0
+    val replaced = ANDROID_STEM_BLANK_REGEX.replace(collapseAndroidWrappedBlanks(masked)) { match ->
+        val rawSlot = slots.getOrNull(idx)
+        idx += 1
+        if (rawSlot.isNullOrBlank()) {
+            match.value
+        } else {
+            val primary = rawSlot.split("//").firstOrNull()?.trim().orEmpty()
+            " 【$idx: $primary】 "
+        }
+    }
+    return Regex("\uE000IMG(\\d+)\uE001").replace(replaced) { m ->
+        imgs.getOrNull(m.groupValues[1].toIntOrNull() ?: -1).orEmpty()
+    }
+}
 private val SWITCH_SPEED_PRESETS = listOf(
     0 to "极速无动画",
     180 to "轻快 (180ms)",
@@ -526,6 +666,34 @@ fun PracticeScreen(
                         }
                     },
                     actions = {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (reciteMode) palette.success else palette.cardElevated,
+                            border = BorderStroke(1.dp, if (reciteMode) palette.success else palette.border),
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .clip(RoundedCornerShape(50))
+                                .clickable { reciteMode = !reciteMode }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.MenuBook,
+                                    contentDescription = if (reciteMode) "切换刷题" else "切换背题",
+                                    tint = if (reciteMode) Color.White else palette.textPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = if (reciteMode) "背题中" else "背题",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (reciteMode) Color.White else palette.textPrimary
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { showResetConfirmDialog = true },
                             enabled = !resettingProgress && questions.isNotEmpty()
@@ -1365,6 +1533,7 @@ fun PracticeScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PracticeQuestionPage(
     question: QuestionItem,
@@ -1413,14 +1582,26 @@ private fun PracticeQuestionPage(
         }
     }
 
+    val (subtypeKey, subtypeLabel) = remember(question.id) {
+        resolveAndroidSubtype(question)
+    }
     var selectedKeys by remember(question.id, recordedAnswer, attemptVersion) {
         mutableStateOf(parseRecordedSelectedKeys(question.type, recordedAnswer))
     }
     val blankCount = remember(question.id) {
-        if (question.type == "fill") maxOf(1, question.answer.split("|").size) else 1
+        if (question.type == "fill") {
+            maxOf(
+                1,
+                splitAndroidFillSlots(question.answer).size,
+                countAndroidStemBlanks(question.stem)
+            )
+        } else 1
+    }
+    val codeBlankHints = remember(question.id, blankCount) {
+        if (subtypeKey == "code_fill") extractAndroidCodeHints(question.stem, blankCount) else emptyList()
     }
     var fillValues by remember(question.id, recordedAnswer, attemptVersion) {
-        val parts = recordedAnswer?.split("|").orEmpty()
+        val parts = if (question.type == "fill") splitAndroidFillSlots(recordedAnswer, blankCount) else emptyList()
         mutableStateOf(List(blankCount) { idx -> parts.getOrElse(idx) { "" } })
     }
     var shortText by remember(question.id, recordedAnswer, attemptVersion) {
@@ -1450,7 +1631,7 @@ private fun PracticeQuestionPage(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     KsbBadge(
-                        text = questionTypeLabel(question.type),
+                        text = subtypeLabel,
                         containerColor = palette.brand,
                         contentColor = Color.White
                     )
@@ -1503,8 +1684,16 @@ private fun PracticeQuestionPage(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+            val displayedStem = remember(question.id, showReveal, submitted?.standardAnswer) {
+                if (showReveal && question.type == "fill") {
+                    val ansSlots = splitAndroidFillSlots(submitted?.standardAnswer ?: question.answer, blankCount)
+                    injectAndroidFilledBlanks(question.stem, ansSlots)
+                } else {
+                    question.stem
+                }
+            }
             FormattedContentText(
-                text = question.stem,
+                text = displayedStem,
                 fontSize = stemSp,
                 lineHeight = stemSp * 1.45f,
                 fontWeight = FontWeight.Medium,
@@ -1616,22 +1805,60 @@ private fun PracticeQuestionPage(
 
             if (question.type == "fill" && !reciteMode) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    fillValues.forEachIndexed { idx, value ->
-                        OutlinedTextField(
-                            value = value,
-                            onValueChange = { next ->
-                                fillValues = fillValues.toMutableList().also { it[idx] = next }
-                            },
-                            enabled = !showReveal && !isSubmitting,
-                            label = { Text("第 ${idx + 1} 空答案") },
-                            singleLine = true,
+                    if (subtypeKey == "code_fill") {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = palette.warningBg,
+                            border = BorderStroke(1.dp, palette.warning.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth()
-                        )
+                        ) {
+                            Text(
+                                text = "程序填空：共 $blankCount 空，请按代码内第 1~$blankCount 空顺序填写（已开启英文代码键盘）",
+                                fontSize = 11.sp,
+                                color = palette.warning,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                    fillValues.forEachIndexed { idx, value ->
+                        val hint = codeBlankHints.getOrNull(idx).orEmpty()
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (hint.isNotEmpty()) {
+                                Text(
+                                    text = "第 ${idx + 1} 空提示：$hint",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            OutlinedTextField(
+                                value = value,
+                                onValueChange = { next ->
+                                    fillValues = fillValues.toMutableList().also { it[idx] = next }
+                                },
+                                enabled = !showReveal && !isSubmitting,
+                                label = {
+                                    Text(
+                                        if (subtypeKey == "code_fill") "第 ${idx + 1} 空代码"
+                                        else "第 ${idx + 1} 空答案"
+                                    )
+                                },
+                                singleLine = true,
+                                keyboardOptions = if (subtypeKey == "code_fill") {
+                                    KeyboardOptions(keyboardType = KeyboardType.Ascii)
+                                } else KeyboardOptions.Default,
+                                textStyle = if (subtypeKey == "code_fill") {
+                                    TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                                } else TextStyle(fontSize = 14.sp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                     if (!showReveal) {
                         Spacer(modifier = Modifier.height(4.dp))
                         KsbPrimaryButton(
-                            text = "提交填空答案",
+                            text = if (subtypeKey == "code_fill") "提交程序填空答案" else "提交填空答案",
                             enabled = fillValues.any { it.isNotBlank() },
                             loading = isSubmitting,
                             modifier = Modifier.fillMaxWidth(),
@@ -1642,18 +1869,30 @@ private fun PracticeQuestionPage(
             }
 
             if (question.type == "short" && !reciteMode) {
+                val isCodeInput = subtypeKey == "program" || subtypeKey == "code_debug" || subtypeKey == "code_output"
                 OutlinedTextField(
                     value = shortText,
                     onValueChange = { shortText = it },
                     enabled = !showReveal && !isSubmitting,
-                    label = { Text("输入你的作答要点") },
-                    minLines = 3,
+                    label = {
+                        Text(
+                            when (subtypeKey) {
+                                "program" -> "编写完整实现代码或关键核心逻辑"
+                                "code_output" -> "写出程序输出结果（多行可直接换行）"
+                                "code_debug" -> "指出代码错误并写出修复写法"
+                                else -> "输入你的作答要点"
+                            }
+                        )
+                    },
+                    minLines = if (subtypeKey == "program") 5 else 3,
+                    keyboardOptions = if (isCodeInput) KeyboardOptions(keyboardType = KeyboardType.Ascii) else KeyboardOptions.Default,
+                    textStyle = if (isCodeInput) TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp) else TextStyle(fontSize = 14.sp),
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (!showReveal) {
                     Spacer(modifier = Modifier.height(10.dp))
                     KsbPrimaryButton(
-                        text = "提交并核对答案",
+                        text = if (subtypeKey == "program") "提交代码并记录进度" else "提交并核对答案",
                         enabled = shortText.isNotBlank(),
                         loading = isSubmitting,
                         modifier = Modifier.fillMaxWidth(),
@@ -1701,11 +1940,14 @@ private fun PracticeQuestionPage(
                         }
 
                         val rawAns = submitted?.standardAnswer ?: question.answer
+                        val fillAnswerSlots = if (question.type == "fill") splitAndroidFillSlots(rawAns, blankCount) else emptyList()
                         val displayAns = when (question.type) {
                             "boolean" -> if (rawAns == "A") "正确 (A)" else if (rawAns == "B") "错误 (B)" else rawAns
-                            "fill" -> rawAns.split("|").joinToString("  |  ")
+                            "fill" -> fillAnswerSlots.joinToString("  |  ") { formatAndroidSlotDisplay(it) }
                             else -> rawAns
                         }
+                        val isMultilineCodeAnswer = question.type != "fill" &&
+                            (rawAns.contains('\n') || rawAns.contains("```") || rawAns.contains("![") || subtypeKey == "program")
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1716,11 +1958,63 @@ private fun PracticeQuestionPage(
                                 containerColor = palette.success,
                                 contentColor = Color.White
                             )
-                            Text(
-                                text = displayAns,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.success
+                            if (question.type != "fill" && !isMultilineCodeAnswer) {
+                                Text(
+                                    text = displayAns,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.success
+                                )
+                            }
+                        }
+                        if (question.type == "fill") {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                fillAnswerSlots.forEachIndexed { idx, slot ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = palette.successBg,
+                                        border = BorderStroke(1.dp, palette.success.copy(alpha = 0.4f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = "第${idx + 1}空",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = palette.success
+                                            )
+                                            if (slot.contains("![")) {
+                                                FormattedContentText(
+                                                    text = formatAndroidSlotDisplay(slot),
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 18.sp,
+                                                    color = palette.success
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = formatAndroidSlotDisplay(slot),
+                                                    fontSize = 12.sp,
+                                                    fontFamily = if (subtypeKey == "code_fill") FontFamily.Monospace else FontFamily.Default,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = palette.success
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (isMultilineCodeAnswer) {
+                            FormattedContentText(
+                                text = rawAns,
+                                fontSize = optSp,
+                                lineHeight = optSp * 1.45f,
+                                color = palette.textPrimary
                             )
                         }
 

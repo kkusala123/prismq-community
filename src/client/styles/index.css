@@ -5,12 +5,21 @@
 @layer base {
   html,
   body {
+    min-height: 100svh;
+    min-height: 100dvh;
+    width: 100%;
     background-color: #f7f8fa;
     color: #1e293b;
-    overflow-x: clip;
     font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC', 'Microsoft YaHei',
       'Source Han Sans SC', 'Noto Sans CJK SC', sans-serif;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  #root {
+    min-height: 100svh;
+    min-height: 100dvh;
+    width: 100%;
+    overflow-x: clip;
   }
 
   * {
@@ -19,8 +28,45 @@
   }
 }
 
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.px-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.ksb-sheet-max {
+  max-height: 88vh;
+}
+
+@keyframes ksb-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ksb-reveal-panel {
+  animation: ksb-fade-in 160ms ease-out both;
 }
 
 .tabular-nums {
@@ -64,9 +110,59 @@
   will-change: transform, opacity;
 }
 
+/* ==================== 弹窗 / 提示自动消散动画 ==================== */
+@keyframes ksb-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ksb-toast-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -12px, 0) scale(0.95);
+  }
+}
+
+@keyframes ksb-toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.ksb-toast-enter {
+  animation: ksb-toast-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.ksb-toast-exit {
+  animation: ksb-toast-out 260ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.ksb-toast-progress-bar {
+  transform-origin: left center;
+  animation: ksb-toast-progress var(--ksb-toast-duration, 4000ms) linear forwards;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ksb-question-enter-next,
-  .ksb-question-enter-prev {
+  .ksb-question-enter-prev,
+  .ksb-toast-enter,
+  .ksb-toast-exit {
     animation: none;
   }
 }
@@ -93,13 +189,28 @@
     background-color: #090d16;
   }
 
+  /* 1.5. 特殊渐变卡片暗黑模式适配（防止 Tailwind light gradient background-image 覆盖深色底） */
+  html.dark .ksb-quick-exam-card {
+    background-color: #111622;
+    background-image: linear-gradient(
+      135deg,
+      rgba(37, 84, 168, 0.18) 0%,
+      rgba(17, 22, 34, 0.96) 52%,
+      rgba(67, 56, 202, 0.16) 100%
+    );
+  }
+
   /* 2. 主卡片与导航顶栏 */
   html.dark .bg-white {
     background-color: #111622;
   }
 
   html.dark .bg-white\/95 {
-    background-color: rgba(17, 22, 34, 0.92);
+    background-color: rgba(17, 22, 34, 0.94);
+  }
+
+  html.dark .border-\[\#E4E7ED\]\/90 {
+    border-color: rgba(30, 38, 54, 0.9);
   }
 
   html.dark .bg-white\/90 {
@@ -262,7 +373,8 @@
   html.dark .text-\[\#198CFF\],
   html.dark .text-brand-700,
   html.dark .text-brand-800,
-  html.dark .text-brand-900 {
+  html.dark .text-brand-900,
+  html.dark .text-brand-950 {
     color: #7aa7ff;
   }
 
@@ -494,6 +606,227 @@
   html.dark pre,
   html.dark code {
     color: #e2e8f0;
+  }
+}
+
+/* ==================== 移动端 Apple HIG / 经典原生视觉覆盖 (< 768px) ==================== */
+@media screen and (max-width: 767px) {
+  html,
+  body,
+  .bg-\[\#F5F6F9\],
+  .bg-\[\#F6F8FB\],
+  .bg-\[\#F7F8FA\],
+  .bg-\[\#F8FAFC\],
+  .bg-slate-50,
+  .bg-slate-50\/80 {
+    background-color: #f2f2f7;
+  }
+
+  .shadow-card {
+    box-shadow: none;
+  }
+
+  .bg-\[\#EDF3E4\],
+  .bg-\[\#EEF4E5\] {
+    background-color: #ebf0e4;
+  }
+
+  /* 浅色模式下经典原生卡片：20px 大圆角、极简无边框 */
+  .ksb-mobile-surface {
+    background-color: #ffffff;
+    border-color: transparent;
+    border-radius: 20px;
+    box-shadow: none;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+
+  html.dark,
+  html.dark body,
+  html.dark .bg-\[\#F5F6F9\],
+  html.dark .bg-\[\#F6F8FB\],
+  html.dark .bg-\[\#F7F8FA\],
+  html.dark .bg-\[\#F8FAFC\],
+  html.dark .bg-slate-50,
+  html.dark .bg-slate-50\/80 {
+    background-color: #000000;
+  }
+
+  html.dark .bg-white,
+  html.dark .ksb-mobile-surface {
+    background-color: #1c1c1e;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  html.dark .bg-white\/95 {
+    background-color: rgba(28, 28, 30, 0.94);
+  }
+
+  html.dark .bg-\[\#FAFAFC\],
+  html.dark .bg-\[\#F9FAFC\],
+  html.dark .bg-\[\#F4F6F9\],
+  html.dark .bg-\[\#F2F4F8\],
+  html.dark .bg-\[\#F2F2F7\],
+  html.dark .bg-\[\#EBEEF5\],
+  html.dark .bg-slate-100,
+  html.dark .bg-slate-100\/80,
+  html.dark .bg-slate-200 {
+    background-color: #2c2c2e;
+  }
+
+  html.dark .border-\[\#E5E5EA\],
+  html.dark .border-\[\#EBEEF5\],
+  html.dark .border-\[\#EBEEF4\],
+  html.dark .border-\[\#E6E9EF\],
+  html.dark .border-\[\#E4E7ED\],
+  html.dark .border-\[\#F0F2F5\],
+  html.dark .border-slate-100,
+  html.dark .border-slate-200,
+  html.dark .border-\[\#DCDFE6\],
+  html.dark .border-\[\#D8DEE8\] {
+    border-color: #2c2c2e;
+  }
+
+  html.dark input:not([type='checkbox']):not([type='radio']),
+  html.dark select,
+  html.dark textarea {
+    background-color: #2c2c2e;
+    border-color: transparent;
+    color: #ffffff;
+  }
+
+  html.dark .bg-\[\#EDF3E4\],
+  html.dark .bg-\[\#EEF4E5\] {
+    background-color: #141b14;
+  }
+
+  html.dark .bg-\[\#F7FAF2\] {
+    background-color: #1b241b;
+  }
+
+  html.dark .border-\[\#D9E5C9\],
+  html.dark .border-\[\#DCE5CE\] {
+    border-color: #2f3f2f;
+  }
+
+  /* ==================== PTA 风味学术评测主题（管理员内测版 html.theme-pta） ==================== */
+  html.theme-pta:not(.dark),
+  html.theme-pta:not(.dark) body {
+    background-color: #f0f2f5;
+    color: #1f2329;
+  }
+
+  html.theme-pta .ksb-desktop-header {
+    border-top: 3px solid #1677ff;
+    border-bottom-color: #d9dfe7;
+    box-shadow: none;
+  }
+
+  html.theme-pta:not(.dark) .shadow-card {
+    box-shadow: 0 1px 0 rgba(15, 23, 42, 0.04);
+  }
+
+  html.theme-pta .rounded-2xl {
+    border-radius: 8px;
+  }
+
+  html.theme-pta .rounded-xl {
+    border-radius: 6px;
+  }
+
+  html.theme-pta .rounded-lg {
+    border-radius: 4px;
+  }
+
+  html.theme-pta:not(.dark) .border-\[\#E6E9EF\],
+  html.theme-pta:not(.dark) .border-\[\#EBEEF5\],
+  html.theme-pta:not(.dark) .border-slate-200 {
+    border-color: #d9dfe7;
+  }
+
+  html.theme-pta:not(.dark) .bg-brand-600 {
+    background-color: #1677ff;
+  }
+
+  html.theme-pta:not(.dark) .hover\:bg-brand-700:hover {
+    background-color: #0958d9;
+  }
+
+  html.theme-pta:not(.dark) .text-brand-600,
+  html.theme-pta:not(.dark) .text-brand-700 {
+    color: #1677ff;
+  }
+
+  html.theme-pta:not(.dark) .bg-brand-50 {
+    background-color: #e6f4ff;
+  }
+
+  html.theme-pta:not(.dark) .border-brand-600,
+  html.theme-pta:not(.dark) .border-brand-500 {
+    border-color: #1677ff;
+  }
+
+  html.theme-pta:not(.dark) .ksb-ai-explain-card {
+    background-color: #fafcff;
+    border-color: #d6e4ff;
+    border-left: 3px solid #1677ff;
+  }
+
+  html.theme-pta.dark,
+  html.theme-pta.dark body {
+    background-color: #0d1117;
+    color: #e6edf3;
+  }
+
+  html.theme-pta.dark .ksb-desktop-header {
+    border-top: 3px solid #4096ff;
+    border-bottom-color: #30363d;
+  }
+
+  html.theme-pta.dark .bg-white,
+  html.theme-pta.dark .bg-white\/95 {
+    background-color: #161b22;
+  }
+
+  html.theme-pta.dark .border-\[\#E6E9EF\],
+  html.theme-pta.dark .border-\[\#EBEEF5\],
+  html.theme-pta.dark .border-slate-200 {
+    border-color: #30363d;
+  }
+
+  html.theme-pta.dark .bg-brand-600 {
+    background-color: #1677ff;
+  }
+
+  html.theme-pta.dark .text-brand-600,
+  html.theme-pta.dark .text-brand-700 {
+    color: #69b1ff;
+  }
+
+  html.theme-pta.dark .ksb-ai-explain-card {
+    background-color: #111824;
+    border-color: #26354d;
+    border-left: 3px solid #4096ff;
+  }
+
+  /* ==================== 代码块、Pintia 列表 & HUSTOJ 评测微调 ==================== */
+  .ksb-pta-table tbody tr {
+    transition: background-color 0.14s ease;
+  }
+
+  .ksb-pta-table tbody tr:hover {
+    background-color: #f5f9ff;
+  }
+
+  html.dark .ksb-pta-table tbody tr:hover {
+    background-color: rgba(30, 41, 59, 0.55);
+  }
+
+  html.theme-pta:not(.dark) .ksb-pta-table thead {
+    background-color: #f0f5ff;
   }
 }
 

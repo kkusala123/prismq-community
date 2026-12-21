@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.pager.HorizontalPager
@@ -27,6 +30,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
@@ -41,6 +46,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -62,7 +68,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -89,6 +98,7 @@ import com.prismq.app.ui.components.KsbOutlineButton
 import com.prismq.app.ui.components.KsbPrimaryButton
 import com.prismq.app.ui.theme.KsbTheme
 import com.prismq.app.util.ExamSecurityGuard
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -115,6 +125,11 @@ fun ExamTakeScreen(
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    var paperMode by remember { mutableStateOf(false) }
+    var autoNextEnabled by remember { mutableStateOf(true) }
+    var autoNextJob by remember { mutableStateOf<Job?>(null) }
+    val paperListState = rememberLazyListState()
 
     var loading by remember { mutableStateOf(true) }
     var starting by remember { mutableStateOf(false) }
@@ -177,7 +192,16 @@ fun ExamTakeScreen(
                 examMeta = res.exam
                 requiresPassword = res.requiresPassword
                 requiresLogin = res.requiresLogin
+                val typeOrder = listOf("single", "multiple", "boolean", "fill", "short")
                 questions = res.questions
+                    .mapIndexed { idx, q -> idx to q }
+                    .sortedWith(
+                        compareBy<Pair<Int, ExamQuestionSnapshot>> { (_, q) ->
+                            val r = typeOrder.indexOf(q.type)
+                            if (r >= 0) r else 99
+                        }.thenBy { (idx, _) -> idx }
+                    )
+                    .map { it.second }
                 remainingSeconds = (res.exam.durationMinutes.coerceAtLeast(1)) * 60
             } catch (e: Exception) {
                 errorMsg = ApiClient.parseError(e)
@@ -643,21 +667,134 @@ fun ExamTakeScreen(
                         }
                     }
 
-                    HorizontalPager(
-                        state = pagerState,
-                        beyondViewportPageCount = 1,
-                        pageSpacing = 12.dp,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { pageIndex ->
-                        val q = questions[pageIndex]
-                        ExamQuestionItemCard(
-                            question = q,
-                            index = pageIndex,
-                            total = questions.size,
-                            currentAnswer = answers[q.questionId] ?: "",
-                            onAnswerChange = { nextAns -> answers[q.questionId] = nextAns }
-                        )
+                    // 视图模式切换（单题做题 / 整卷预览）与进度摘要条
+                    Surface(
+                        color = palette.card,
+                        border = BorderStroke(0.5.dp, palette.border)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(
+                                    selected = !paperMode,
+                                    onClick = {
+                                        autoNextJob?.cancel()
+                                        paperMode = false
+                                    },
+                                    label = { Text("单题做题", fontSize = 11.sp) }
+                                )
+                                FilterChip(
+                                    selected = paperMode,
+                                    onClick = {
+                                        autoNextJob?.cancel()
+                                        paperMode = true
+                                    },
+                                    label = { Text("整卷预览", fontSize = 11.sp) }
+                                )
+                            }
+                            if (!paperMode) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text("自动下一题", fontSize = 11.sp, color = palette.textSecondary)
+                                    Switch(
+                                        checked = autoNextEnabled,
+                                        onCheckedChange = { autoNextEnabled = it }
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "已答 ${answers.count { it.value.isNotBlank() }}/${questions.size}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.brand
+                                )
+                            }
+                        }
+                    }
+
+                    if (paperMode) {
+                        val typeOrderPaper = listOf("single", "multiple", "boolean", "fill", "short")
+                        val sectionStarts = remember(questions) {
+                            val map = mutableMapOf<Int, String>()
+                            var prevType = ""
+                            questions.forEachIndexed { idx, q ->
+                                if (q.type != prevType) {
+                                    val secIdx = typeOrderPaper.indexOf(q.type)
+                                    val label = questionTypeLabel(q.type)
+                                    map[idx] = if (secIdx >= 0) "$label" else "其他题型"
+                                    prevType = q.type
+                                }
+                            }
+                            map
+                        }
+                        LazyColumn(
+                            state = paperListState,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            itemsIndexed(questions, key = { idx, q -> "${q.questionId}_$idx" }) { idx, q ->
+                                val secTitle = sectionStarts[idx]
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (secTitle != null) {
+                                        KsbBadge(
+                                            text = secTitle,
+                                            containerColor = palette.brandSoft,
+                                            contentColor = palette.brandDark
+                                        )
+                                    }
+                                    ExamQuestionItemCard(
+                                        question = q,
+                                        index = idx,
+                                        total = questions.size,
+                                        currentAnswer = answers[q.questionId] ?: "",
+                                        scrollInternally = false,
+                                        onAnswerChange = { nextAns -> answers[q.questionId] = nextAns }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        HorizontalPager(
+                            state = pagerState,
+                            beyondViewportPageCount = 1,
+                            pageSpacing = 12.dp,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) { pageIndex ->
+                            val q = questions[pageIndex]
+                            ExamQuestionItemCard(
+                                question = q,
+                                index = pageIndex,
+                                total = questions.size,
+                                currentAnswer = answers[q.questionId] ?: "",
+                                scrollInternally = true,
+                                onAnswerChange = { nextAns ->
+                                    answers[q.questionId] = nextAns
+                                    if (
+                                        autoNextEnabled &&
+                                        (q.type == "single" || q.type == "boolean") &&
+                                        nextAns.isNotBlank() &&
+                                        pageIndex < questions.lastIndex
+                                    ) {
+                                        autoNextJob?.cancel()
+                                        autoNextJob = scope.launch {
+                                            delay(320L)
+                                            if (pagerState.currentPage == pageIndex) {
+                                                pagerState.animateScrollToPage(pageIndex + 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -699,56 +836,95 @@ fun ExamTakeScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("考场答题卡", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text("考场答题卡（按题型分组）", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Text(
                         text = "已答 ${answers.count { it.value.isNotBlank() }} / ${questions.size}",
                         fontSize = 12.sp,
                         color = palette.textSecondary
                     )
                 }
-                Spacer(modifier = Modifier.height(12.dp))
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(6),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.height(260.dp)
+                Spacer(modifier = Modifier.height(10.dp))
+                val typeGroups = remember(questions) {
+                    val order = listOf("single", "multiple", "boolean", "fill", "short")
+                    val grouped = questions.mapIndexed { idx, q -> idx to q }.groupBy { it.second.type }
+                    order.mapNotNull { t -> grouped[t]?.let { t to it } } +
+                        grouped.filterKeys { it !in order }.toList()
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(questions.size) { idx ->
-                        val q = questions[idx]
-                        val answered = !answers[q.questionId].isNullOrBlank()
-                        val isCurrent = idx == pagerState.currentPage
-                        Box(
-                            modifier = Modifier
-                                .height(42.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    when {
-                                        isCurrent -> palette.brand
-                                        answered -> palette.brandSoft
-                                        else -> palette.cardElevated
+                    typeGroups.forEach { (typeKey, itemsInType) ->
+                        val grpDone = itemsInType.count { (_, q) -> !answers[q.questionId].isNullOrBlank() }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = questionTypeLabel(typeKey),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "$grpDone / ${itemsInType.size}",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                itemsInType.forEach { (idx, q) ->
+                                    val answered = !answers[q.questionId].isNullOrBlank()
+                                    val isCurrent = !paperMode && idx == pagerState.currentPage
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(
+                                                when {
+                                                    isCurrent -> palette.brand
+                                                    answered -> palette.brandSoft
+                                                    else -> palette.cardElevated
+                                                }
+                                            )
+                                            .border(
+                                                1.dp,
+                                                if (isCurrent) palette.brand else palette.border,
+                                                RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable {
+                                                autoNextJob?.cancel()
+                                                showAnswerSheet = false
+                                                scope.launch {
+                                                    if (paperMode) {
+                                                        paperListState.animateScrollToItem(idx)
+                                                    } else {
+                                                        pagerState.animateScrollToPage(idx)
+                                                    }
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = when {
+                                                isCurrent -> Color.White
+                                                answered -> palette.brandDark
+                                                else -> palette.textSecondary
+                                            }
+                                        )
                                     }
-                                )
-                                .border(
-                                    1.dp,
-                                    if (isCurrent) palette.brand else palette.border,
-                                    RoundedCornerShape(10.dp)
-                                )
-                                .clickable {
-                                    showAnswerSheet = false
-                                    scope.launch { pagerState.animateScrollToPage(idx) }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "${idx + 1}",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = when {
-                                    isCurrent -> Color.White
-                                    answered -> palette.brandDark
-                                    else -> palette.textSecondary
                                 }
-                            )
+                            }
                         }
                     }
                 }
@@ -793,6 +969,73 @@ fun ExamTakeScreen(
     }
 }
 
+private val EXAM_STEM_BLANK_RE = Regex("_{3,}|＿{3,}|（[\\s_＿]+）|\\(\\s*_{2,}\\s*\\)")
+
+private fun collapseExamWrappedBlanks(text: String): String {
+    val numTag = "(?:[^\\n_（）()]{1,18}=\\s*)?[（(]\\s*\\d{1,2}\\s*[)）]"
+    val blankTok = "(?:_{2,}|＿{2,}|（____）)"
+    val re = Regex("$blankTok\\s*$numTag\\s*$blankTok|$numTag(?:\\s*$blankTok)+|$blankTok\\s*$numTag")
+    return text.replace(re, "（____）")
+}
+
+private fun resolveExamSubtype(type: String, stem: String): Pair<String, String> {
+    if (type == "boolean") {
+        val isCodeBool = stem.contains("```") ||
+            Regex("`[^`\\n]{2,}`|\\b(?:requests\\.(?:get|post|Session)|urllib\\.|BeautifulSoup|etree\\.|driver\\.|WebDriverWait|sqlite3|pymongo|MongoClient|json\\.(?:loads|dumps)|re\\.(?:findall|search|sub|compile)|collection\\.|session\\.|conn\\.|System\\.out\\.|console\\.log|printf|scanf|sklearn\\.|xgb\\.)|(?:#\\s*include\\b|CREATE\\s+TABLE|INSERT\\s+INTO|SELECT\\s+.+\\s+FROM|<\\s*(?:script|iframe|input)\\b|//(?:div|ul|a|p)\\b)", RegexOption.IGNORE_CASE)
+                .containsMatchIn(stem)
+        return if (isCodeBool) "code_boolean" to "程序判断题" else "boolean" to "判断题"
+    }
+    if (type == "fill") {
+        val hasCodeSignal = stem.contains("```") ||
+            Regex("(?:^|\\n)\\s*(?:import|from|def|class|for\\s+|while\\s+|with\\s+)\\b|requests\\.|BeautifulSoup|etree\\.|sqlite3\\.|MongoClient|RidgeCV|#\\s*第\\s*\\d+\\s*空|//\\s*第\\s*\\d+\\s*空")
+                .containsMatchIn(stem)
+        return if (hasCodeSignal) "code_fill" to "程序填空题" else "fill" to "填空题"
+    }
+    if (type == "short") {
+        return when {
+            Regex("(?:程序设计题|程序编程题|代码编程题|算法编程题|编程大题|编程题|函数题)|编写一个完整的.*?(?:函数|程序)|请编写(?:两个工具)?函数").containsMatchIn(stem) ->
+                "program" to "程序设计题"
+            Regex("写出.*?(?:输出|结果)").containsMatchIn(stem) -> "code_output" to "看片段写结果"
+            Regex("指出下面.*?(?:问题|错误)").containsMatchIn(stem) -> "code_debug" to "代码纠错题"
+            Regex("^\\s*(?:\\d+\\s*[.、．]\\s*)?场景\\s*[:：]").containsMatchIn(stem) -> "scenario" to "场景选型题"
+            else -> "short" to "简答题"
+        }
+    }
+    return type to questionTypeLabel(type)
+}
+
+private fun extractExamBlankHints(stem: String): List<String> {
+    val cleanStem = collapseExamWrappedBlanks(stem.replace(Regex("!\\[[^\\]]*\\]\\([^)]+\\)"), " "))
+    val countByBlank = EXAM_STEM_BLANK_RE.findAll(cleanStem).count()
+    val explicitRe = Regex("(?:#|//)\\s*第\\s*(\\d+)\\s*空\\s*[:：]\\s*(.+)$")
+    val maxIdx = explicitRe.findAll(cleanStem).mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull() ?: 0
+    val total = maxOf(1, countByBlank, maxIdx)
+    val hints = MutableList(total) { "" }
+    var seqIdx = 0
+    val commentRe = Regex("(?:#|//)\\s*(.+)$")
+    for (line in cleanStem.replace("\r\n", "\n").split('\n')) {
+        val m = explicitRe.find(line)
+        if (m != null) {
+            val idx = (m.groupValues[1].toIntOrNull() ?: 1) - 1
+            if (idx in hints.indices) {
+                hints[idx] = m.groupValues[2].trim()
+            }
+            if (EXAM_STEM_BLANK_RE.containsMatchIn(line)) {
+                seqIdx = maxOf(seqIdx + 1, idx + 1)
+            }
+            continue
+        }
+        if (EXAM_STEM_BLANK_RE.containsMatchIn(line)) {
+            val cm = commentRe.find(line)
+            if (cm != null && seqIdx in hints.indices && hints[seqIdx].isEmpty()) {
+                hints[seqIdx] = cm.groupValues[1].trim()
+            }
+            seqIdx += 1
+        }
+    }
+    return hints
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ExamQuestionItemCard(
@@ -800,20 +1043,31 @@ private fun ExamQuestionItemCard(
     index: Int,
     total: Int,
     currentAnswer: String,
+    scrollInternally: Boolean = true,
     onAnswerChange: (String) -> Unit
 ) {
     val palette = KsbTheme.colors
+    val (subtypeKey, subtypeLabel) = remember(question.questionId) {
+        resolveExamSubtype(question.type, question.stem)
+    }
+    val blankHints = remember(question.questionId) {
+        if (question.type == "fill") extractExamBlankHints(question.stem) else emptyList()
+    }
     KsbCard(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
+        modifier = if (scrollInternally) {
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+        } else {
+            Modifier.fillMaxWidth()
+        },
         contentPadding = PaddingValues(16.dp)
     ) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            KsbBadge(text = "${index + 1}/$total · ${questionTypeLabel(question.type)}")
+            KsbBadge(text = "${index + 1}/$total · $subtypeLabel")
             KsbBadge(
                 text = "${question.score.toInt()} 分",
                 containerColor = palette.cardElevated,
@@ -844,12 +1098,79 @@ private fun ExamQuestionItemCard(
         )
         Spacer(modifier = Modifier.height(14.dp))
 
-        if (question.type == "fill" || question.type == "short" || question.options.isEmpty()) {
+        if (question.type == "fill" && question.options.isEmpty()) {
+            val slotCount = blankHints.size.coerceAtLeast(1)
+            val currentSlots = if (currentAnswer.contains('|') || currentAnswer.contains('｜')) {
+                currentAnswer.split('|', '｜')
+            } else if (slotCount > 1 && currentAnswer.contains(';')) {
+                currentAnswer.split(Regex("\\s*;\\s*"))
+            } else if (slotCount == 1) {
+                listOf(currentAnswer)
+            } else {
+                listOf(currentAnswer)
+            }
+            val filledList = List(slotCount) { idx -> currentSlots.getOrElse(idx) { "" } }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                filledList.forEachIndexed { slotIdx, slotVal ->
+                    val hint = blankHints.getOrNull(slotIdx).orEmpty()
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (hint.isNotEmpty()) {
+                            Text(
+                                text = "第 ${slotIdx + 1} 空提示：$hint",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                        OutlinedTextField(
+                            value = slotVal,
+                            onValueChange = { nextVal ->
+                                val nextList = filledList.toMutableList().also { it[slotIdx] = nextVal }
+                                val encoded = if (nextList.all { it.isBlank() }) "" else nextList.joinToString("|")
+                                onAnswerChange(encoded)
+                            },
+                            label = {
+                                Text(
+                                    if (subtypeKey == "code_fill") "第 ${slotIdx + 1} 空代码"
+                                    else "第 ${slotIdx + 1} 空答案"
+                                )
+                            },
+                            singleLine = true,
+                            keyboardOptions = if (subtypeKey == "code_fill") {
+                                KeyboardOptions(keyboardType = KeyboardType.Ascii)
+                            } else KeyboardOptions.Default,
+                            textStyle = if (subtypeKey == "code_fill") {
+                                TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                            } else TextStyle(fontSize = 14.sp),
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = palette.brand,
+                                unfocusedBorderColor = palette.borderInput,
+                                focusedTextColor = palette.textPrimary,
+                                unfocusedTextColor = palette.textPrimary
+                            )
+                        )
+                    }
+                }
+            }
+        } else if (question.type == "fill" || question.type == "short" || question.options.isEmpty()) {
+            val isCodeText = subtypeKey == "program" || subtypeKey == "code_output" || subtypeKey == "code_debug"
             OutlinedTextField(
                 value = currentAnswer,
                 onValueChange = onAnswerChange,
-                placeholder = { Text("请输入作答内容...") },
-                minLines = if (question.type == "short") 4 else 2,
+                placeholder = {
+                    Text(
+                        when (subtypeKey) {
+                            "program" -> "请输入实现代码或核心函数逻辑..."
+                            "code_output" -> "请输入执行输出结果（多行直接换行）..."
+                            "code_debug" -> "请指出错误位置并给出修改代码..."
+                            else -> "请输入作答内容..."
+                        }
+                    )
+                },
+                minLines = if (subtypeKey == "program") 6 else if (question.type == "short") 4 else 2,
+                keyboardOptions = if (isCodeText) KeyboardOptions(keyboardType = KeyboardType.Ascii) else KeyboardOptions.Default,
+                textStyle = if (isCodeText) TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.5.sp) else TextStyle(fontSize = 14.sp),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(10.dp),
                 colors = OutlinedTextFieldDefaults.colors(

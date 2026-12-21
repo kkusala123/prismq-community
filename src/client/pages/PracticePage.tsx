@@ -4,11 +4,12 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  Bookmark,
   Grid,
   Shuffle,
   Scissors,
+  StickyNote,
   Zap,
-  X,
   Eye,
   Moon,
   Sun,
@@ -22,13 +23,20 @@ import {
   type QuestionItem,
   type QuestionType,
 } from '../../shared/types.js';
+import { getQuestionDisplayTypeLabel } from '../../shared/questionSubtypes.js';
 import { apiFetch, getAuthToken } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useTheme } from '../lib/theme';
+import { readViewCache, writeViewCache } from '../lib/viewCache';
 import { QuestionCard, QuestionPreviewCard, type QuestionFontSize } from '../components/QuestionCard';
+import { KsbMobilePill, KsbMobileSkeletonCard } from '../components/MobileNativeKit';
 import { Badge, Button, Modal } from '../components/ui';
 
 const TYPE_GROUP_ORDER: QuestionType[] = ['single', 'multiple', 'boolean', 'fill', 'short'];
+const getQuestionTypeRank = (t: QuestionType): number => {
+  const idx = TYPE_GROUP_ORDER.indexOf(t);
+  return idx >= 0 ? idx : TYPE_GROUP_ORDER.length;
+};
 const PRACTICE_PREFS_KEY = 'ksb_practice_prefs';
 const SLIDE_GAP_PX = 16;
 
@@ -39,6 +47,7 @@ interface LocalPracticePrefs {
   autoNextDelayMs?: number;
   switchAnimationMs?: number;
   defaultShuffleQuestions?: boolean;
+  groupByType?: boolean;
 }
 
 function clampPref(value: unknown, min: number, max: number, fallback: number): number {
@@ -90,13 +99,38 @@ export const PracticePage: React.FC = () => {
   const type = searchParams.get('type') || '';
   const difficultyTier = searchParams.get('difficultyTier') || '';
   const minStar = searchParams.get('minStar') || '';
+  const questionIdsParam = searchParams.get('questionIds') || '';
 
   const initialPrefs = useMemo(() => loadLocalPracticePrefs(), []);
 
-  const [questions, setQuestions] = useState<QuestionItem[]>([]);
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [canEditBank, setCanEditBank] = useState(false);
+  const [groupByType, setGroupByType] = useState<boolean>(
+    () =>
+      searchParams.get('groupByType') !== 'false' &&
+      initialPrefs.groupByType !== false
+  );
+  const initialSessionCacheKey = `practice:${bankId}:${mode}:${
+    searchParams.get('sortBy') || 'default'
+  }:${searchParams.get('groupByType') !== 'false' && initialPrefs.groupByType !== false ? '1' : '0'}:${chapterId}:${type}:${difficultyTier}:${minStar}:${questionIdsParam}:${
+    mode === 'unmastered' ? '1' : '0'
+  }:${mode === 'unanswered' || searchParams.get('onlyUnanswered') === '1' ? '1' : '0'}`;
+  const initialSessionCache = readViewCache<{
+    questions: QuestionItem[];
+    lastProgressIndex: number;
+    nextUnansweredIndex?: number;
+    canEditBank?: boolean;
+  }>(user?.id, initialSessionCacheKey);
+
+  const [questions, setQuestions] = useState<QuestionItem[]>(
+    () => initialSessionCache?.questions ?? []
+  );
+  const [currentIndex, setCurrentIndex] = useState(() => {
+    if (!initialSessionCache?.questions?.length) return 0;
+    const len = initialSessionCache.questions.length;
+    const lp = initialSessionCache.lastProgressIndex;
+    return lp >= 0 && lp < len ? lp : 0;
+  });
+  const [loading, setLoading] = useState(() => !initialSessionCache);
+  const [canEditBank, setCanEditBank] = useState(() => Boolean(initialSessionCache?.canEditBank));
 
   const [reciteMode, setReciteMode] = useState(searchParams.get('recite') === '1');
   const [shuffleQuestions, setShuffleQuestions] = useState(
@@ -135,6 +169,7 @@ export const PracticePage: React.FC = () => {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showCompletionModal, setShowCompletionModal] = useState(false);
   const [resettingProgress, setResettingProgress] = useState(false);
+  const [noteTriggerSeq, setNoteTriggerSeq] = useState(0);
   const [completionSnapshot, setCompletionSnapshot] = useState<{
     done: number;
     correct: number;
@@ -162,10 +197,13 @@ export const PracticePage: React.FC = () => {
   const pendingCommitRef = useRef<{ targetIndex: number } | null>(null);
   const settingsSyncTimerRef = useRef<number | null>(null);
   const progressSyncTimerRef = useRef<number | null>(null);
+  const practiceRootRef = useRef<HTMLDivElement | null>(null);
   const swipeStageRef = useRef<HTMLDivElement | null>(null);
+  const trackInnerRef = useRef<HTMLDivElement | null>(null);
   const touchStateRef = useRef<{
     x: number;
     y: number;
+    lastX: number;
     startTime: number;
     lock: 'pending' | 'horizontal' | 'vertical';
   } | null>(null);
@@ -227,8 +265,9 @@ export const PracticePage: React.FC = () => {
       autoNextDelayMs,
       switchAnimationMs,
       defaultShuffleQuestions: defaultShufflePref,
+      groupByType,
     });
-  }, [fontSize, eyeCare, autoNext, autoNextDelayMs, switchAnimationMs, defaultShufflePref]);
+  }, [fontSize, eyeCare, autoNext, autoNextDelayMs, switchAnimationMs, defaultShufflePref, groupByType]);
 
   useEffect(() => {
     return () => {
@@ -334,15 +373,35 @@ export const PracticePage: React.FC = () => {
     setTrackAnimate(false);
     setTrackOffsetX(0);
     setOverrideAdjacent(null);
-    setLoading(true);
+
+    const cacheKey = `practice:${bankId}:${mode}:${sortBy}:${groupByType ? '1' : '0'}:${chapterId}:${type}:${difficultyTier}:${minStar}:${questionIdsParam}:${excludeMastered ? '1' : '0'}:${onlyUnanswered ? '1' : '0'}`;
+    const cached = readViewCache<{
+      questions: QuestionItem[];
+      lastProgressIndex: number;
+      nextUnansweredIndex?: number;
+      canEditBank?: boolean;
+    }>(user?.id, cacheKey);
+
+    if (cached) {
+      setQuestions(cached.questions);
+      if (typeof cached.canEditBank === 'boolean') {
+        setCanEditBank(cached.canEditBank);
+      }
+      setLoading(false);
+    } else if (questions.length === 0) {
+      setLoading(true);
+    }
+
     try {
       const qs = new URLSearchParams({ bankId, mode });
       if (sortBy !== 'default') qs.set('sortBy', sortBy);
+      qs.set('groupByType', groupByType ? 'true' : 'false');
       if (shuffleQuestions) qs.set('shuffleQuestions', 'true');
       if (chapterId) qs.set('chapterId', chapterId);
       if (type) qs.set('type', type);
       if (difficultyTier) qs.set('difficultyTier', difficultyTier);
       if (minStar) qs.set('minStar', minStar);
+      if (questionIdsParam) qs.set('questionIds', questionIdsParam);
       if (excludeMastered) qs.set('excludeMastered', 'true');
       if (onlyUnanswered) qs.set('onlyUnanswered', 'true');
 
@@ -368,10 +427,19 @@ export const PracticePage: React.FC = () => {
       setCurrentIndex(startIdx);
       setTransitionDir(null);
 
+      let nextCanEdit = canEditBank;
       if (bankId && bankId !== 'all') {
         const bankDetail = await apiFetch<{ bank: { canEdit: boolean } }>(`/api/banks/${bankId}`);
-        setCanEditBank(bankDetail.bank.canEdit);
+        nextCanEdit = bankDetail.bank.canEdit;
+        setCanEditBank(nextCanEdit);
       }
+
+      writeViewCache(user?.id, cacheKey, {
+        questions: res.questions,
+        lastProgressIndex: res.lastProgressIndex,
+        nextUnansweredIndex: res.nextUnansweredIndex,
+        canEditBank: nextCanEdit,
+      });
     } finally {
       setLoading(false);
     }
@@ -379,7 +447,7 @@ export const PracticePage: React.FC = () => {
 
   useEffect(() => {
     void loadSession();
-  }, [bankId, mode, sortBy, chapterId, type, difficultyTier, minStar, excludeMastered, onlyUnanswered]);
+  }, [bankId, mode, sortBy, chapterId, type, difficultyTier, minStar, questionIdsParam, excludeMastered, onlyUnanswered]);
 
   const canSyncBankProgress =
     !loading &&
@@ -390,6 +458,7 @@ export const PracticePage: React.FC = () => {
     !type &&
     !difficultyTier &&
     !minStar &&
+    !questionIdsParam &&
     !excludeMastered &&
     !onlyUnanswered;
 
@@ -590,13 +659,39 @@ export const PracticePage: React.FC = () => {
 
   const shuffleListPreservingAnswers = (
     list: QuestionItem[],
-    anchorQuestionId?: string
+    anchorQuestionId?: string,
+    respectTypeGroup = groupByType
   ): { next: QuestionItem[]; targetIdx: number } => {
-    const next = [...list];
-    for (let i = next.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [next[i], next[j]] = [next[j], next[i]];
+    const shuffleBucket = (arr: QuestionItem[]) => {
+      for (let i = arr.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+    };
+
+    let next: QuestionItem[];
+    if (respectTypeGroup) {
+      const buckets = new Map<QuestionType, QuestionItem[]>();
+      for (const t of TYPE_GROUP_ORDER) buckets.set(t, []);
+      const others: QuestionItem[] = [];
+      for (const item of list) {
+        const b = buckets.get(item.type);
+        if (b) b.push(item);
+        else others.push(item);
+      }
+      next = [];
+      for (const t of TYPE_GROUP_ORDER) {
+        const b = buckets.get(t)!;
+        shuffleBucket(b);
+        next.push(...b);
+      }
+      shuffleBucket(others);
+      next.push(...others);
+    } else {
+      next = [...list];
+      shuffleBucket(next);
     }
+
     const unansweredPositions: number[] = [];
     for (let i = 0; i < next.length; i += 1) {
       if (isQuestionUnanswered(next[i])) unansweredPositions.push(i);
@@ -604,7 +699,8 @@ export const PracticePage: React.FC = () => {
     if (
       unansweredPositions.length >= 2 &&
       anchorQuestionId &&
-      next[unansweredPositions[0]].id === anchorQuestionId
+      next[unansweredPositions[0]].id === anchorQuestionId &&
+      (!respectTypeGroup || next[unansweredPositions[0]].type === next[unansweredPositions[1]].type)
     ) {
       const a = unansweredPositions[0];
       const b = unansweredPositions[1];
@@ -623,7 +719,7 @@ export const PracticePage: React.FC = () => {
     clearSlideTimer();
     pendingCommitRef.current = null;
     const anchorId = list[currentIndexRef.current]?.id;
-    const { next, targetIdx } = shuffleListPreservingAnswers(list, anchorId);
+    const { next, targetIdx } = shuffleListPreservingAnswers(list, anchorId, groupByType);
     setQuestions(next);
     currentIndexRef.current = targetIdx;
     setCurrentIndex(targetIdx);
@@ -633,13 +729,26 @@ export const PracticePage: React.FC = () => {
     setTransitionDir(null);
   };
 
-  const restoreSequentialOrderInPlace = () => {
+  const restoreSequentialOrderInPlace = (respectTypeGroup = groupByType) => {
     if (questions.length === 0) return;
     clearAutoNextTimer();
     clearSlideTimer();
     pendingCommitRef.current = null;
     const activeId = questions[currentIndexRef.current]?.id;
-    const sorted = [...questions].sort((a, b) => a.sortOrder - b.sortOrder);
+    const sorted = [...questions].sort((a, b) => {
+      if (respectTypeGroup) {
+        const typeDiff = getQuestionTypeRank(a.type) - getQuestionTypeRank(b.type);
+        if (typeDiff !== 0) return typeDiff;
+      }
+      if (sortBy === 'difficulty_asc') {
+        const diff = a.difficulty - b.difficulty;
+        if (diff !== 0) return diff;
+      } else if (sortBy === 'difficulty_desc') {
+        const diff = b.difficulty - a.difficulty;
+        if (diff !== 0) return diff;
+      }
+      return a.sortOrder - b.sortOrder;
+    });
     const nextIdx = activeId ? Math.max(0, sorted.findIndex((q) => q.id === activeId)) : 0;
     setQuestions(sorted);
     currentIndexRef.current = nextIdx;
@@ -648,6 +757,25 @@ export const PracticePage: React.FC = () => {
     setTrackOffsetX(0);
     setOverrideAdjacent(null);
     setTransitionDir(null);
+  };
+
+  const toggleGroupByTypeInPlace = () => {
+    const nextGrouped = !groupByType;
+    setGroupByType(nextGrouped);
+    if (questions.length === 0) return;
+    if (shuffleQuestions) {
+      const anchorId = questions[currentIndexRef.current]?.id;
+      const { next, targetIdx } = shuffleListPreservingAnswers(questions, anchorId, nextGrouped);
+      setQuestions(next);
+      currentIndexRef.current = targetIdx;
+      setCurrentIndex(targetIdx);
+      setTrackAnimate(false);
+      setTrackOffsetX(0);
+      setOverrideAdjacent(null);
+      setTransitionDir(null);
+    } else {
+      restoreSequentialOrderInPlace(nextGrouped);
+    }
   };
 
   const resetLocalRoundState = (reshuffle = false) => {
@@ -807,11 +935,61 @@ export const PracticePage: React.FC = () => {
 
   const shouldIgnoreSwipeTarget = (target: EventTarget | null): boolean => {
     if (!(target instanceof HTMLElement)) return false;
-    return Boolean(target.closest('input, textarea, select, [data-no-swipe], pre'));
+    if (target.closest('input, textarea, select, [data-no-swipe]')) return true;
+    const preEl = target.closest('pre');
+    if (preEl && preEl.scrollWidth > preEl.clientWidth + 2) return true;
+    return false;
   };
 
+  useEffect(() => {
+    const el = practiceRootRef.current;
+    if (!el) return;
+    const onNativeTouchMove = (e: TouchEvent) => {
+      const state = touchStateRef.current;
+      if (!state || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - state.x;
+      const dy = t.clientY - state.y;
+
+      if (state.lock === 'pending') {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (Math.abs(dx) >= Math.abs(dy) * 0.9) {
+          state.lock = 'horizontal';
+        } else {
+          state.lock = 'vertical';
+          return;
+        }
+      }
+
+      if (state.lock === 'horizontal') {
+        if (e.cancelable) e.preventDefault();
+        state.lastX = t.clientX;
+        const atStart = currentIndexRef.current === 0 && dx > 0;
+        const atEnd = currentIndexRef.current >= questions.length - 1 && dx < 0;
+        const nextOffset = atStart || atEnd ? dx * 0.24 : dx;
+        const inner = trackInnerRef.current;
+        if (inner) {
+          inner.style.transition = 'none';
+          inner.style.willChange = 'transform';
+          inner.style.transform = `translate3d(${nextOffset}px, 0, 0)`;
+        }
+      }
+    };
+    el.addEventListener('touchmove', onNativeTouchMove, { passive: false });
+    return () => {
+      el.removeEventListener('touchmove', onNativeTouchMove);
+    };
+  }, [loading, questions.length]);
+
   const handleTouchStart = (e: React.TouchEvent) => {
-    if (questions.length <= 1 || e.touches.length !== 1 || shouldIgnoreSwipeTarget(e.target)) {
+    if (
+      showSheetModal ||
+      showSettingsModal ||
+      showCompletionModal ||
+      questions.length <= 1 ||
+      e.touches.length !== 1 ||
+      shouldIgnoreSwipeTarget(e.target)
+    ) {
       touchStateRef.current = null;
       return;
     }
@@ -823,34 +1001,10 @@ export const PracticePage: React.FC = () => {
     touchStateRef.current = {
       x: t.clientX,
       y: t.clientY,
+      lastX: t.clientX,
       startTime: performance.now(),
       lock: 'pending',
     };
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    const state = touchStateRef.current;
-    if (!state || e.touches.length !== 1) return;
-    const t = e.touches[0];
-    const dx = t.clientX - state.x;
-    const dy = t.clientY - state.y;
-
-    if (state.lock === 'pending') {
-      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
-      if (Math.abs(dx) > Math.abs(dy) * 1.15) {
-        state.lock = 'horizontal';
-        setIsDragging(true);
-        setTrackAnimate(false);
-      } else {
-        state.lock = 'vertical';
-        return;
-      }
-    }
-
-    if (state.lock !== 'horizontal') return;
-    const atStart = currentIndexRef.current === 0 && dx > 0;
-    const atEnd = currentIndexRef.current >= questions.length - 1 && dx < 0;
-    setTrackOffsetX(atStart || atEnd ? dx * 0.24 : dx);
   };
 
   const finishTouch = (e: React.TouchEvent, cancelled: boolean) => {
@@ -858,21 +1012,22 @@ export const PracticePage: React.FC = () => {
     touchStateRef.current = null;
     setIsDragging(false);
 
-    if (!state || state.lock !== 'horizontal' || cancelled || questions.length <= 1) {
-      if (trackOffsetX !== 0) {
-        setTrackAnimate(true);
-        setTrackOffsetX(0);
+    if (!state || state.lock !== 'horizontal' || questions.length <= 1) {
+      const inner = trackInnerRef.current;
+      if (inner && state?.lock === 'horizontal') {
+        inner.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+        inner.style.transform = 'translate3d(0, 0, 0)';
       }
       return;
     }
 
-    const endX = e.changedTouches[0]?.clientX ?? state.x;
+    const endX = e.changedTouches[0]?.clientX ?? state.lastX;
     const dx = endX - state.x;
     const dt = Math.max(16, performance.now() - state.startTime);
     const vx = dx / dt;
     const stageWidth = swipeStageRef.current?.clientWidth || window.innerWidth || 375;
-    const hitDistance = Math.abs(dx) > Math.min(80, stageWidth * 0.22);
-    const hitVelocity = Math.abs(vx) > 0.45 && Math.abs(dx) > 28;
+    const hitDistance = Math.abs(dx) > Math.min(56, stageWidth * 0.16);
+    const hitVelocity = !cancelled && Math.abs(vx) > 0.3 && Math.abs(dx) > 20;
 
     if ((hitDistance || hitVelocity) && dx < 0 && currentIndexRef.current < questions.length - 1) {
       navigateToQuestion(currentIndexRef.current + 1, 'next');
@@ -884,6 +1039,11 @@ export const PracticePage: React.FC = () => {
     }
 
     // 未达到切换阈值：平滑回弹归位
+    const inner = trackInnerRef.current;
+    if (inner) {
+      inner.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+      inner.style.transform = 'translate3d(0, 0, 0)';
+    }
     setTrackAnimate(true);
     setTrackOffsetX(0);
     clearSlideTimer();
@@ -926,14 +1086,6 @@ export const PracticePage: React.FC = () => {
     </div>
   );
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-[#F5F6F9] py-20 text-center text-sm text-[#606266]">
-        正在加载题目队列...
-      </div>
-    );
-  }
-
   const prevSlotIndex =
     overrideAdjacent?.dir === 'prev'
       ? overrideAdjacent.index
@@ -951,12 +1103,88 @@ export const PracticePage: React.FC = () => {
   const slideTransitionMs = isDragging ? 0 : switchAnimationMs > 0 ? switchAnimationMs : 220;
 
   return (
-    <div className={`min-h-[100dvh] pb-24 lg:pb-12 transition-colors ${eyeCare ? 'bg-[#EDF3E4]' : 'bg-[#F7F8FA]'}`}>
-      {/* 顶部沉浸式学习控制栏（双行清晰分区，手机端保持单行精简，完整调节项收纳至刷题设置抽屉） */}
-      <header className="sticky top-0 z-20 border-b border-[#E4E7ED] bg-white/95 backdrop-blur-md">
+    <div
+      ref={practiceRootRef}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={(e) => finishTouch(e, false)}
+      onTouchCancel={(e) => finishTouch(e, true)}
+      className={`ksb-swipe-stage w-full max-w-full min-h-[100dvh] overflow-x-clip pb-24 lg:pb-12 transition-colors ${eyeCare ? 'bg-[#EDF3E4]' : 'bg-[#F7F8FA]'}`}
+    >
+      {/* 顶部沉浸式学习控制栏（手机端复刻经典原生精简顶栏 + 横向胶囊条，桌面端保留完整双行控制） */}
+      <header
+        data-no-swipe="true"
+        className="sticky top-0 z-20 border-b border-[#E4E7ED] bg-white/95 backdrop-blur-md max-md:border-none max-md:bg-[#F2F2F7]/92 dark:max-md:bg-black/90"
+      >
         <div className="mx-auto max-w-[1200px] px-3 py-2 sm:px-6 sm:py-2.5">
-          {/* 第一行：导航标题、当前题号与高频主操作 */}
-          <div className="flex items-center justify-between gap-2">
+          {/* 移动端经典原生单行顶栏 */}
+          <div className="flex items-center justify-between gap-2 md:hidden">
+            <div className="flex min-w-0 items-center gap-2">
+              <Link
+                to={bankId === 'all' ? '/mistakes' : `/banks/${bankId}`}
+                aria-label="返回"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-[#1C1C1E] transition active:scale-95 dark:bg-[#1C1C1E] dark:text-white"
+              >
+                <ArrowLeft className="h-[18px] w-[18px]" />
+              </Link>
+              <span className="truncate text-[17px] font-bold text-[#1C1C1E] dark:text-white">
+                {reciteMode ? '背题模式' : '在线刷题'}
+              </span>
+              {questions.length > 0 && (
+                <KsbMobilePill tone={reciteMode ? 'success' : 'brand'} className="tabular-nums">
+                  {currentQuestion ? `${getQuestionDisplayTypeLabel(currentQuestion)} · ` : ''}
+                  {currentIndex + 1}/{questions.length}
+                </KsbMobilePill>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setReciteMode((v) => !v)}
+                aria-label={reciteMode ? '切换至刷题模式' : '切换至背题模式'}
+                className={`inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-2.5 text-[12px] font-semibold transition active:scale-95 ${
+                  reciteMode
+                    ? 'bg-emerald-500 text-white shadow-sm'
+                    : 'bg-white text-[#1C1C1E] dark:bg-[#1C1C1E] dark:text-white'
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                <span>{reciteMode ? '背题中' : '背题'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={resettingProgress || questions.length === 0}
+                onClick={() => void handleOneClickReset()}
+                aria-label="一键重置进度"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#1C1C1E] transition active:scale-95 disabled:opacity-40 dark:bg-[#1C1C1E] dark:text-white"
+              >
+                <RotateCcw className={`h-4 w-4 ${resettingProgress ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={toggleDark}
+                aria-label={isDark ? '切换至浅色模式' : '切换至深色模式'}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white transition active:scale-95 dark:bg-[#1C1C1E]"
+              >
+                {isDark ? (
+                  <Sun className="h-4 w-4 text-[#FF9F0A]" />
+                ) : (
+                  <Moon className="h-4 w-4 text-[#1C1C1E]" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(true)}
+                aria-label="刷题设置"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#007AFF] transition active:scale-95 dark:bg-[#1C1C1E] dark:text-[#0A84FF]"
+              >
+                <SlidersHorizontal className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* 桌面端第一行：导航标题、当前题号与高频主操作 */}
+          <div className="hidden items-center justify-between gap-2 md:flex">
             <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
               <Link
                 to={bankId === 'all' ? '/mistakes' : `/banks/${bankId}`}
@@ -966,8 +1194,7 @@ export const PracticePage: React.FC = () => {
                 返回
               </Link>
               <span className="truncate text-sm font-bold text-[#303133]">
-                <span className="sm:hidden">{reciteMode ? '背题' : '刷题'}</span>
-                <span className="hidden sm:inline">{reciteMode ? '背题模式（答案直显）' : '在线刷题模式'}</span>
+                {reciteMode ? '背题模式（答案直显）' : '在线刷题模式'}
               </span>
               <Badge tone={reciteMode ? 'success' : 'brand'} className="shrink-0 tabular-nums">
                 {questions.length > 0 ? `${currentIndex + 1} / ${questions.length}` : '0 题'}
@@ -980,18 +1207,17 @@ export const PracticePage: React.FC = () => {
                 disabled={resettingProgress || questions.length === 0}
                 onClick={() => void handleOneClickReset()}
                 title="清空当前刷题进度并从第 1 题重新开始"
-                className="inline-flex items-center gap-1 rounded-md border border-[#DCDFE6] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#606266] transition hover:border-rose-400 hover:text-rose-600 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-xl border border-[#DCDFE6] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#606266] transition hover:border-rose-400 hover:text-rose-600 disabled:opacity-50"
               >
                 <RotateCcw className={`h-3.5 w-3.5 ${resettingProgress ? 'animate-spin' : ''}`} />
-                <span className="sm:hidden">重刷</span>
-                <span className="hidden sm:inline">{resettingProgress ? '清空中…' : '一键重刷'}</span>
+                <span>{resettingProgress ? '清空中…' : '一键重刷'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setReciteMode((v) => !v)}
                 title="快捷键 M"
-                className={`hidden items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition sm:inline-flex ${
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
                   reciteMode
                     ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
                     : 'border-[#DCDFE6] bg-white text-[#303133] hover:border-brand-400 hover:text-brand-600'
@@ -1001,32 +1227,140 @@ export const PracticePage: React.FC = () => {
                 {reciteMode ? '背题中' : '切背题'}
               </button>
 
-              {/* 黑夜 / 日间模式切换 */}
               <button
                 type="button"
                 onClick={toggleDark}
                 title={isDark ? '切换至浅色模式' : '切换至黑夜模式'}
-                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
                   isDark
                     ? 'border-amber-400/50 bg-amber-50 text-amber-600'
                     : 'border-[#DCDFE6] bg-white text-[#606266] hover:border-brand-400 hover:text-brand-600'
                 }`}
               >
                 {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-                <span className="hidden sm:inline">{isDark ? '浅色' : '黑夜'}</span>
+                <span>{isDark ? '浅色' : '黑夜'}</span>
               </button>
 
-              {/* 刷题与切题速度设置入口（全端可见） */}
               <button
                 type="button"
                 onClick={() => setShowSettingsModal(true)}
-                className="inline-flex items-center gap-1 rounded-md border border-[#DCDFE6] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#303133] transition hover:border-brand-400 hover:text-brand-600"
+                className="inline-flex items-center gap-1 rounded-xl border border-[#DCDFE6] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#303133] transition hover:border-brand-400 hover:text-brand-600"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5 text-brand-600" />
-                <span className="sm:hidden">设置</span>
-                <span className="hidden sm:inline">刷题设置</span>
+                <span>刷题设置</span>
               </button>
             </div>
+          </div>
+
+          {/* 移动端快捷胶囊控制条：复刻原生 FilterChip 横向胶囊栏 */}
+          <div className="no-scrollbar mt-2 flex flex-nowrap items-center gap-2 overflow-x-auto pt-1 md:hidden">
+            <button
+              type="button"
+              onClick={toggleGroupByTypeInPlace}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                groupByType
+                  ? 'bg-[#EAF3FF] font-semibold text-[#0062CC] dark:bg-[#0A2540] dark:text-[#64B5FF]'
+                  : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+              }`}
+            >
+              按题型分类
+            </button>
+            <button
+              type="button"
+              onClick={() => setReciteMode((v) => !v)}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                reciteMode
+                  ? 'bg-[#EAF9EE] font-semibold text-[#34C759] dark:bg-[#0D2E18] dark:text-[#30D158]'
+                  : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              {reciteMode ? '背题中' : '背题'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!shuffleQuestions) {
+                  setShuffleQuestions(true);
+                }
+                reshuffleQuestionsInPlace();
+              }}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                shuffleQuestions
+                  ? 'bg-[#EFEEFC] font-semibold text-[#5856D6] dark:bg-[#1E1D44] dark:text-[#5E5CE6]'
+                  : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+              }`}
+            >
+              <Shuffle className="h-3.5 w-3.5" />
+              {shuffleQuestions ? '重新洗牌' : '乱序出题'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShuffleOptions((v) => !v)}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                shuffleOptions
+                  ? 'bg-[#EAF3FF] font-semibold text-[#0062CC] dark:bg-[#0A2540] dark:text-[#64B5FF]'
+                  : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+              }`}
+            >
+              选项乱序
+            </button>
+            <button
+              type="button"
+              onClick={() => setExcludeMastered((v) => !v)}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                excludeMastered
+                  ? 'bg-[#EAF3FF] font-semibold text-[#0062CC] dark:bg-[#0A2540] dark:text-[#64B5FF]'
+                  : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+              }`}
+            >
+              <Scissors className="h-3.5 w-3.5" />
+              未斩题
+            </button>
+            <button
+              type="button"
+              onClick={() => setOnlyUnanswered((v) => !v)}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                onlyUnanswered
+                  ? 'bg-[#EAF3FF] font-semibold text-[#0062CC] dark:bg-[#0A2540] dark:text-[#64B5FF]'
+                  : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+              }`}
+            >
+              仅未做
+            </button>
+            {isResumableMode &&
+              (
+                [
+                  ['default', '默认序'],
+                  ['difficulty_asc', '由易到难'],
+                  ['difficulty_desc', '由难到易'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setSortBy(key)}
+                  className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                    sortBy === key
+                      ? 'bg-[#EAF3FF] font-semibold text-[#0062CC] dark:bg-[#0A2540] dark:text-[#64B5FF]'
+                      : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            <button
+              type="button"
+              onClick={() => setEyeCare((v) => !v)}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition ${
+                eyeCare
+                  ? 'bg-[#EAF9EE] font-semibold text-[#34C759] dark:bg-[#0D2E18] dark:text-[#30D158]'
+                  : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              护眼
+            </button>
           </div>
 
           {/* 第二行（桌面/平板）：出题策略、筛选开关与阅读显示调节 */}
@@ -1057,6 +1391,19 @@ export const PracticePage: React.FC = () => {
                   ))}
                 </div>
               )}
+
+              <button
+                type="button"
+                onClick={toggleGroupByTypeInPlace}
+                title="按单选题 → 多选题 → 判断题 → 填空题 → 简答题归类排序"
+                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
+                  groupByType
+                    ? 'border-brand-500 bg-brand-50 text-brand-700'
+                    : 'border-[#DCDFE6] bg-white text-[#606266] hover:border-brand-400 hover:text-brand-600'
+                }`}
+              >
+                按题型分类
+              </button>
 
               <button
                 type="button"
@@ -1137,6 +1484,18 @@ export const PracticePage: React.FC = () => {
               {/* 护眼底色开关 */}
               <button
                 type="button"
+                onClick={toggleGroupByTypeInPlace}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                  groupByType
+                    ? 'border-brand-500 bg-brand-50 text-brand-700'
+                    : 'border-[#DCDFE6] bg-white text-[#606266]'
+                }`}
+              >
+                按题型分类 {groupByType ? '开' : '关'}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setEyeCare((v) => !v)}
                 className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
                   eyeCare
@@ -1173,7 +1532,16 @@ export const PracticePage: React.FC = () => {
         </div>
       </header>
 
-      {questions.length === 0 ? (
+      {loading && questions.length === 0 ? (
+        <div className="mx-auto mt-4 grid max-w-[1200px] grid-cols-1 gap-5 px-3 sm:mt-5 sm:px-6 lg:grid-cols-4">
+          <div className="lg:col-span-3">
+            <KsbMobileSkeletonCard heightClass="h-[440px]" />
+          </div>
+          <div className="hidden lg:block">
+            <div className="h-[360px] w-full animate-pulse rounded-lg bg-white dark:bg-[#111622]" />
+          </div>
+        </div>
+      ) : questions.length === 0 ? (
         <div className="mx-auto mt-16 max-w-md rounded-lg border border-dashed border-[#DCDFE6] bg-white p-8 text-center shadow-card">
           <p className="text-sm font-medium text-[#606266]">当前筛选模式下没有可练习的题目</p>
           <Link
@@ -1184,19 +1552,17 @@ export const PracticePage: React.FC = () => {
           </Link>
         </div>
       ) : (
-        <div className="mx-auto mt-4 grid max-w-[1200px] grid-cols-1 gap-5 px-3 sm:mt-5 sm:px-6 lg:grid-cols-4">
+        <div className="mx-auto mt-4 grid w-full max-w-[1200px] grid-cols-1 gap-5 px-3 sm:mt-5 sm:px-6 lg:grid-cols-4">
           {/* 左侧/主作答区（三卡接力滑屏：上一题 / 当前题 / 下一题无缝跟手切换） */}
-          <div className="space-y-4 lg:col-span-3">
-            <div className="-mx-1 overflow-hidden px-1 py-0.5">
+          <div className="min-w-0 space-y-4 lg:col-span-3">
+            <div className="overflow-hidden py-0.5">
               <div
                 ref={swipeStageRef}
-                className="ksb-swipe-stage relative"
-                onTouchStart={handleTouchStart}
-                onTouchMove={handleTouchMove}
-                onTouchEnd={(e) => finishTouch(e, false)}
-                onTouchCancel={(e) => finishTouch(e, true)}
+                className="relative w-full min-w-0"
               >
                 <div
+                  ref={trackInnerRef}
+                  className="w-full min-w-0"
                   onTransitionEnd={(e) => {
                     if (e.target !== e.currentTarget || e.propertyName !== 'transform') return;
                     if (pendingCommitRef.current) {
@@ -1245,6 +1611,7 @@ export const PracticePage: React.FC = () => {
                     canSaveAiToQuestion={canEditBank}
                     fontSize={fontSize}
                     eyeCare={eyeCare}
+                    noteToggleSignal={noteTriggerSeq}
                     onSubmitAnswer={handleSubmitAnswer}
                     onToggleMaster={() => handleToggle('master')}
                     onToggleFavorite={() => handleToggle('favorite')}
@@ -1349,50 +1716,94 @@ export const PracticePage: React.FC = () => {
         </div>
       )}
 
-      {/* 移动端底部常驻精简切题栏（配合左右滑动手势） */}
-      {questions.length > 0 && (
-        <div className="pb-safe fixed inset-x-0 bottom-0 z-30 flex items-center justify-between gap-2 border-t border-[#E4E7ED] bg-white/95 px-3 py-2 backdrop-blur-md lg:hidden">
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={currentIndex === 0}
-            onClick={() => navigateBy(-1)}
-            icon={<ArrowLeft className="h-3.5 w-3.5" />}
-          >
-            上一题
-          </Button>
-
-          <button
-            type="button"
-            onClick={() => setShowSheetModal(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#DCDFE6] bg-[#FAFAFC] px-3 text-xs font-semibold text-[#303133] tabular-nums"
-          >
-            <Grid className="h-3.5 w-3.5 text-brand-600" />
-            {currentIndex + 1}/{questions.length}
-          </button>
-
-          <Button
-            variant={reciteMode ? 'success' : 'secondary'}
-            size="sm"
-            onClick={() => setReciteMode((v) => !v)}
-          >
-            {reciteMode ? '背题中' : '背题'}
-          </Button>
-
-          {currentIndex >= questions.length - 1 ? (
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => openCompletionAndClearProgress(questions)}
+      {/* 移动端经典原生底部工具栏（上一题 / 收藏·斩题·笔记 / 答题卡 / 下一题） */}
+      {questions.length > 0 && currentQuestion && (
+        <div
+          data-no-swipe="true"
+          className="pb-safe fixed inset-x-0 bottom-0 z-30 rounded-t-[18px] border-t border-[#E5E5EA] bg-white/95 backdrop-blur-xl dark:border-[#2C2C2E] dark:bg-[#1C1C1E]/95 lg:hidden"
+        >
+          <div className="flex items-center justify-between px-3 py-2">
+            <button
+              type="button"
+              disabled={currentIndex === 0}
+              onClick={() => navigateBy(-1)}
+              aria-label="上一题"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#1C1C1E] transition active:bg-[#F2F2F7] disabled:opacity-30 dark:text-white dark:active:bg-[#2C2C2E]"
             >
-              完成本轮
-            </Button>
-          ) : (
-            <Button variant="primary" size="sm" onClick={() => navigateBy(1)}>
-              下一题
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          )}
+              <ArrowLeft className="h-5 w-5" />
+            </button>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => void handleToggle('favorite')}
+                aria-label="收藏"
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition active:bg-[#F2F2F7] dark:active:bg-[#2C2C2E] ${
+                  currentQuestion.record?.isFavorited
+                    ? 'text-[#FF9500] dark:text-[#FF9F0A]'
+                    : 'text-[#636366] dark:text-[#AEAEB2]'
+                }`}
+              >
+                <Bookmark
+                  className={`h-5 w-5 ${currentQuestion.record?.isFavorited ? 'fill-current' : ''}`}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleToggle('master')}
+                aria-label="斩题"
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition active:bg-[#F2F2F7] dark:active:bg-[#2C2C2E] ${
+                  currentQuestion.record?.isMastered
+                    ? 'text-[#34C759] dark:text-[#30D158]'
+                    : 'text-[#636366] dark:text-[#AEAEB2]'
+                }`}
+              >
+                <Scissors className="h-5 w-5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setNoteTriggerSeq((s) => s + 1)}
+                aria-label="笔记"
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition active:bg-[#F2F2F7] dark:active:bg-[#2C2C2E] ${
+                  currentQuestion.record?.note
+                    ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                    : 'text-[#636366] dark:text-[#AEAEB2]'
+                }`}
+              >
+                <StickyNote className="h-5 w-5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowSheetModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-[10px] border border-[#CCE3FF] bg-[#EAF3FF] px-3 py-1.5 text-[12px] font-bold text-[#0062CC] tabular-nums active:opacity-80 dark:border-[#1B3B5F] dark:bg-[#0A2540] dark:text-[#64B5FF]"
+            >
+              <Grid className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+              {currentIndex + 1}/{questions.length}
+            </button>
+
+            {currentIndex >= questions.length - 1 ? (
+              <button
+                type="button"
+                onClick={() => openCompletionAndClearProgress(questions)}
+                className="px-2.5 py-2 text-[13px] font-bold text-[#007AFF] active:opacity-75 dark:text-[#0A84FF]"
+              >
+                完成
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => navigateBy(1)}
+                aria-label="下一题"
+                className="flex h-10 w-10 items-center justify-center rounded-full text-[#1C1C1E] transition active:bg-[#F2F2F7] dark:text-white dark:active:bg-[#2C2C2E]"
+              >
+                <ArrowRight className="h-5 w-5" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1568,6 +1979,18 @@ export const PracticePage: React.FC = () => {
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <button
                 type="button"
+                onClick={toggleGroupByTypeInPlace}
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                  groupByType
+                    ? 'border-brand-500 bg-brand-50 text-brand-700'
+                    : 'border-[#DCDFE6] bg-white text-[#606266]'
+                }`}
+              >
+                按题型分类 {groupByType ? '开' : '关'}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setEyeCare((v) => !v)}
                 className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
                   eyeCare
@@ -1667,54 +2090,46 @@ export const PracticePage: React.FC = () => {
         </div>
       </Modal>
 
-      {/* 移动端答题卡抽屉 */}
-      {showSheetModal && (
-        <div className="fixed inset-0 z-50 flex items-end bg-slate-900/50 lg:hidden">
-          <div className="max-h-[78vh] w-full overflow-y-auto rounded-t-2xl bg-white p-5">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-[#303133]">答题卡</span>
-                <span className="rounded-[4px] bg-brand-50 px-2 py-0.5 text-xs font-semibold text-brand-700 tabular-nums">
-                  {currentIndex + 1} / {questions.length}
-                </span>
-                {firstUnansweredIndex >= 0 && (
-                  <button
-                    type="button"
-                    onClick={() => jumpToFirstUnanswered(() => setShowSheetModal(false))}
-                    className="rounded-[4px] border border-brand-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-brand-600 transition hover:bg-brand-50"
-                  >
-                    跳至未做 #{firstUnansweredIndex + 1}
-                  </button>
-                )}
-              </div>
+      {/* 移动端答题卡二级视图 */}
+      <Modal
+        open={showSheetModal}
+        onClose={() => setShowSheetModal(false)}
+        title={`答题卡 (${currentIndex + 1}/${questions.length})`}
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="rounded-md bg-brand-50 px-2.5 py-1 text-xs font-semibold text-brand-700 tabular-nums">
+              当前第 {currentIndex + 1} / {questions.length} 题
+            </span>
+            {firstUnansweredIndex >= 0 && (
               <button
                 type="button"
-                onClick={() => setShowSheetModal(false)}
-                className="rounded-md p-1 text-[#606266] hover:bg-[#F5F7FA]"
+                onClick={() => jumpToFirstUnanswered(() => setShowSheetModal(false))}
+                className="rounded-lg border border-brand-200 bg-brand-50/70 px-3 py-1 text-xs font-semibold text-brand-600 transition hover:bg-brand-100"
               >
-                <X className="h-5 w-5" />
+                跳至未做 #{firstUnansweredIndex + 1}
               </button>
-            </div>
+            )}
+          </div>
 
-            {renderGroupedAnswerGrid(() => setShowSheetModal(false), 'grid-cols-6')}
+          {renderGroupedAnswerGrid(() => setShowSheetModal(false), 'grid-cols-6')}
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#F0F2F5] pt-3 text-xs text-[#606266]">
-              <span className="inline-flex items-center gap-1">
-                <i className="h-2.5 w-2.5 rounded-[2px] bg-brand-600" /> 当前
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <i className="h-2.5 w-2.5 rounded-[2px] border border-emerald-400 bg-emerald-100" /> 对 {sheetStats.correct}
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <i className="h-2.5 w-2.5 rounded-[2px] border border-rose-400 bg-rose-100" /> 错 {sheetStats.wrong}
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <i className="h-2.5 w-2.5 rounded-[2px] border border-[#DCDFE6] bg-[#FAFAFC]" /> 未做 {sheetStats.todo}
-              </span>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#F0F2F5] pt-3 text-xs text-[#606266]">
+            <span className="inline-flex items-center gap-1">
+              <i className="h-2.5 w-2.5 rounded-[2px] bg-brand-600" /> 当前
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <i className="h-2.5 w-2.5 rounded-[2px] border border-emerald-400 bg-emerald-100" /> 对 {sheetStats.correct}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <i className="h-2.5 w-2.5 rounded-[2px] border border-rose-400 bg-rose-100" /> 错 {sheetStats.wrong}
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <i className="h-2.5 w-2.5 rounded-[2px] border border-[#DCDFE6] bg-[#FAFAFC]" /> 未做 {sheetStats.todo}
+            </span>
           </div>
         </div>
-      )}
+      </Modal>
 
       {/* 本轮完成鼓励弹窗 & 重复答题入口 */}
       <Modal

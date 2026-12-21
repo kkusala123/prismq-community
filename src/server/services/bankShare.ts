@@ -507,6 +507,7 @@ export async function countSharedBankUpdates(db: DbExecutor, userId: string): Pr
      JOIN question_banks b ON b.id = bs.bank_id
      WHERE bs.user_id = $1
        AND b.owner_id <> $1
+       AND (b.visibility = 'public' OR bs.via <> 'subscribe')
        AND COALESCE(b.content_version, 1) > COALESCE(bs.last_seen_version, 1)`,
     [userId]
   );
@@ -547,6 +548,7 @@ export async function listSharedBankUpdates(
      JOIN users u ON u.id = b.owner_id
      WHERE bs.user_id = $1
        AND b.owner_id <> $1
+       AND (b.visibility = 'public' OR bs.via <> 'subscribe')
        AND COALESCE(b.content_version, 1) > COALESCE(bs.last_seen_version, 1)
      ORDER BY COALESCE(b.last_content_updated_at, b.updated_at) DESC`,
     [userId]

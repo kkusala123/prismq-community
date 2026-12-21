@@ -5,7 +5,11 @@ import multer from 'multer';
 import { getAppConfig } from './config.js';
 import type { DbClient } from './db/client.js';
 import {
+  createAntiCrawlerMiddleware,
   createCorsMiddleware,
+  createPayloadEncryptionMiddleware,
+  createRateLimiter,
+  createScannerGuardMiddleware,
   securityHeadersMiddleware,
 } from './middleware/security.js';
 import { createAuthRouter } from './routes/auth.js';
@@ -17,6 +21,9 @@ import { createAiRouter } from './routes/ai.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createAppUpdateRouter } from './routes/appUpdate.js';
 import { createShareApiRouter, createShareLandingRouter } from './routes/share.js';
+import { createOjRouter } from './routes/oj.js';
+import { createMediaRouter } from './routes/media.js';
+import { getNativeCoreStatus } from './services/nativeAccel.js';
 
 export function createApp(db: DbClient): express.Express {
   const app = express();
@@ -26,6 +33,38 @@ export function createApp(db: DbClient): express.Express {
   app.set('trust proxy', cfg.trustProxy);
   app.use(securityHeadersMiddleware);
   app.use(createCorsMiddleware(cfg));
+  app.use(createScannerGuardMiddleware(db));
+  app.use('/api', createAntiCrawlerMiddleware(db));
+  app.use(
+    '/api/share',
+    createRateLimiter({
+      windowMs: 60 * 1000,
+      max: 45,
+      keyPrefix: 'api:share:antiscrape',
+      message: '分享链接访问过于频繁，请稍后再试',
+      skip: () => cfg.nodeEnv === 'test',
+    })
+  );
+  app.use(
+    '/api/banks',
+    createRateLimiter({
+      windowMs: 60 * 1000,
+      max: 150,
+      keyPrefix: 'api:banks:antiscrape',
+      message: '题库接口访问过于频繁，请稍后再试',
+      skip: () => cfg.nodeEnv === 'test',
+    })
+  );
+  app.use(
+    '/api',
+    createRateLimiter({
+      windowMs: 60 * 1000,
+      max: 600,
+      keyPrefix: 'api:global',
+      message: '请求过于频繁，请稍后再试',
+      skip: (req) => req.path === '/health' || req.path.endsWith('/events'),
+    })
+  );
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true }));
 
@@ -36,6 +75,7 @@ export function createApp(db: DbClient): express.Express {
         status: 'ok',
         dbEngine: db.engine,
         timestamp: new Date().toISOString(),
+        nativeAccel: getNativeCoreStatus(),
       });
     } catch (err) {
       res.status(500).json({
@@ -45,15 +85,18 @@ export function createApp(db: DbClient): express.Express {
     }
   });
 
+  const payloadEncMiddleware = createPayloadEncryptionMiddleware();
   app.use('/api/auth', createAuthRouter(db));
-  app.use('/api/banks', createBanksRouter(db));
+  app.use('/api/banks', payloadEncMiddleware, createBanksRouter(db));
   app.use('/api/import', createImportRouter(db));
-  app.use('/api/practice', createPracticeRouter(db));
-  app.use('/api/exams', createExamsRouter(db));
+  app.use('/api/practice', payloadEncMiddleware, createPracticeRouter(db));
+  app.use('/api/exams', payloadEncMiddleware, createExamsRouter(db));
   app.use('/api/ai', createAiRouter(db));
   app.use('/api/admin', createAdminRouter(db));
   app.use('/api/app-update', createAppUpdateRouter(db));
   app.use('/api/share', createShareApiRouter(db));
+  app.use('/api/oj', payloadEncMiddleware, createOjRouter(db));
+  app.use('/api/media', createMediaRouter(db));
 
   // 404 for unknown API routes
   app.use('/api', (_req, res) => {

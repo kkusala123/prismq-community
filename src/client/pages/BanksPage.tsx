@@ -19,7 +19,17 @@ import type { QuestionBankSummary } from '../../shared/types.js';
 import { extractShareCode } from '../../shared/shareCode.js';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { readViewCache, writeViewCache } from '../lib/viewCache';
 import { BankAnswerAuditModal } from '../components/BankAnswerAuditModal';
+import {
+  KsbMobileCard,
+  KsbMobileFab,
+  KsbMobilePill,
+  KsbMobilePrimaryButton,
+  KsbMobileSecondaryButton,
+  KsbMobileSegmented,
+  KsbMobileSkeletonCard,
+} from '../components/MobileNativeKit';
 import {
   Alert,
   Badge,
@@ -44,8 +54,13 @@ export const BanksPage: React.FC = () => {
     rawScope === 'public' ? 'public' : rawScope === 'shared' ? 'shared' : 'mine';
   const urlQuery = searchParams.get('q') || '';
 
-  const [banks, setBanks] = useState<QuestionBankSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const initialCacheKey = `banks:${scope}:${urlQuery.trim()}`;
+  const [banks, setBanks] = useState<QuestionBankSummary[]>(
+    () => readViewCache<QuestionBankSummary[]>(user?.id, initialCacheKey) ?? []
+  );
+  const [loading, setLoading] = useState(
+    () => !readViewCache<QuestionBankSummary[]>(user?.id, initialCacheKey)
+  );
   const [keyword, setKeyword] = useState(urlQuery);
   const [selectedCategory, setSelectedCategory] = useState('全部');
   const [showCreate, setShowCreate] = useState(false);
@@ -66,12 +81,20 @@ export const BanksPage: React.FC = () => {
   const [joiningShare, setJoiningShare] = useState(false);
 
   const fetchBanks = async (currentScope: string, q: string) => {
-    setLoading(true);
+    const cacheKey = `banks:${currentScope}:${q.trim()}`;
+    const cached = readViewCache<QuestionBankSummary[]>(user?.id, cacheKey);
+    if (cached) {
+      setBanks(cached);
+      setLoading(false);
+    } else if (banks.length === 0) {
+      setLoading(true);
+    }
     try {
       const qs = new URLSearchParams({ scope: currentScope });
       if (q.trim()) qs.set('q', q.trim());
       const res = await apiFetch<{ banks: QuestionBankSummary[] }>(`/api/banks?${qs.toString()}`);
       setBanks(res.banks);
+      writeViewCache(user?.id, cacheKey, res.banks);
     } finally {
       setLoading(false);
     }
@@ -179,6 +202,188 @@ export const BanksPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
+      {/* ==================== 移动端经典原生题库页 (< 768px) ==================== */}
+      <div className="min-w-0 space-y-3 md:hidden">
+        <KsbMobileSegmented
+          items={[
+            { key: 'mine', label: '我的题库' },
+            { key: 'shared', label: '好友分享' },
+            { key: 'public', label: '公共广场' },
+          ]}
+          selectedKey={scope}
+          onSelect={(k) => {
+            const next: Record<string, string> = { scope: k };
+            if (keyword.trim()) next.q = keyword.trim();
+            setSearchParams(next);
+          }}
+        />
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void fetchBanks(scope, keyword);
+          }}
+          className="flex items-center gap-2"
+        >
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E8E93]" />
+            <input
+              type="text"
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+              placeholder="搜索题库名称..."
+              className="h-11 w-full rounded-[14px] bg-white pl-10 pr-3 text-[13px] text-[#1C1C1E] placeholder:text-[#8E8E93] focus:outline-none dark:bg-[#1C1C1E] dark:text-white"
+            />
+          </div>
+          <KsbMobileSecondaryButton type="submit" className="bg-white dark:bg-[#1C1C1E]">
+            筛选
+          </KsbMobileSecondaryButton>
+        </form>
+
+        <div className="grid grid-cols-2 gap-2">
+          <KsbMobileSecondaryButton
+            onClick={() => navigate('/import?tab=standard-doc')}
+            className="w-full bg-white dark:bg-[#1C1C1E]"
+          >
+            导入题库
+          </KsbMobileSecondaryButton>
+          <KsbMobileSecondaryButton
+            onClick={() => {
+              setJoinError('');
+              setShowJoinModal(true);
+            }}
+            className="w-full bg-white text-[#5856D6] dark:bg-[#1C1C1E] dark:text-[#5E5CE6]"
+          >
+            分享码加入
+          </KsbMobileSecondaryButton>
+        </div>
+
+        {categories.length > 1 && (
+          <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto py-0.5">
+            {categories.map((cat) => {
+              const active = selectedCategory === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition ${
+                    active
+                      ? 'bg-[#EAF3FF] text-[#0062CC] dark:bg-[#0A2540] dark:text-[#64B5FF]'
+                      : 'bg-white text-[#636366] dark:bg-[#1C1C1E] dark:text-[#AEAEB2]'
+                  }`}
+                >
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {loading && banks.length === 0 ? (
+          <div className="space-y-3">
+            <KsbMobileSkeletonCard heightClass="h-[176px]" />
+            <KsbMobileSkeletonCard heightClass="h-[176px]" />
+            <KsbMobileSkeletonCard heightClass="h-[176px]" />
+          </div>
+        ) : filteredBanks.length === 0 ? (
+          <KsbMobileCard className="py-10 text-center">
+            <BookOpen className="mx-auto h-10 w-10 text-[#8E8E93]" />
+            <div className="mt-2.5 text-[15px] font-bold text-[#1C1C1E] dark:text-white">
+              {scope === 'mine' ? '暂无自建题库' : '暂无可用题库'}
+            </div>
+            <p className="mt-1 text-[12px] text-[#636366] dark:text-[#AEAEB2]">
+              可点击右下角 + 新建题库，或通过 Excel / Word 一键导题
+            </p>
+            <div className="mt-4 flex justify-center gap-2">
+              <KsbMobilePrimaryButton onClick={() => setShowCreate(true)}>
+                新建题库
+              </KsbMobilePrimaryButton>
+            </div>
+          </KsbMobileCard>
+        ) : (
+          <div className="space-y-3">
+            {filteredBanks.map((b) => {
+              const isOwner = b.ownerId === user?.id || user?.role === 'admin';
+              const pct =
+                b.questionCount > 0 ? Math.round((b.practicedCount / b.questionCount) * 100) : 0;
+              return (
+                <KsbMobileCard key={b.id} className="space-y-3">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                      <KsbMobilePill tone="brandSolid">{b.category || '题库'}</KsbMobilePill>
+                      <KsbMobilePill tone={b.visibility === 'public' ? 'success' : 'neutral'}>
+                        {b.visibility === 'public' ? '公开共享' : '个人私有'}
+                      </KsbMobilePill>
+                      {b.sharedWithMe && <KsbMobilePill tone="ai">快捷方式</KsbMobilePill>}
+                      {b.hasUpdate && <KsbMobilePill tone="warning">有更新</KsbMobilePill>}
+                    </div>
+                    <span className="shrink-0 text-[12px] font-semibold text-[#8E8E93] tabular-nums">
+                      {b.questionCount} 题
+                    </span>
+                  </div>
+
+                  <div onClick={() => navigate(`/banks/${b.id}`)} className="min-w-0 cursor-pointer">
+                    <div className="break-words text-[17px] font-bold leading-snug text-[#1C1C1E] [overflow-wrap:anywhere] dark:text-white">
+                      {b.title}
+                    </div>
+                    {b.description && (
+                      <div className="mt-1 line-clamp-1 break-words text-[12px] text-[#636366] [overflow-wrap:anywhere] dark:text-[#AEAEB2]">
+                        {b.description}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-[#8E8E93] tabular-nums">
+                      <span>已练 {pct}% · {b.chapterCount} 章节</span>
+                      {b.mistakeCount > 0 && (
+                        <span className="font-semibold text-[#FF3B30] dark:text-[#FF453A]">
+                          错题 {b.mistakeCount}
+                        </span>
+                      )}
+                    </div>
+                    <div className="h-[4px] w-full overflow-hidden rounded-full bg-[#F2F2F7] dark:bg-[#2C2C2E]">
+                      <div
+                        className="h-full rounded-full bg-[#007AFF] dark:bg-[#0A84FF]"
+                        style={{ width: `${Math.min(100, pct)}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 pt-0.5">
+                    <KsbMobileSecondaryButton
+                      onClick={() => navigate(`/banks/${b.id}`)}
+                      className="h-10 min-w-0 flex-1 px-2.5 text-[13px]"
+                    >
+                      查看详情
+                    </KsbMobileSecondaryButton>
+                    <KsbMobilePrimaryButton
+                      onClick={() => navigate(`/practice/${b.id}?mode=sequential`)}
+                      className="h-10 min-w-0 flex-1 px-2.5 text-[13px]"
+                    >
+                      开始刷题
+                    </KsbMobilePrimaryButton>
+                    {!isOwner && (
+                      <KsbMobileSecondaryButton
+                        onClick={() => void handleSubscribe(b.id, b.sharedWithMe)}
+                        className="h-10 shrink-0 px-3 text-[13px]"
+                      >
+                        {b.sharedWithMe ? '已加入' : '加入'}
+                      </KsbMobileSecondaryButton>
+                    )}
+                  </div>
+                </KsbMobileCard>
+              );
+            })}
+          </div>
+        )}
+
+        <KsbMobileFab onClick={() => setShowCreate(true)} ariaLabel="新建题库" />
+      </div>
+
+      {/* ==================== 桌面端保留原有列表与过滤视图 (>= 768px) ==================== */}
+      <div className="hidden space-y-4 md:block">
       <PageHeader
         title="题库中心"
         description="管理您的专属私有题库、查看共享题库，零副本一键加入学习并保持原题库实时同步"
@@ -274,8 +479,8 @@ export const BanksPage: React.FC = () => {
       </Card>
 
       {/* 棱题 · PrismQ 清晰列表行视图 */}
-      {loading ? (
-        <div className="py-16 text-center text-sm text-[#606266]">正在加载题库列表...</div>
+      {loading && banks.length === 0 ? (
+        <div className="h-[280px] w-full animate-pulse rounded-xl bg-white dark:bg-[#111622]" />
       ) : filteredBanks.length === 0 ? (
         <EmptyState
           icon={<BookOpen className="h-10 w-10" />}
@@ -484,6 +689,7 @@ export const BanksPage: React.FC = () => {
           })}
         </Card>
       )}
+      </div>
 
       <Modal open={showJoinModal} onClose={() => setShowJoinModal(false)} title="通过分享码加入私密题库">
         <form onSubmit={handleJoinByCode} className="space-y-4">

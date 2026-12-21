@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "../src",
+    "outDir": "../dist-oj",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true,
+    "sourceMap": false
+  },
+  "include": [
+    "../src/oj-server/**/*.ts",
+    "../src/server/services/ojJudge.ts",
+    "../src/shared/types.ts"
+  ]
+}

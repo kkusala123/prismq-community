@@ -1,6 +1,28 @@
 import type { CheatEventItem, ExamDeviceInfo } from '../../shared/types.js';
+import { getPrismQNativeBridge } from './api';
 
 export function inspectWebEnvironment(): ExamDeviceInfo {
+  const nativeBridge = getPrismQNativeBridge();
+  if (nativeBridge?.getDeviceSecurityInfo) {
+    try {
+      const raw = nativeBridge.getDeviceSecurityInfo();
+      const parsed = JSON.parse(raw) as ExamDeviceInfo;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          platform: parsed.platform || 'android-hybrid',
+          deviceLabel: parsed.deviceLabel || 'Android Device',
+          isEmulator: Boolean(parsed.isEmulator),
+          isDebugged: Boolean(parsed.isDebugged),
+          isVirtualSpace: Boolean(parsed.isVirtualSpace),
+          isMultiWindow: Boolean(parsed.isMultiWindow),
+          reasons: Array.isArray(parsed.reasons) ? parsed.reasons : [],
+        };
+      }
+    } catch {
+      // fall back to standard web inspection
+    }
+  }
+
   const reasons: string[] = [];
   let isEmulator = false;
   let isDebugged = false;
@@ -148,6 +170,14 @@ export function attachWebAntiCheatMonitor(opts: AntiCheatMonitorOptions): () => 
   document.addEventListener('contextmenu', onCopyOrContext);
 
   const periodicCheck = window.setInterval(checkWindowGeometry, 4000);
+  const nativeBridge = getPrismQNativeBridge();
+  if (nativeBridge?.setExamSecureMode) {
+    try {
+      nativeBridge.setExamSecureMode(Boolean(opts.strictAntiCheat));
+    } catch {
+      // ignore
+    }
+  }
 
   return () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -156,5 +186,12 @@ export function attachWebAntiCheatMonitor(opts: AntiCheatMonitorOptions): () => 
     document.removeEventListener('copy', onCopyOrContext);
     document.removeEventListener('contextmenu', onCopyOrContext);
     window.clearInterval(periodicCheck);
+    if (nativeBridge?.setExamSecureMode) {
+      try {
+        nativeBridge.setExamSecureMode(false);
+      } catch {
+        // ignore
+      }
+    }
   };
 }

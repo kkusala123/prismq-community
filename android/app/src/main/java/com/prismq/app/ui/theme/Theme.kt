@@ -95,6 +95,60 @@ val DarkKsbPalette = KsbPalette(
     eyeCareBorder = Color(0xFF2F3F2F)
 )
 
+val PtaLightKsbPalette = KsbPalette(
+    isDark = false,
+    brand = Color(0xFF1677FF),
+    brandDark = Color(0xFF0958D9),
+    brandSoft = Color(0xFFE6F4FF),
+    brandBorder = Color(0xFFBAE0FF),
+    canvas = Color(0xFFF0F2F5),
+    card = Color(0xFFFFFFFF),
+    cardElevated = Color(0xFFFAFAFC),
+    border = Color(0xFFD9DFE7),
+    borderInput = Color(0xFFC9D1DB),
+    textPrimary = Color(0xFF1F2329),
+    textSecondary = Color(0xFF4E5969),
+    textMuted = Color(0xFF86909C),
+    success = Color(0xFF00B42A),
+    successBg = Color(0xFFE8FFEA),
+    error = Color(0xFFF53F3F),
+    errorBg = Color(0xFFFFECE8),
+    warning = Color(0xFFFF7D00),
+    warningBg = Color(0xFFFFF7E8),
+    ai = Color(0xFF1677FF),
+    aiBg = Color(0xFFF0F7FF),
+    eyeCareBg = Color(0xFFEBF0E4),
+    eyeCareCard = Color(0xFFF7FAF2),
+    eyeCareBorder = Color(0xFFD5E0C8)
+)
+
+val PtaDarkKsbPalette = KsbPalette(
+    isDark = true,
+    brand = Color(0xFF4096FF),
+    brandDark = Color(0xFF69B1FF),
+    brandSoft = Color(0xFF111D2C),
+    brandBorder = Color(0xFF1D395C),
+    canvas = Color(0xFF0D1117),
+    card = Color(0xFF161B22),
+    cardElevated = Color(0xFF21262D),
+    border = Color(0xFF30363D),
+    borderInput = Color(0xFF3D444D),
+    textPrimary = Color(0xFFE6EDF3),
+    textSecondary = Color(0xFF9198A1),
+    textMuted = Color(0xFF6E7681),
+    success = Color(0xFF3FB950),
+    successBg = Color(0xFF0D2818),
+    error = Color(0xFFF85149),
+    errorBg = Color(0xFF3D1316),
+    warning = Color(0xFFD29922),
+    warningBg = Color(0xFF33260A),
+    ai = Color(0xFF58A6FF),
+    aiBg = Color(0xFF111D2E),
+    eyeCareBg = Color(0xFF141B14),
+    eyeCareCard = Color(0xFF1B241B),
+    eyeCareBorder = Color(0xFF2F3F2F)
+)
+
 val LocalKsbPalette = staticCompositionLocalOf { LightKsbPalette }
 
 object KsbTheme {
@@ -205,13 +259,70 @@ private val KsbTypography = Typography(
     )
 )
 
+private val PtaLightColorScheme = lightColorScheme(
+    primary = PtaLightKsbPalette.brand,
+    onPrimary = Color.White,
+    primaryContainer = PtaLightKsbPalette.brandSoft,
+    onPrimaryContainer = Color(0xFF003EB3),
+    secondary = PtaLightKsbPalette.ai,
+    onSecondary = Color.White,
+    secondaryContainer = PtaLightKsbPalette.aiBg,
+    onSecondaryContainer = Color(0xFF003EB3),
+    background = PtaLightKsbPalette.canvas,
+    onBackground = PtaLightKsbPalette.textPrimary,
+    surface = PtaLightKsbPalette.card,
+    onSurface = PtaLightKsbPalette.textPrimary,
+    surfaceVariant = PtaLightKsbPalette.cardElevated,
+    onSurfaceVariant = PtaLightKsbPalette.textSecondary,
+    outline = PtaLightKsbPalette.borderInput,
+    outlineVariant = PtaLightKsbPalette.border,
+    error = PtaLightKsbPalette.error,
+    onError = Color.White,
+    errorContainer = PtaLightKsbPalette.errorBg,
+    onErrorContainer = Color(0xFFA8071A)
+)
+
+private val PtaDarkColorScheme = darkColorScheme(
+    primary = PtaDarkKsbPalette.brand,
+    onPrimary = Color.White,
+    primaryContainer = PtaDarkKsbPalette.brandSoft,
+    onPrimaryContainer = Color(0xFFBAE0FF),
+    secondary = PtaDarkKsbPalette.ai,
+    onSecondary = Color.White,
+    secondaryContainer = PtaDarkKsbPalette.aiBg,
+    onSecondaryContainer = Color(0xFFBAE0FF),
+    background = PtaDarkKsbPalette.canvas,
+    onBackground = PtaDarkKsbPalette.textPrimary,
+    surface = PtaDarkKsbPalette.card,
+    onSurface = PtaDarkKsbPalette.textPrimary,
+    surfaceVariant = PtaDarkKsbPalette.cardElevated,
+    onSurfaceVariant = PtaDarkKsbPalette.textSecondary,
+    outline = PtaDarkKsbPalette.borderInput,
+    outlineVariant = PtaDarkKsbPalette.border,
+    error = PtaDarkKsbPalette.error,
+    onError = Color.White,
+    errorContainer = PtaDarkKsbPalette.errorBg,
+    onErrorContainer = Color(0xFFFFCCC7)
+)
+
 @Composable
 fun KaoshibaoTheme(
     darkTheme: Boolean = false,
+    ptaTheme: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val palette = if (darkTheme) DarkKsbPalette else LightKsbPalette
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val palette = when {
+        ptaTheme && darkTheme -> PtaDarkKsbPalette
+        ptaTheme -> PtaLightKsbPalette
+        darkTheme -> DarkKsbPalette
+        else -> LightKsbPalette
+    }
+    val colorScheme = when {
+        ptaTheme && darkTheme -> PtaDarkColorScheme
+        ptaTheme -> PtaLightColorScheme
+        darkTheme -> DarkColorScheme
+        else -> LightColorScheme
+    }
 
     CompositionLocalProvider(LocalKsbPalette provides palette) {
         MaterialTheme(

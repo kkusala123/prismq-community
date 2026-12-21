@@ -1208,7 +1208,9 @@ data class ExamQuestionStatDto(
     val questionId: String = "",
     val type: String = "single",
     val stem: String = "",
+    val answer: String = "",
     val chapterTitle: String = "",
+    val tags: List<String> = emptyList(),
     val score: Double = 0.0,
     val correctTimes: Int = 0,
     val wrongTimes: Int = 0,
@@ -1223,13 +1225,34 @@ data class ChapterMasteryDto(
 )
 
 @Serializable
+data class ExamKnowledgeMasteryDto(
+    val point: String = "",
+    val questionCount: Int = 0,
+    val correctTimes: Int = 0,
+    val wrongTimes: Int = 0,
+    val masteryRate: Int = 0,
+    val isWeak: Boolean = false
+)
+
+@Serializable
+data class ExamTypeMasteryDto(
+    val type: String = "single",
+    val questionCount: Int = 0,
+    val correctTimes: Int = 0,
+    val wrongTimes: Int = 0,
+    val masteryRate: Int = 0
+)
+
+@Serializable
 data class ExamAnalyticsResponse(
     val exam: ExamAnalyticsExamDto = ExamAnalyticsExamDto(),
     val summary: ExamAnalyticsSummaryDto = ExamAnalyticsSummaryDto(),
     val activeSessions: List<ActiveExamSessionDto> = emptyList(),
     val submissions: List<ExamSubmissionItem> = emptyList(),
     val questionStats: List<ExamQuestionStatDto> = emptyList(),
-    val chapterMastery: List<ChapterMasteryDto> = emptyList()
+    val chapterMastery: List<ChapterMasteryDto> = emptyList(),
+    val knowledgeMastery: List<ExamKnowledgeMasteryDto> = emptyList(),
+    val typeMastery: List<ExamTypeMasteryDto> = emptyList()
 )
 
 @Serializable
@@ -1837,6 +1860,8 @@ data class ResourcePackInfoDto(
     val releaseNotes: String = "",
     val minAppVersionCode: Int = 0,
     val silentUpdate: Boolean = true,
+    val hasWebBundle: Boolean? = null,
+    val webFileCount: Int? = null,
     val fileName: String = "",
     val fileSize: Long = 0L,
     val sha256: String = "",
@@ -1912,3 +1937,130 @@ fun sanitizeDisplayName(raw: String?, fallback: String = ""): String {
 
 fun PublicUser.displayName(): String =
     sanitizeDisplayName(nickname, sanitizeDisplayName(username, "同学"))
+
+@Serializable
+data class AdminSecurityClamAvStatus(
+    val enabled: Boolean = false,
+    val online: Boolean = false,
+    val host: String = "",
+    val port: Int = 3310
+)
+
+@Serializable
+data class AdminSecuritySummary(
+    val totalCount: Int = 0,
+    val todayCount: Int = 0,
+    val highSeverityCount: Int = 0
+)
+
+@Serializable
+data class AdminSecurityEventItem(
+    val id: String = "",
+    val eventType: String = "",
+    val eventLabel: String = "",
+    val severity: String = "warn",
+    val username: String = "",
+    val clientIp: String = "",
+    val path: String = "",
+    val method: String = "",
+    val detail: String = "",
+    val createdAt: String = ""
+)
+
+@Serializable
+data class AdminSecurityEventsResponse(
+    val clamav: AdminSecurityClamAvStatus = AdminSecurityClamAvStatus(),
+    val summary: AdminSecuritySummary = AdminSecuritySummary(),
+    val events: List<AdminSecurityEventItem> = emptyList()
+)
+
+@Serializable
+data class AdminExamGenLogQuestionItem(
+    val index: Int = 0,
+    val questionId: String = "",
+    val type: String = "single",
+    val stem: String = "",
+    val answer: String = "",
+    val liveAnswer: String? = null,
+    val answerMismatch: Boolean = false
+)
+
+@Serializable
+data class AdminExamGenerationLogItem(
+    val id: String = "",
+    val examTitle: String = "",
+    val creatorName: String = "",
+    val shuffleOptions: Boolean = false,
+    val questionCount: Int = 0,
+    val mismatchCount: Int = 0,
+    val deletedQuestionCount: Int = 0,
+    val questions: List<AdminExamGenLogQuestionItem> = emptyList(),
+    val createdAt: String = ""
+)
+
+@Serializable
+data class AdminExamGenerationLogsResponse(
+    val retentionDays: Int = 3,
+    val logs: List<AdminExamGenerationLogItem> = emptyList()
+)
+
+@Serializable
+data class AdminAiOpsSnapshot(
+    val generatedAt: String = "",
+    val dbEngine: String = "",
+    val clamavOnline: Boolean = false,
+    val clamavEnabled: Boolean = false,
+    val systemAiConfigured: Boolean = false,
+    val systemAiModel: String = "",
+    val totalUsers: Int = 0,
+    val recent7dNewUsers: Int = 0,
+    val activeUsers7d: Int = 0,
+    val totalBanks: Int = 0,
+    val totalQuestions: Int = 0,
+    val totalExams: Int = 0,
+    val aiCalls7d: Int = 0,
+    val aiFailedCalls7d: Int = 0,
+    val aiTokens7d: Long = 0,
+    val securityEvents7d: Int = 0
+)
+
+@Serializable
+data class AdminAiOpsRequest(
+    val mode: String = "inspect",
+    val prompt: String? = null
+)
+
+@Serializable
+data class AdminAiOpsUsage(
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val totalTokens: Int = 0,
+    val latencyMs: Long = 0
+)
+
+@Serializable
+data class AdminAiOpsResponse(
+    val mode: String = "inspect",
+    val prompt: String = "",
+    val answer: String = "",
+    val model: String = "",
+    val generatedAt: String = "",
+    val usage: AdminAiOpsUsage = AdminAiOpsUsage(),
+    val snapshot: AdminAiOpsSnapshot = AdminAiOpsSnapshot()
+)
+
+@Serializable
+data class AdminAiOpsSnapshotResponse(
+    val snapshot: AdminAiOpsSnapshot = AdminAiOpsSnapshot()
+)
+
+@Serializable
+data class AdminPruneLogsResult(
+    val retentionDays: Int = 3,
+    val deleted: AdminPruneLogsDeleted = AdminPruneLogsDeleted()
+)
+
+@Serializable
+data class AdminPruneLogsDeleted(
+    val total: Int = 0
+)

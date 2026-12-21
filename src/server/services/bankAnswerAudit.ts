@@ -1,5 +1,9 @@
 import type { DbClient } from '../db/client.js';
-import { aiAuditBankAnswersBatch, resolveEffectiveAIConfig } from './deepseek.js';
+import {
+  aiAuditBankAnswersBatch,
+  resolveEffectiveAIConfig,
+  runWithAiCallContext,
+} from './deepseek.js';
 import { normalizeCodeInText } from '../../shared/codeFormatter.js';
 import { normalizeAndValidateDraft } from '../../shared/questionSchema.js';
 import type { QuestionOption, QuestionType } from '../../shared/types.js';
@@ -105,7 +109,18 @@ export async function runBankAnswerAuditBatch(
   }));
   const questionMap = new Map(auditInput.map((q) => [q.id, q]));
 
-  const audited = await aiAuditBankAnswersBatch(config, auditInput);
+  const audited = await runWithAiCallContext(
+    {
+      db,
+      userId,
+      feature: 'audit',
+      targetType: 'bank',
+      targetId: bankId,
+      targetLabel: `${bankTitle} (${auditInput.length} 题)`,
+      configSource: config.source,
+    },
+    () => aiAuditBankAnswersBatch(config, auditInput)
+  );
 
   let appliedCount = 0;
   const appliedIds = new Set<string>();

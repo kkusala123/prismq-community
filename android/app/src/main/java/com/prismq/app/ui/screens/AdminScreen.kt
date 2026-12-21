@@ -65,12 +65,17 @@ import com.prismq.app.data.model.AdminAiAuditFixItem
 import com.prismq.app.data.model.AdminAiAuditItem
 import com.prismq.app.data.model.AdminAiAuditRequest
 import com.prismq.app.data.model.AdminAiJobItem
+import com.prismq.app.data.model.AdminAiOpsRequest
+import com.prismq.app.data.model.AdminAiOpsResponse
+import com.prismq.app.data.model.AdminAiOpsSnapshot
 import com.prismq.app.data.model.AdminAuditLogItem
 import com.prismq.app.data.model.AdminBankItem
 import com.prismq.app.data.model.AdminCreateUserRequest
+import com.prismq.app.data.model.AdminExamGenerationLogItem
 import com.prismq.app.data.model.AdminExamItem
 import com.prismq.app.data.model.AdminOverviewResponse
 import com.prismq.app.data.model.AdminResetPasswordRequest
+import com.prismq.app.data.model.AdminSecurityEventsResponse
 import com.prismq.app.data.model.AdminUpdateBankRequest
 import com.prismq.app.data.model.AdminUpdateExamRequest
 import com.prismq.app.data.model.AdminUpdateUserRequest
@@ -92,7 +97,7 @@ import com.prismq.app.ui.components.KsbPullRefreshBox
 import com.prismq.app.ui.theme.KsbTheme
 import kotlinx.coroutines.launch
 
-private val ADMIN_TABS = listOf("总览", "用户", "使用时长", "全站题库", "考场/AI", "审计日志")
+private val ADMIN_TABS = listOf("总览", "用户", "使用时长", "全站题库", "考场/AI", "安全与审计", "AI运维")
 private val USAGE_DAYS_OPTIONS = listOf("1" to "今日", "7" to "近7天", "30" to "近30天", "90" to "近90天", "all" to "全部")
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -142,8 +147,14 @@ fun AdminScreen(
     var banks by remember { mutableStateOf<List<AdminBankItem>>(emptyList()) }
     var bankSearch by remember { mutableStateOf("") }
     var exams by remember { mutableStateOf<List<AdminExamItem>>(emptyList()) }
+    var examGenLogs by remember { mutableStateOf<List<AdminExamGenerationLogItem>>(emptyList()) }
     var aiJobs by remember { mutableStateOf<List<AdminAiJobItem>>(emptyList()) }
     var auditLogs by remember { mutableStateOf<List<AdminAuditLogItem>>(emptyList()) }
+    var securityEvents by remember { mutableStateOf<AdminSecurityEventsResponse?>(null) }
+    var aiOpsSnapshot by remember { mutableStateOf<AdminAiOpsSnapshot?>(null) }
+    var aiOpsPrompt by remember { mutableStateOf("") }
+    var aiOpsRunning by remember { mutableStateOf(false) }
+    var aiOpsHistory by remember { mutableStateOf<List<AdminAiOpsResponse>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
 
@@ -189,8 +200,19 @@ fun AdminScreen(
                     4 -> {
                         exams = viewModel.api().listAdminExams().exams
                         aiJobs = viewModel.api().listAdminAiJobs().jobs
+                        examGenLogs = runCatching {
+                            viewModel.api().getAdminExamGenerationLogs(20).logs
+                        }.getOrDefault(emptyList())
                     }
-                    5 -> auditLogs = viewModel.api().getAdminAuditLogs(80).logs
+                    5 -> {
+                        auditLogs = viewModel.api().getAdminAuditLogs(80).logs
+                        securityEvents = runCatching {
+                            viewModel.api().getAdminSecurityEvents(40)
+                        }.getOrNull()
+                    }
+                    6 -> {
+                        aiOpsSnapshot = viewModel.api().getAdminAiOpsSnapshot().snapshot
+                    }
                 }
             } catch (e: Exception) {
                 bannerErr = ApiClient.parseError(e)
@@ -454,8 +476,14 @@ fun AdminScreen(
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
+                                val friendlyEmail = when {
+                                    u.email.isBlank() || u.email.endsWith("@noemail.invalid") -> "未绑定邮箱（无邮箱注册）"
+                                    u.email.endsWith("@wechat.invalid") -> "微信登录（未绑定邮箱）"
+                                    else -> u.email
+                                }
+                                val regTime = u.createdAt.take(16).replace('T', ' ').ifBlank { "未知" }
                                 Text(
-                                    text = "${u.email} · ${u.bankCount}库/${u.questionCount}题 · 刷题${u.answeredCount} · 交卷${u.submissionCount}",
+                                    text = "$friendlyEmail · 注册 $regTime · ${u.bankCount}库/${u.questionCount}题",
                                     fontSize = 11.sp,
                                     color = palette.textSecondary
                                 )
@@ -765,6 +793,38 @@ fun AdminScreen(
                         }
                     }
 
+                    item { Text("试卷生成日志与答案复查 (${examGenLogs.size})", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) }
+                    if (examGenLogs.isEmpty()) {
+                        item {
+                            KsbCard {
+                                Text("近 3 天暂无组卷日志", fontSize = 12.sp, color = palette.textMuted)
+                            }
+                        }
+                    } else {
+                        items(examGenLogs, key = { "gen_${it.id}" }) { gen ->
+                            KsbCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(gen.examTitle.ifBlank { "未命名考卷" }, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                    KsbBadge(
+                                        text = if (gen.mismatchCount > 0) "答案变动 ${gen.mismatchCount} 题" else "与题库一致",
+                                        containerColor = if (gen.mismatchCount > 0) palette.errorBg else palette.successBg,
+                                        contentColor = if (gen.mismatchCount > 0) palette.error else palette.success
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    "创建人：${gen.creatorName} · ${gen.questionCount}题 · ${if (gen.shuffleOptions) "选项乱序" else "原选项顺序"} · ${gen.createdAt.take(16).replace('T', ' ')}",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+
                     item { Text("全站 AI 转换任务 (${aiJobs.size})", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) }
                     items(aiJobs, key = { it.id }) { j ->
                         KsbCard {
@@ -798,8 +858,74 @@ fun AdminScreen(
                     }
                 }
 
-                /* -------------------- TAB 5: 审计日志 -------------------- */
+                /* -------------------- TAB 5: 安全防护与审计日志 -------------------- */
                 5 -> {
+                    item {
+                        val sec = securityEvents
+                        KsbCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("全站安全防护与 ClamAV 查毒", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                if (sec != null) {
+                                    KsbBadge(
+                                        text = if (sec.clamav.online) "ClamAV 在线" else if (sec.clamav.enabled) "ClamAV 降级" else "结构查毒",
+                                        containerColor = if (sec.clamav.online) palette.successBg else palette.warningBg,
+                                        contentColor = if (sec.clamav.online) palette.success else palette.warning
+                                    )
+                                }
+                            }
+                            if (sec != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    "近30天拦截 ${sec.summary.totalCount} 次 · 今日 ${sec.summary.todayCount} 次 · 高危 ${sec.summary.highSeverityCount} 次（运行日志自动保留 3 天）",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            KsbOutlineButton(
+                                text = "立即清理 3 天前过期运行日志",
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            val res = viewModel.api().pruneAdminExpiredLogs()
+                                            bannerMsg = "已清理超过 ${res.retentionDays} 天运行日志 ${res.deleted.total} 条（系统审计永久保留）"
+                                            loadCurrentTab()
+                                        } catch (e: Exception) {
+                                            bannerErr = ApiClient.parseError(e)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    if (securityEvents != null && securityEvents!!.events.isNotEmpty()) {
+                        items(securityEvents!!.events.take(20), key = { "sec_${it.id}" }) { ev ->
+                            KsbCard(contentPadding = PaddingValues(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    KsbBadge(
+                                        text = ev.eventLabel,
+                                        containerColor = if (ev.severity == "high") palette.errorBg else palette.warningBg,
+                                        contentColor = if (ev.severity == "high") palette.error else palette.warning
+                                    )
+                                    Text(ev.createdAt.take(16).replace('T', ' '), fontSize = 10.sp, color = palette.textMuted)
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text("${ev.username} · ${ev.clientIp} · ${ev.method} ${ev.path}", fontSize = 11.sp, color = palette.textPrimary)
+                                if (ev.detail.isNotBlank()) {
+                                    Text(ev.detail, fontSize = 11.sp, color = palette.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                    item { Text("管理员操作审计日志 (${auditLogs.size})", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary) }
                     if (auditLogs.isEmpty()) {
                         item { KsbEmptyView(icon = Icons.Default.History, title = "暂无管理员操作审计记录") }
                     } else {
@@ -817,6 +943,109 @@ fun AdminScreen(
                                 }
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(log.createdAt.take(19).replace('T', ' '), fontSize = 10.sp, color = palette.textMuted)
+                            }
+                        }
+                    }
+                }
+
+                /* -------------------- TAB 6: AI 运维（系统公共 AI API） -------------------- */
+                6 -> {
+                    item {
+                        val snap = aiOpsSnapshot
+                        KsbCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("AI 运维控制台（系统公共 API）", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                if (snap != null) {
+                                    KsbBadge(
+                                        text = if (snap.systemAiConfigured) snap.systemAiModel else "未配置公共Key",
+                                        containerColor = if (snap.systemAiConfigured) palette.aiBg else palette.warningBg,
+                                        contentColor = if (snap.systemAiConfigured) palette.ai else palette.warning
+                                    )
+                                }
+                            }
+                            if (snap != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    "用户 ${snap.totalUsers} (+${snap.recent7dNewUsers}) · 题库 ${snap.totalBanks} 库/${snap.totalQuestions} 题 · 7日AI ${snap.aiCalls7d}次 (失败${snap.aiFailedCalls7d}) · ClamAV ${if (snap.clamavOnline) "在线" else "降级"}",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            KsbPrimaryButton(
+                                text = if (aiOpsRunning) "正在全站巡检..." else "一键全站智能巡检",
+                                enabled = !aiOpsRunning && (snap?.systemAiConfigured == true),
+                                containerColor = palette.ai,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    scope.launch {
+                                        aiOpsRunning = true
+                                        bannerErr = null
+                                        try {
+                                            val res = viewModel.api().runAdminAiOps(AdminAiOpsRequest(mode = "inspect"))
+                                            aiOpsSnapshot = res.snapshot
+                                            aiOpsHistory = listOf(res) + aiOpsHistory
+                                        } catch (e: Exception) {
+                                            bannerErr = ApiClient.parseError(e)
+                                        } finally {
+                                            aiOpsRunning = false
+                                        }
+                                    }
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = aiOpsPrompt,
+                                onValueChange = { aiOpsPrompt = it },
+                                label = { Text("向 AI 运维提问（例如：排查近期 AI 报错与用户留存）") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 2
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            KsbOutlineButton(
+                                text = "发送给 AI 运维",
+                                enabled = !aiOpsRunning && aiOpsPrompt.trim().isNotEmpty() && (snap?.systemAiConfigured == true),
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    val q = aiOpsPrompt.trim()
+                                    if (q.isNotEmpty()) {
+                                        scope.launch {
+                                            aiOpsRunning = true
+                                            bannerErr = null
+                                            try {
+                                                val res = viewModel.api().runAdminAiOps(AdminAiOpsRequest(mode = "chat", prompt = q))
+                                                aiOpsSnapshot = res.snapshot
+                                                aiOpsHistory = listOf(res) + aiOpsHistory
+                                                aiOpsPrompt = ""
+                                            } catch (e: Exception) {
+                                                bannerErr = ApiClient.parseError(e)
+                                            } finally {
+                                                aiOpsRunning = false
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    if (aiOpsHistory.isNotEmpty()) {
+                        items(aiOpsHistory, key = { "${it.generatedAt}_${it.mode}" }) { report ->
+                            KsbCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    KsbBadge(text = if (report.mode == "inspect") "智能巡检" else "运维问答")
+                                    Text("${report.model} · ${report.usage.totalTokens} tok", fontSize = 10.sp, color = palette.textMuted)
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(report.answer, fontSize = 12.sp, color = palette.textPrimary, lineHeight = 18.sp)
                             }
                         }
                     }

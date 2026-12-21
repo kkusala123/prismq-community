@@ -5,7 +5,11 @@
 -renamesourcefileattribute "P"
 
 # 保留泛型签名、注解与行号映射（源文件名统一脱敏为 "P"，可结合 mapping.txt 反解崩溃堆栈）
--keepattributes Signature, RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations, AnnotationDefault, InnerClasses, EnclosingMethod, Exceptions, SourceFile, LineNumberTable
+-keepattributes Signature, RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations, AnnotationDefault, InnerClasses, EnclosingMethod, Exceptions, SourceFile, LineNumberTable, JavascriptInterface
+
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 
 # 剥离 Release 调试日志
 -assumenosideeffects class android.util.Log {

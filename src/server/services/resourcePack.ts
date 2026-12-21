@@ -408,6 +408,119 @@ export async function publishResourcePackConfig(
     releaseNotes,
     minAppVersionCode,
     silentUpdate,
+    hasWebBundle: false,
+    webFileCount: 0,
+    fileName,
+    fileSize: zipBuffer.length,
+    sha256,
+    downloadUrl: '/api/app-update/resource-pack/download',
+    publishedAt,
+    configPreview: config,
+  };
+
+  const targetPath = resolveCachedResourcePackPath(info);
+  if (!targetPath) {
+    throw new Error('资源包存储路径非法');
+  }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  fs.writeFileSync(targetPath, zipBuffer);
+
+  await writeState(db, { latest: info });
+  const pushedClients = broadcastResourcePackUpdate(info);
+  return { ok: true, latest: info, pushedClients };
+}
+
+function collectFilesRecursively(
+  rootDir: string,
+  currentDir = rootDir
+): Array<{ relPath: string; fullPath: string }> {
+  const out: Array<{ relPath: string; fullPath: string }> = [];
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectFilesRecursively(rootDir, full));
+    } else if (entry.isFile()) {
+      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+      out.push({ relPath: rel, fullPath: full });
+    }
+  }
+  return out;
+}
+
+/**
+ * 将最新构建的前端 Web 产物（dist/client）连同在线配置一并打成完整离线资源热更新包 (.zip)，
+ * 供 Android Hybrid 外壳静默热更全部业务页面与交互逻辑，彻底免重装 APK。
+ */
+export async function publishWebBundleResourcePack(
+  db: DbClient,
+  input?: {
+    versionName?: string;
+    releaseNotes?: string;
+    minAppVersionCode?: number;
+    silentUpdate?: boolean;
+    config?: unknown;
+    clientDistDir?: string;
+  }
+): Promise<{ ok: boolean; latest: ResourcePackInfo; pushedClients: number }> {
+  const distDir = path.resolve(input?.clientDistDir || path.resolve(process.cwd(), 'dist/client'));
+  const indexHtml = path.join(distDir, 'index.html');
+  if (!fs.existsSync(distDir) || !fs.existsSync(indexHtml)) {
+    throw new Error('未找到前端构建产物 dist/client/index.html，请先构建前端后再打包热更新包');
+  }
+
+  const prevState = await readState(db);
+  const nextVersionCode = Math.max(1, (prevState.latest?.versionCode ?? 0) + 1);
+  const versionName =
+    String(input?.versionName || '').trim() || `2.6.${nextVersionCode}`;
+  const releaseNotes =
+    String(input?.releaseNotes || '').trim() || '全量前端离线资源热更新（页面与交互免重装同步）';
+  const minAppVersionCode = Math.max(0, Number(input?.minAppVersionCode ?? 26) || 0);
+  const silentUpdate = input?.silentUpdate !== false;
+  const config = normalizeConfigPayload(input?.config ?? prevState.latest?.configPreview);
+  const publishedAt = new Date().toISOString();
+
+  const webFiles = collectFilesRecursively(distDir);
+  if (webFiles.length === 0) {
+    throw new Error('dist/client 目录为空，无法打包离线资源包');
+  }
+
+  const manifestJson = JSON.stringify(
+    {
+      versionCode: nextVersionCode,
+      versionName,
+      minAppVersionCode,
+      hasWebBundle: true,
+      webFileCount: webFiles.length,
+      publishedAt,
+      releaseNotes,
+    },
+    null,
+    2
+  );
+  const appConfigJson = JSON.stringify(config, null, 2);
+
+  const zipEntries: Array<{ name: string; content: Buffer }> = [
+    { name: 'manifest.json', content: Buffer.from(manifestJson, 'utf8') },
+    { name: 'config/app_config.json', content: Buffer.from(appConfigJson, 'utf8') },
+    ...webFiles.map((f) => ({
+      name: `web/${f.relPath}`,
+      content: fs.readFileSync(f.fullPath),
+    })),
+  ];
+
+  const zipBuffer = buildZipBuffer(zipEntries);
+  const sha256 = crypto.createHash('sha256').update(zipBuffer).digest('hex');
+  const fileName = `prismq-web-res-v${nextVersionCode}.zip`;
+
+  const info: ResourcePackInfo = {
+    versionCode: nextVersionCode,
+    versionName,
+    releaseNotes,
+    minAppVersionCode,
+    silentUpdate,
+    hasWebBundle: true,
+    webFileCount: webFiles.length,
     fileName,
     fileSize: zipBuffer.length,
     sha256,

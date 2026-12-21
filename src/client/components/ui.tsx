@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, AlertCircle, CheckCircle2, Info, AlertTriangle, Loader2, X } from 'lucide-react';
 
@@ -29,8 +30,8 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
   backLabel = '返回',
   actions,
 }) => (
-  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-    <div className="min-w-0">
+  <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3 sm:items-center">
+    <div className="min-w-[min(100%,280px)] flex-1">
       {backTo && (
         <Link
           to={backTo}
@@ -43,7 +44,7 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
       <h1 className="text-xl font-bold tracking-tight text-[#303133] sm:text-2xl">{title}</h1>
       {description && <p className="mt-1 text-xs leading-relaxed text-[#606266]">{description}</p>}
     </div>
-    {actions && <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>}
+    {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
   </div>
 );
 
@@ -66,7 +67,7 @@ export const Card: React.FC<CardProps> = ({
   };
   return (
     <div
-      className={`rounded-xl border border-[#E6E9EF] bg-white shadow-card ${padMap[padding]} ${className}`}
+      className={`min-w-0 max-w-full overflow-hidden rounded-xl border border-[#E6E9EF] bg-white shadow-card ${padMap[padding]} ${className}`}
       {...rest}
     >
       {children}
@@ -160,7 +161,7 @@ export const Badge: React.FC<{
   className?: string;
 }> = ({ tone = 'neutral', children, className = '' }) => (
   <span
-    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${BADGE_CLASSES[tone]} ${className}`}
+    className={`inline-flex max-w-full items-center gap-1 truncate rounded-md border px-2 py-0.5 text-[11px] font-semibold ${BADGE_CLASSES[tone]} ${className}`}
   >
     {children}
   </span>
@@ -267,24 +268,121 @@ const ALERT_ICONS = {
   error: AlertCircle,
 };
 
+const ALERT_BAR_CLASSES = {
+  info: 'bg-brand-500',
+  success: 'bg-emerald-500',
+  warning: 'bg-amber-500',
+  error: 'bg-rose-500',
+};
+
 export const Alert: React.FC<{
   tone?: 'info' | 'success' | 'warning' | 'error';
   children: React.ReactNode;
   action?: React.ReactNode;
   className?: string;
-}> = ({ tone = 'info', children, action, className = '' }) => {
+  autoDismissMs?: number;
+  onDismiss?: () => void;
+  floating?: boolean;
+}> = ({ tone = 'info', children, action, className = '', autoDismissMs, onDismiss, floating = false }) => {
   const Icon = ALERT_ICONS[tone];
-  return (
+  const [leaving, setLeaving] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const remainingRef = useRef<number>(autoDismissMs ?? 0);
+  const startedAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    remainingRef.current = autoDismissMs ?? 0;
+    setLeaving(false);
+    setPaused(false);
+  }, [autoDismissMs]);
+
+  useEffect(() => {
+    if (!autoDismissMs || autoDismissMs <= 0 || paused || leaving) return;
+    startedAtRef.current = Date.now();
+    const waitMs = Math.max(0, remainingRef.current);
+    const timer = window.setTimeout(() => {
+      remainingRef.current = 0;
+      setLeaving(true);
+    }, waitMs);
+    return () => {
+      window.clearTimeout(timer);
+      const elapsed = Date.now() - startedAtRef.current;
+      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+    };
+  }, [autoDismissMs, paused, leaving]);
+
+  useEffect(() => {
+    if (!leaving || !onDismiss) return;
+    const timer = window.setTimeout(() => {
+      onDismiss();
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [leaving, onDismiss]);
+
+  const animateClass = leaving
+    ? 'ksb-toast-exit'
+    : floating || (autoDismissMs && autoDismissMs > 0)
+      ? 'ksb-toast-enter'
+      : '';
+
+  const content = (
     <div
-      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs leading-relaxed ${ALERT_CLASSES[tone]} ${className}`}
+      role={tone === 'error' ? 'alert' : 'status'}
+      onMouseEnter={() => {
+        if (autoDismissMs && autoDismissMs > 0) setPaused(true);
+      }}
+      onMouseLeave={() => {
+        if (autoDismissMs && autoDismissMs > 0) setPaused(false);
+      }}
+      className={`relative overflow-hidden rounded-xl border px-4 py-3 text-xs leading-relaxed ${ALERT_CLASSES[tone]} ${
+        floating ? 'pointer-events-auto shadow-lg backdrop-blur-md' : ''
+      } ${animateClass} ${className}`}
     >
-      <div className="flex items-start gap-2 min-w-0 flex-1">
-        <Icon className="mt-0.5 h-4 w-4 shrink-0" />
-        <div className="min-w-0 flex-1">{children}</div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <Icon className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0 flex-1">{children}</div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {action && <div>{action}</div>}
+          {onDismiss && (
+            <button
+              type="button"
+              onClick={() => setLeaving(true)}
+              aria-label="关闭提示"
+              className="rounded-md p-0.5 opacity-65 transition hover:bg-black/5 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
-      {action && <div className="shrink-0">{action}</div>}
+      {autoDismissMs && autoDismissMs > 0 && (
+        <div className="absolute inset-x-0 bottom-0 h-0.5 bg-black/5">
+          <div
+            className={`ksb-toast-progress-bar h-full w-full ${ALERT_BAR_CLASSES[tone]}`}
+            style={
+              {
+                '--ksb-toast-duration': `${autoDismissMs}ms`,
+                animationPlayState: paused ? 'paused' : 'running',
+              } as React.CSSProperties
+            }
+          />
+        </div>
+      )}
     </div>
   );
+
+  if (floating && typeof document !== 'undefined') {
+    return createPortal(
+      <div className="pointer-events-none fixed top-4 left-4 right-4 z-[10050] sm:left-auto sm:right-5 sm:w-[min(420px,calc(100vw-2.5rem))]">
+        {content}
+      </div>,
+      document.body
+    );
+  }
+
+  return content;
 };
 
 /* -------------------- EmptyState -------------------- */
@@ -303,13 +401,83 @@ export const EmptyState: React.FC<{
 );
 
 /* -------------------- Modal -------------------- */
+type ModalSize = 'sm' | 'md' | 'lg' | 'xl' | '2xl';
+
+const MODAL_SIZE_CLASS_MAP: Record<ModalSize, string> = {
+  sm: 'max-w-sm',
+  md: 'max-w-md',
+  lg: 'max-w-lg',
+  xl: 'max-w-2xl',
+  '2xl': 'max-w-4xl',
+};
+
+interface ViewportOverlayRect {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+  isMobile: boolean;
+}
+
+function readViewportOverlayRect(): ViewportOverlayRect {
+  if (typeof window === 'undefined') {
+    return { top: 0, left: 0, width: 390, height: 844, isMobile: true };
+  }
+  const vv = window.visualViewport;
+  const width = Math.max(280, Math.round(vv ? vv.width : window.innerWidth));
+  const height = Math.max(240, Math.round(vv ? vv.height : window.innerHeight));
+  const top = Math.max(0, Math.round(vv ? vv.offsetTop : 0));
+  const left = Math.max(0, Math.round(vv ? vv.offsetLeft : 0));
+  return {
+    top,
+    left,
+    width,
+    height,
+    isMobile: width < 640,
+  };
+}
+
+function useViewportOverlayRect(open: boolean): ViewportOverlayRect {
+  const [rect, setRect] = useState<ViewportOverlayRect>(() => readViewportOverlayRect());
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined' || typeof document === 'undefined') return;
+
+    const update = () => setRect(readViewportOverlayRect());
+    update();
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const vv = window.visualViewport;
+    window.addEventListener('resize', update);
+    window.addEventListener('orientationchange', update);
+    vv?.addEventListener('resize', update);
+    vv?.addEventListener('scroll', update);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', update);
+      vv?.removeEventListener('resize', update);
+      vv?.removeEventListener('scroll', update);
+    };
+  }, [open]);
+
+  return rect;
+}
+
 export const Modal: React.FC<{
   open: boolean;
   onClose: () => void;
   title: string;
+  size?: ModalSize;
   maxWidthClass?: string;
   children: React.ReactNode;
-}> = ({ open, onClose, title, maxWidthClass = 'max-w-lg', children }) => {
+}> = ({ open, onClose, title, size = 'lg', maxWidthClass, children }) => {
+  const rect = useViewportOverlayRect(open);
+  const resolvedMaxWidth = maxWidthClass || MODAL_SIZE_CLASS_MAP[size] || 'max-w-lg';
+
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -319,30 +487,84 @@ export const Modal: React.FC<{
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!open || typeof document === 'undefined') return null;
 
-  return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 p-0 backdrop-blur-[1px] sm:items-center sm:p-4"
-    >
+  if (rect.isMobile) {
+    return createPortal(
       <div
-        onClick={(e) => e.stopPropagation()}
-        className={`max-h-[90dvh] w-full ${maxWidthClass} flex flex-col overflow-hidden rounded-t-2xl border border-slate-200 bg-white shadow-xl sm:rounded-2xl`}
+        data-no-swipe="true"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        style={{
+          position: 'fixed',
+          top: rect.top,
+          left: rect.left,
+          width: rect.width,
+          height: rect.height,
+          zIndex: 9999,
+        }}
+        className="flex flex-col overflow-hidden bg-[#F2F2F7] text-[#1C1C1E] dark:bg-black dark:text-white"
       >
-        <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3.5 sm:px-6 sm:py-4">
-          <h3 className="text-base font-bold text-slate-900">{title}</h3>
+        <div className="grid shrink-0 grid-cols-[auto_1fr_auto] items-center gap-2 border-b border-[#E5E5EA] bg-white px-3 py-2.5 dark:border-[#2C2C2E] dark:bg-[#1C1C1E]">
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex items-center gap-1 rounded-full bg-[#F2F2F7] px-3 py-1.5 text-xs font-semibold text-[#1C1C1E] transition active:scale-95 dark:bg-[#2C2C2E] dark:text-white"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            返回
+          </button>
+          <h3 className="truncate text-center text-[16px] font-bold text-[#1C1C1E] dark:text-white">
+            {title}
+          </h3>
           <button
             type="button"
             onClick={onClose}
             aria-label="关闭"
-            className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
+            className="flex h-8 w-8 items-center justify-center rounded-full bg-[#F2F2F7] text-[#6E6E73] transition active:scale-95 dark:bg-[#2C2C2E] dark:text-[#98989D]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="pb-safe flex-1 overflow-y-auto overscroll-contain p-4">
+          <div className="rounded-[20px] bg-white p-4 shadow-none dark:bg-[#1C1C1E]">
+            {children}
+          </div>
+        </div>
+      </div>,
+      document.body
+    );
+  }
+
+  return createPortal(
+    <div
+      data-no-swipe="true"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/55 p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`ksb-sheet-max w-full ${resolvedMaxWidth} flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900`}
+      >
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-6 py-4 dark:border-slate-800">
+          <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">{title}</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
-        <div className="pb-safe overflow-y-auto p-4 sm:p-6">{children}</div>
+        <div className="pb-safe overflow-y-auto overscroll-contain p-6">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

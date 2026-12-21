@@ -1,8 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getAppConfig } from '../config.js';
 import type { DbClient } from '../db/client.js';
 import { assertSafeAiBaseUrl } from '../middleware/security.js';
 import type {
   AIConfig,
+  AiCallFeature,
+  AiDualModelSummary,
+  AiJobTelemetry,
+  AiRepairChangeItem,
+  AiRoleEndpointConfig,
+  AiTelemetryCallEvent,
+  ImportExecutionPlan,
   ImportValidationSummary,
   ParsedQuestionDraft,
   QuestionOption,
@@ -24,6 +32,7 @@ import {
   matchChapterHeading,
   matchSectionTypeHeading,
   parseStructuredAnswerKey,
+  parseStructuredText,
 } from './parser.js';
 
 export interface ResolvedAIConfig {
@@ -31,6 +40,392 @@ export interface ResolvedAIConfig {
   apiKey: string;
   model: string;
   source: 'personal' | 'system' | 'env';
+}
+
+export function extractEndpointHost(baseUrl: string): string {
+  try {
+    const parsed = new URL(normalizeChatUrl(baseUrl));
+    return parsed.host || '';
+  } catch {
+    return '';
+  }
+}
+
+export function estimateTokensFromText(text: string): number {
+  const s = String(text || '');
+  if (!s) return 0;
+  let cjk = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjk += 1;
+    }
+  }
+  const other = Math.max(0, s.length - cjk);
+  return Math.max(1, Math.round(cjk * 1.15 + other / 3.6));
+}
+
+export function createEmptyAiJobTelemetry(overrides?: Partial<AiJobTelemetry>): AiJobTelemetry {
+  return {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    estimated: false,
+    callCount: 0,
+    errorCount: 0,
+    totalLatencyMs: 0,
+    lastLatencyMs: 0,
+    currentTokensPerSec: 0,
+    avgTokensPerSec: 0,
+    peakTokensPerSec: 0,
+    inFlight: false,
+    inFlightStartedAt: null,
+    inFlightElapsedMs: 0,
+    currentPhase: '',
+    modelActual: '',
+    configSource: 'unknown',
+    endpointHost: '',
+    lastCallAt: null,
+    events: [],
+    ...overrides,
+  };
+}
+
+export function normalizeAiJobTelemetry(raw: unknown): AiJobTelemetry {
+  let obj: Record<string, unknown> = {};
+  if (raw && typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      obj = {};
+    }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+
+  const eventsRaw = Array.isArray(obj.events) ? obj.events : [];
+  const events: AiTelemetryCallEvent[] = eventsRaw
+    .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === 'object'))
+    .map((ev, idx) => ({
+      seq: Number(ev.seq ?? idx + 1),
+      phase: String(ev.phase ?? ''),
+      label: String(ev.label ?? ''),
+      model: String(ev.model ?? ''),
+      promptTokens: Number(ev.promptTokens ?? 0),
+      completionTokens: Number(ev.completionTokens ?? 0),
+      totalTokens: Number(ev.totalTokens ?? 0),
+      latencyMs: Number(ev.latencyMs ?? 0),
+      tokensPerSec: Number(ev.tokensPerSec ?? 0),
+      estimated: Boolean(ev.estimated),
+      finishReason: ev.finishReason ? String(ev.finishReason) : undefined,
+      status: ev.status === 'error' ? 'error' : 'ok',
+      errorMessage: ev.errorMessage ? String(ev.errorMessage) : undefined,
+      timestamp: String(ev.timestamp ?? ''),
+    }));
+
+  const inFlight = Boolean(obj.inFlight);
+  const inFlightStartedAt =
+    typeof obj.inFlightStartedAt === 'string' && obj.inFlightStartedAt ? obj.inFlightStartedAt : null;
+  const computedElapsed =
+    inFlight && inFlightStartedAt
+      ? Math.max(0, Date.now() - new Date(inFlightStartedAt).getTime())
+      : 0;
+
+  return createEmptyAiJobTelemetry({
+    promptTokens: Number(obj.promptTokens ?? 0),
+    completionTokens: Number(obj.completionTokens ?? 0),
+    totalTokens: Number(obj.totalTokens ?? 0),
+    estimated: Boolean(obj.estimated),
+    callCount: Number(obj.callCount ?? 0),
+    errorCount: Number(obj.errorCount ?? 0),
+    totalLatencyMs: Number(obj.totalLatencyMs ?? 0),
+    lastLatencyMs: Number(obj.lastLatencyMs ?? 0),
+    currentTokensPerSec: Number(obj.currentTokensPerSec ?? 0),
+    avgTokensPerSec: Number(obj.avgTokensPerSec ?? 0),
+    peakTokensPerSec: Number(obj.peakTokensPerSec ?? 0),
+    inFlight,
+    inFlightStartedAt,
+    inFlightElapsedMs: Number.isFinite(computedElapsed) ? computedElapsed : Number(obj.inFlightElapsedMs ?? 0),
+    currentPhase: String(obj.currentPhase ?? ''),
+    modelActual: String(obj.modelActual ?? ''),
+    configSource:
+      obj.configSource === 'personal' || obj.configSource === 'system' || obj.configSource === 'env'
+        ? obj.configSource
+        : 'unknown',
+    endpointHost: String(obj.endpointHost ?? ''),
+    lastCallAt: typeof obj.lastCallAt === 'string' && obj.lastCallAt ? obj.lastCallAt : null,
+    events,
+    ...(obj.dualModel && typeof obj.dualModel === 'object'
+      ? { dualModel: obj.dualModel as AiDualModelSummary }
+      : {}),
+  });
+}
+
+function roundSpeed(val: number): number {
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  return Math.round(val * 10) / 10;
+}
+
+export class AiTelemetryCollector {
+  private state: AiJobTelemetry;
+  private currentLabel = '';
+
+  constructor(initial?: Partial<AiJobTelemetry>) {
+    this.state = createEmptyAiJobTelemetry(initial);
+  }
+
+  setConfigMeta(meta: { model?: string; source?: 'personal' | 'system' | 'env'; baseUrl?: string }): void {
+    if (meta.model) this.state.modelActual = meta.model;
+    if (meta.source) this.state.configSource = meta.source;
+    if (meta.baseUrl) this.state.endpointHost = extractEndpointHost(meta.baseUrl);
+  }
+
+  setPhase(phase: string, label?: string): void {
+    this.state.currentPhase = phase;
+    if (label !== undefined) {
+      this.currentLabel = label;
+    }
+  }
+
+  setDualModel(summary: AiDualModelSummary): void {
+    this.state.dualModel = {
+      ...summary,
+      ...(summary.plan ? { plan: { ...summary.plan } } : {}),
+    };
+  }
+
+  beginCall(meta: { model: string; baseUrl?: string; phase?: string; label?: string }): void {
+    if (meta.model) this.state.modelActual = meta.model;
+    if (meta.baseUrl && !this.state.endpointHost) {
+      this.state.endpointHost = extractEndpointHost(meta.baseUrl);
+    }
+    if (meta.phase) this.state.currentPhase = meta.phase;
+    if (meta.label !== undefined) this.currentLabel = meta.label;
+    this.state.inFlight = true;
+    this.state.inFlightStartedAt = new Date().toISOString();
+    this.state.inFlightElapsedMs = 0;
+  }
+
+  endCallOk(meta: {
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    latencyMs: number;
+    estimated: boolean;
+    finishReason?: string;
+  }): void {
+    const latencyMs = Math.max(1, Math.round(meta.latencyMs));
+    const completionTokens = Math.max(0, Math.round(meta.completionTokens));
+    const promptTokens = Math.max(0, Math.round(meta.promptTokens));
+    const totalTokens = Math.max(promptTokens + completionTokens, Math.round(meta.totalTokens));
+    const speed = completionTokens > 0 ? roundSpeed(completionTokens / Math.max(0.05, latencyMs / 1000)) : 0;
+    const nowIso = new Date().toISOString();
+
+    this.state.inFlight = false;
+    this.state.inFlightStartedAt = null;
+    this.state.inFlightElapsedMs = 0;
+    this.state.callCount += 1;
+    this.state.promptTokens += promptTokens;
+    this.state.completionTokens += completionTokens;
+    this.state.totalTokens += totalTokens;
+    if (meta.estimated) {
+      this.state.estimated = true;
+    }
+    this.state.totalLatencyMs += latencyMs;
+    this.state.lastLatencyMs = latencyMs;
+    this.state.currentTokensPerSec = speed;
+    this.state.avgTokensPerSec =
+      this.state.totalLatencyMs > 0
+        ? roundSpeed(this.state.completionTokens / (this.state.totalLatencyMs / 1000))
+        : 0;
+    this.state.peakTokensPerSec = Math.max(this.state.peakTokensPerSec, speed);
+    this.state.lastCallAt = nowIso;
+    if (meta.model) this.state.modelActual = meta.model;
+
+    this.pushEvent({
+      seq: this.state.callCount + this.state.errorCount,
+      phase: this.state.currentPhase || 'llm',
+      label: this.currentLabel || `LLM 调用 #${this.state.callCount}`,
+      model: meta.model || this.state.modelActual,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      latencyMs,
+      tokensPerSec: speed,
+      estimated: meta.estimated,
+      finishReason: meta.finishReason,
+      status: 'ok',
+      timestamp: nowIso,
+    });
+  }
+
+  endCallError(meta: {
+    model: string;
+    promptTokens: number;
+    latencyMs: number;
+    errorMessage: string;
+  }): void {
+    const latencyMs = Math.max(1, Math.round(meta.latencyMs));
+    const nowIso = new Date().toISOString();
+    this.state.inFlight = false;
+    this.state.inFlightStartedAt = null;
+    this.state.inFlightElapsedMs = 0;
+    this.state.errorCount += 1;
+    this.state.lastLatencyMs = latencyMs;
+    this.state.currentTokensPerSec = 0;
+    this.state.lastCallAt = nowIso;
+
+    this.pushEvent({
+      seq: this.state.callCount + this.state.errorCount,
+      phase: this.state.currentPhase || 'llm',
+      label: this.currentLabel || `LLM 失败 #${this.state.errorCount}`,
+      model: meta.model || this.state.modelActual,
+      promptTokens: Math.max(0, Math.round(meta.promptTokens)),
+      completionTokens: 0,
+      totalTokens: Math.max(0, Math.round(meta.promptTokens)),
+      latencyMs,
+      tokensPerSec: 0,
+      estimated: true,
+      status: 'error',
+      errorMessage: String(meta.errorMessage || '').slice(0, 240),
+      timestamp: nowIso,
+    });
+  }
+
+  finishJob(finalPhase?: string): void {
+    this.state.inFlight = false;
+    this.state.inFlightStartedAt = null;
+    this.state.inFlightElapsedMs = 0;
+    if (finalPhase) {
+      this.state.currentPhase = finalPhase;
+    }
+  }
+
+  private pushEvent(ev: AiTelemetryCallEvent): void {
+    this.state.events.push(ev);
+    if (this.state.events.length > 40) {
+      this.state.events.splice(0, this.state.events.length - 40);
+    }
+  }
+
+  snapshot(): AiJobTelemetry {
+    const inFlightElapsedMs =
+      this.state.inFlight && this.state.inFlightStartedAt
+        ? Math.max(0, Date.now() - new Date(this.state.inFlightStartedAt).getTime())
+        : 0;
+    return {
+      ...this.state,
+      inFlightElapsedMs: Number.isFinite(inFlightElapsedMs) ? inFlightElapsedMs : 0,
+      events: this.state.events.map((ev) => ({ ...ev })),
+      ...(this.state.dualModel
+        ? {
+            dualModel: {
+              ...this.state.dualModel,
+              ...(this.state.dualModel.plan ? { plan: { ...this.state.dualModel.plan } } : {}),
+            },
+          }
+        : {}),
+    };
+  }
+}
+
+const aiTelemetryStorage = new AsyncLocalStorage<AiTelemetryCollector>();
+
+export function getCurrentAiTelemetryCollector(): AiTelemetryCollector | undefined {
+  return aiTelemetryStorage.getStore();
+}
+
+export function runWithAiTelemetry<T>(
+  collector: AiTelemetryCollector,
+  fn: () => Promise<T>
+): Promise<T> {
+  return aiTelemetryStorage.run(collector, fn);
+}
+
+export interface AiCallLogContext {
+  db: DbClient;
+  userId?: string | null;
+  feature: AiCallFeature;
+  targetType?: string;
+  targetId?: string;
+  targetLabel?: string;
+  configSource?: 'personal' | 'system' | 'env' | 'unknown';
+}
+
+const aiCallContextStorage = new AsyncLocalStorage<AiCallLogContext>();
+
+export function getCurrentAiCallContext(): AiCallLogContext | undefined {
+  return aiCallContextStorage.getStore();
+}
+
+export function runWithAiCallContext<T>(
+  ctx: AiCallLogContext,
+  fn: () => Promise<T>
+): Promise<T> {
+  return aiCallContextStorage.run(ctx, fn);
+}
+
+async function persistAiCallLog(
+  ctx: AiCallLogContext,
+  entry: {
+    model: string;
+    baseUrl: string;
+    configSource?: 'personal' | 'system' | 'env' | 'unknown';
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    estimated: boolean;
+    latencyMs: number;
+    tokensPerSec: number;
+    status: 'ok' | 'error';
+    finishReason?: string;
+    errorMessage?: string;
+  }
+): Promise<void> {
+  try {
+    const endpointHost = extractEndpointHost(entry.baseUrl);
+    const source = entry.configSource || ctx.configSource || 'unknown';
+    await ctx.db.query(
+      `INSERT INTO ai_api_call_logs (
+         user_id, feature, target_type, target_id, target_label,
+         model, config_source, endpoint_host,
+         prompt_tokens, completion_tokens, total_tokens, estimated,
+         latency_ms, tokens_per_sec, status, finish_reason, error_message
+       ) VALUES (
+         $1, $2, $3, $4, $5,
+         $6, $7, $8,
+         $9, $10, $11, $12,
+         $13, $14, $15, $16, $17
+       )`,
+      [
+        ctx.userId || null,
+        ctx.feature || 'other',
+        String(ctx.targetType || '').slice(0, 64),
+        String(ctx.targetId || '').slice(0, 128),
+        String(ctx.targetLabel || '').slice(0, 200),
+        String(entry.model || '').slice(0, 128),
+        source,
+        endpointHost,
+        Math.max(0, Math.round(entry.promptTokens)),
+        Math.max(0, Math.round(entry.completionTokens)),
+        Math.max(0, Math.round(entry.totalTokens)),
+        Boolean(entry.estimated),
+        Math.max(0, Math.round(entry.latencyMs)),
+        Math.max(0, roundSpeed(entry.tokensPerSec)),
+        entry.status === 'error' ? 'error' : 'ok',
+        String(entry.finishReason || '').slice(0, 64),
+        String(entry.errorMessage || '').slice(0, 500),
+      ]
+    );
+  } catch {
+    // 审计日志持久化失败不阻塞主流程
+  }
 }
 
 export function normalizeChatUrl(baseUrl: string): string {
@@ -238,18 +633,136 @@ export function extractJsonObject<T = Record<string, unknown>>(rawText: string):
   throw new Error('AI 返回内容不是合法的 JSON 格式，请重试或换用 deepseek-chat 模型');
 }
 
+function cleanRoleConfig(raw?: AiRoleEndpointConfig | null): AiRoleEndpointConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const baseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '';
+  const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  if (!baseUrl && !apiKey && !model) return undefined;
+  return {
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
 export async function getSystemAIConfig(db: DbClient): Promise<AIConfig> {
   const appCfg = getAppConfig();
   const { rows } = await db.query<{ value: Partial<AIConfig> }>(
     `SELECT value FROM system_settings WHERE key = 'ai_config'`
   );
   const stored = rows[0]?.value ?? {};
+  const importPlanner = cleanRoleConfig(stored.importPlanner);
+  const importExecutor = cleanRoleConfig(stored.importExecutor);
   return {
     baseUrl: (stored.baseUrl || appCfg.deepseekBaseUrl || 'https://api.deepseek.com/v1').trim(),
     apiKey: (stored.apiKey || appCfg.deepseekApiKey || '').trim(),
     model: (stored.model || appCfg.deepseekModel || 'deepseek-chat').trim(),
     allowMemberUseSystemKey: stored.allowMemberUseSystemKey !== false,
+    ...(importPlanner ? { importPlanner } : {}),
+    ...(importExecutor ? { importExecutor } : {}),
+    ...(typeof stored.enableImportPlannerExecutor === 'boolean'
+      ? { enableImportPlannerExecutor: stored.enableImportPlannerExecutor }
+      : {}),
   };
+}
+
+export interface ResolvedImportDualConfig {
+  enabled: boolean;
+  planner: ResolvedAIConfig;
+  executor: ResolvedAIConfig;
+  primary: ResolvedAIConfig;
+}
+
+export function isDualModelConfigured(source?: {
+  model?: string;
+  importPlanner?: AiRoleEndpointConfig;
+  importExecutor?: AiRoleEndpointConfig;
+  enableImportPlannerExecutor?: boolean;
+}): boolean {
+  if (!source) return false;
+  if (source.enableImportPlannerExecutor === false) return false;
+  const mainModel = (source.model || '').trim();
+  const plannerModel = (source.importPlanner?.model || '').trim();
+  const executorModel = (source.importExecutor?.model || '').trim();
+  if (source.enableImportPlannerExecutor === true) {
+    return Boolean(plannerModel || executorModel || mainModel);
+  }
+  const effPlanner = plannerModel || mainModel;
+  const effExecutor = executorModel || mainModel;
+  return Boolean(effPlanner && effExecutor && effPlanner !== effExecutor);
+}
+
+export async function resolveEffectiveImportDualConfig(
+  db: DbClient,
+  userId?: string,
+  options?: { forceDisable?: boolean; forceEnable?: boolean }
+): Promise<ResolvedImportDualConfig> {
+  const primary = await resolveEffectiveAIConfig(db, userId);
+  const sysCfg = await getSystemAIConfig(db);
+
+  let sourceRole: string = 'member';
+  let sourceCfg: {
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+    importPlanner?: AiRoleEndpointConfig;
+    importExecutor?: AiRoleEndpointConfig;
+    enableImportPlannerExecutor?: boolean;
+  } = sysCfg;
+
+  if (userId) {
+    const { rows } = await db.query<{ role: string; settings: UserSettings }>(
+      'SELECT role, settings FROM users WHERE id = $1',
+      [userId]
+    );
+    const userRow = rows[0];
+    if (userRow) {
+      sourceRole = userRow.role || 'member';
+      if (primary.source === 'personal' && userRow.settings?.aiConfig) {
+        sourceCfg = userRow.settings.aiConfig;
+      }
+    }
+  }
+
+  const resolveRoleCfg = async (role?: AiRoleEndpointConfig): Promise<ResolvedAIConfig> => {
+    const rawUrl = (role?.baseUrl || primary.baseUrl).trim();
+    if (role?.baseUrl && sourceRole !== 'admin' && primary.source === 'personal') {
+      await assertSafeAiBaseUrl(rawUrl, { allowPrivate: false });
+    }
+    return {
+      baseUrl: rawUrl,
+      apiKey: (role?.apiKey || primary.apiKey).trim(),
+      model: (role?.model || primary.model).trim(),
+      source: primary.source,
+    };
+  };
+
+  const planner = await resolveRoleCfg(sourceCfg.importPlanner);
+  const executor = await resolveRoleCfg(sourceCfg.importExecutor);
+
+  let enabled = false;
+  if (options?.forceDisable) {
+    enabled = false;
+  } else if (sourceCfg.enableImportPlannerExecutor === false) {
+    enabled = false;
+  } else {
+    const hasDistinctModels = planner.model !== executor.model;
+    const explicitEnabled = sourceCfg.enableImportPlannerExecutor === true;
+    const hasRoleOverride = Boolean(
+      sourceCfg.importPlanner?.model?.trim() ||
+        sourceCfg.importExecutor?.model?.trim() ||
+        sourceCfg.importPlanner?.baseUrl?.trim() ||
+        sourceCfg.importExecutor?.baseUrl?.trim()
+    );
+    if (explicitEnabled || hasDistinctModels) {
+      enabled = true;
+    } else if (options?.forceEnable && hasRoleOverride) {
+      enabled = true;
+    }
+  }
+
+  return { enabled, planner, executor, primary };
 }
 
 export async function resolveEffectiveAIConfig(
@@ -295,9 +808,13 @@ export async function resolveEffectiveAIConfig(
   };
 }
 
-interface ChatMessage {
+export type ChatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } };
+
+export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
-  content: string;
+  content: string | ChatContentPart[];
 }
 
 function createTaggedAiError(message: string, code?: string): Error {
@@ -328,10 +845,37 @@ function extractMessageText(rawContent: unknown): string {
   return '';
 }
 
+interface ParsedUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+function parseUsageObject(rawUsage: unknown): ParsedUsage | undefined {
+  if (!rawUsage || typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return undefined;
+  const u = rawUsage as Record<string, unknown>;
+  const promptTokens = Number(u.prompt_tokens ?? u.input_tokens ?? 0);
+  const completionTokens = Number(u.completion_tokens ?? u.output_tokens ?? 0);
+  const totalTokens = Number(u.total_tokens ?? promptTokens + completionTokens);
+  if (
+    !Number.isFinite(promptTokens) ||
+    !Number.isFinite(completionTokens) ||
+    (promptTokens <= 0 && completionTokens <= 0 && totalTokens <= 0)
+  ) {
+    return undefined;
+  }
+  return {
+    promptTokens: Math.max(0, Math.round(promptTokens)),
+    completionTokens: Math.max(0, Math.round(completionTokens)),
+    totalTokens: Math.max(0, Math.round(totalTokens || promptTokens + completionTokens)),
+  };
+}
+
 function parseUpstreamCompletionPayload(rawBody: string): {
   content: string;
   reasoningContent: string;
   finishReason?: string;
+  usage?: ParsedUsage;
 } {
   try {
     const data = JSON.parse(rawBody) as Record<string, unknown>;
@@ -353,14 +897,16 @@ function parseUpstreamCompletionPayload(rawBody: string): {
       typeof choice?.finish_reason === 'string' && choice.finish_reason
         ? choice.finish_reason
         : undefined;
+    const usage = parseUsageObject(data.usage);
 
-    return { content, reasoningContent, finishReason };
+    return { content, reasoningContent, finishReason, usage };
   } catch {
     // 兼容部分反向代理即使未传 stream:true 仍以 SSE data: 分片返回的情况
     if (/(?:^|\n)\s*data:\s*/.test(rawBody)) {
       let content = '';
       let reasoningContent = '';
       let finishReason: string | undefined;
+      let usage: ParsedUsage | undefined;
       let parsedChunks = 0;
 
       for (const rawLine of rawBody.split('\n')) {
@@ -371,6 +917,8 @@ function parseUpstreamCompletionPayload(rawBody: string): {
         try {
           const chunk = JSON.parse(payloadText) as Record<string, unknown>;
           parsedChunks += 1;
+          const chunkUsage = parseUsageObject(chunk.usage);
+          if (chunkUsage) usage = chunkUsage;
           const choices = Array.isArray(chunk.choices)
             ? (chunk.choices as Array<Record<string, unknown>>)
             : [];
@@ -393,7 +941,7 @@ function parseUpstreamCompletionPayload(rawBody: string): {
       }
 
       if (parsedChunks > 0) {
-        return { content, reasoningContent, finishReason };
+        return { content, reasoningContent, finishReason, usage };
       }
     }
 
@@ -459,11 +1007,64 @@ async function sendSingleCompletionRequest(
   }
 }
 
-export async function callDeepSeekChat(
-  config: { baseUrl: string; apiKey: string; model: string },
+type ChatCompletionTestRunner = (
+  config: { baseUrl: string; apiKey: string; model: string; source?: 'personal' | 'system' | 'env' },
   messages: ChatMessage[],
   options?: { temperature?: number; maxTokens?: number; jsonMode?: boolean; signal?: AbortSignal }
-): Promise<{ content: string; latencyMs: number; finishReason?: string }> {
+) => Promise<{ content: string; usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number } }>;
+
+let chatCompletionRunnerForTesting: ChatCompletionTestRunner | null = null;
+
+export function setChatCompletionRunnerForTesting(runner: ChatCompletionTestRunner | null): void {
+  chatCompletionRunnerForTesting = runner;
+}
+
+export async function callDeepSeekChat(
+  config: { baseUrl: string; apiKey: string; model: string; source?: 'personal' | 'system' | 'env' },
+  messages: ChatMessage[],
+  options?: { temperature?: number; maxTokens?: number; jsonMode?: boolean; signal?: AbortSignal }
+): Promise<{
+  content: string;
+  latencyMs: number;
+  finishReason?: string;
+  usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+}> {
+  const collector = aiTelemetryStorage.getStore();
+  const estimatedPromptForTest = messages.reduce((sum, m) => {
+    if (typeof m.content === 'string') return sum + estimateTokensFromText(m.content);
+    if (Array.isArray(m.content)) {
+      return (
+        sum +
+        m.content.reduce(
+          (inner, part) =>
+            inner + (part.type === 'image_url' ? 765 : estimateTokensFromText(part.text || '')),
+          0
+        )
+      );
+    }
+    return sum;
+  }, 0);
+  if (chatCompletionRunnerForTesting) {
+    const started = Date.now();
+    const res = await chatCompletionRunnerForTesting(config, messages, options);
+    const latencyMs = Math.max(1, Date.now() - started);
+    const promptTokens = res.usage?.promptTokens ?? estimatedPromptForTest;
+    const completionTokens = res.usage?.completionTokens ?? estimateTokensFromText(res.content);
+    const totalTokens = res.usage?.totalTokens ?? promptTokens + completionTokens;
+    collector?.endCallOk({
+      model: (config.model || 'deepseek-chat').trim(),
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      latencyMs,
+      estimated: !res.usage,
+    });
+    return {
+      content: res.content,
+      latencyMs,
+      usage: { promptTokens, completionTokens, totalTokens },
+    };
+  }
   const url = normalizeChatUrl(config.baseUrl);
   const modelName = (config.model || 'deepseek-chat').trim() || 'deepseek-chat';
   const isReasoner = modelName.toLowerCase().includes('reasoner');
@@ -472,6 +1073,27 @@ export async function callDeepSeekChat(
   let includeResponseFormat = Boolean(options?.jsonMode && !isReasoner);
   let downgradedMaxTokens = false;
   let retriedEmpty = false;
+  const callCtx = aiCallContextStorage.getStore();
+  const estimatedPromptTokens =
+    collector || callCtx
+      ? messages.reduce((sum, m) => {
+          if (typeof m.content === 'string') {
+            return sum + estimateTokensFromText(m.content);
+          }
+          if (Array.isArray(m.content)) {
+            return (
+              sum +
+              m.content.reduce(
+                (inner, part) =>
+                  inner +
+                  (part.type === 'image_url' ? 765 : estimateTokensFromText(part.text || '')),
+                0
+              )
+            );
+          }
+          return sum;
+        }, 0)
+      : 0;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (options?.signal?.aborted) {
@@ -493,12 +1115,44 @@ export async function callDeepSeekChat(
       }
     }
 
-    const { ok, status, rawBody, latencyMs } = await sendSingleCompletionRequest(
-      url,
-      config.apiKey,
-      body,
-      options?.signal
-    );
+    collector?.beginCall({ model: modelName, baseUrl: config.baseUrl });
+    const reqStartedAt = Date.now();
+    let reqRes: { ok: boolean; status: number; rawBody: string; latencyMs: number };
+    try {
+      reqRes = await sendSingleCompletionRequest(
+        url,
+        config.apiKey,
+        body,
+        options?.signal
+      );
+    } catch (reqErr) {
+      const errLatency = Date.now() - reqStartedAt;
+      const errMsg = reqErr instanceof Error ? reqErr.message : 'AI 请求失败';
+      collector?.endCallError({
+        model: modelName,
+        promptTokens: estimatedPromptTokens,
+        latencyMs: errLatency,
+        errorMessage: errMsg,
+      });
+      if (callCtx) {
+        await persistAiCallLog(callCtx, {
+          model: modelName,
+          baseUrl: config.baseUrl,
+          configSource: config.source,
+          promptTokens: estimatedPromptTokens,
+          completionTokens: 0,
+          totalTokens: estimatedPromptTokens,
+          estimated: true,
+          latencyMs: errLatency,
+          tokensPerSec: 0,
+          status: 'error',
+          errorMessage: errMsg,
+        });
+      }
+      throw reqErr;
+    }
+
+    const { ok, status, rawBody, latencyMs } = reqRes;
 
     if (!ok) {
       if (
@@ -507,6 +1161,28 @@ export async function callDeepSeekChat(
         reqMaxTokens > 8192 &&
         /(?:max_tokens|8192)/i.test(rawBody)
       ) {
+        const retryMsg = `HTTP 400 max_tokens=${reqMaxTokens} 自动降级重试`;
+        collector?.endCallError({
+          model: modelName,
+          promptTokens: estimatedPromptTokens,
+          latencyMs,
+          errorMessage: retryMsg,
+        });
+        if (callCtx) {
+          await persistAiCallLog(callCtx, {
+            model: modelName,
+            baseUrl: config.baseUrl,
+            configSource: config.source,
+            promptTokens: estimatedPromptTokens,
+            completionTokens: 0,
+            totalTokens: estimatedPromptTokens,
+            estimated: true,
+            latencyMs,
+            tokensPerSec: 0,
+            status: 'error',
+            errorMessage: retryMsg,
+          });
+        }
         downgradedMaxTokens = true;
         reqMaxTokens = 8192;
         continue;
@@ -521,16 +1197,109 @@ export async function callDeepSeekChat(
       } catch {
         if (rawBody) errMsg = `${errMsg}: ${rawBody.slice(0, 200)}`;
       }
+      collector?.endCallError({
+        model: modelName,
+        promptTokens: estimatedPromptTokens,
+        latencyMs,
+        errorMessage: errMsg,
+      });
+      if (callCtx) {
+        await persistAiCallLog(callCtx, {
+          model: modelName,
+          baseUrl: config.baseUrl,
+          configSource: config.source,
+          promptTokens: estimatedPromptTokens,
+          completionTokens: 0,
+          totalTokens: estimatedPromptTokens,
+          estimated: true,
+          latencyMs,
+          tokensPerSec: 0,
+          status: 'error',
+          errorMessage: errMsg,
+        });
+      }
       throw new Error(errMsg);
     }
 
-    const { content, reasoningContent, finishReason } = parseUpstreamCompletionPayload(rawBody);
+    const { content, reasoningContent, finishReason, usage } =
+      parseUpstreamCompletionPayload(rawBody);
+
+    const recordUsageSuccess = async (outText: string) => {
+      if (!collector && !callCtx) return;
+      const promptTokens = usage?.promptTokens ?? estimatedPromptTokens;
+      const completionTokens =
+        usage?.completionTokens ?? estimateTokensFromText(outText || content);
+      const totalTokens = usage?.totalTokens ?? promptTokens + completionTokens;
+      const estimated = !usage;
+      const speed =
+        completionTokens > 0
+          ? roundSpeed(completionTokens / Math.max(0.05, latencyMs / 1000))
+          : 0;
+      collector?.endCallOk({
+        model: modelName,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        latencyMs,
+        estimated,
+        finishReason,
+      });
+      if (callCtx) {
+        await persistAiCallLog(callCtx, {
+          model: modelName,
+          baseUrl: config.baseUrl,
+          configSource: config.source,
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          estimated,
+          latencyMs,
+          tokensPerSec: speed,
+          status: 'ok',
+          finishReason,
+        });
+      }
+    };
+
     if (content.trim().length > 0) {
-      return { content, latencyMs, finishReason };
+      const promptTokens = usage?.promptTokens ?? estimatedPromptTokens;
+      const completionTokens =
+        usage?.completionTokens ?? estimateTokensFromText(reasoningContent ? `${reasoningContent}\n${content}` : content);
+      const totalTokens = usage?.totalTokens ?? promptTokens + completionTokens;
+      await recordUsageSuccess(reasoningContent ? `${reasoningContent}\n${content}` : content);
+      return {
+        content,
+        latencyMs,
+        finishReason,
+        usage: { promptTokens, completionTokens, totalTokens },
+      };
     }
 
     // 首次正文为空时：思考耗尽 length 则自动扩容 max_tokens 并去掉 response_format 重试；否则短暂停顿重试
     if (!retriedEmpty && !options?.signal?.aborted) {
+      const retryErrMsg = `空正文重试 (finish_reason=${finishReason || 'unknown'})`;
+      collector?.endCallError({
+        model: modelName,
+        promptTokens: usage?.promptTokens ?? estimatedPromptTokens,
+        latencyMs,
+        errorMessage: retryErrMsg,
+      });
+      if (callCtx) {
+        await persistAiCallLog(callCtx, {
+          model: modelName,
+          baseUrl: config.baseUrl,
+          configSource: config.source,
+          promptTokens: usage?.promptTokens ?? estimatedPromptTokens,
+          completionTokens: 0,
+          totalTokens: usage?.promptTokens ?? estimatedPromptTokens,
+          estimated: !usage,
+          latencyMs,
+          tokensPerSec: 0,
+          status: 'error',
+          finishReason,
+          errorMessage: retryErrMsg,
+        });
+      }
       retriedEmpty = true;
       if (finishReason === 'length' || reasoningContent.trim().length > 0) {
         if (!downgradedMaxTokens) {
@@ -548,10 +1317,43 @@ export async function callDeepSeekChat(
     if (reasoningContent.trim().length > 0 && finishReason !== 'length' && options?.jsonMode) {
       try {
         extractJsonObject(reasoningContent);
-        return { content: reasoningContent, latencyMs, finishReason };
+        const promptTokens = usage?.promptTokens ?? estimatedPromptTokens;
+        const completionTokens = usage?.completionTokens ?? estimateTokensFromText(reasoningContent);
+        const totalTokens = usage?.totalTokens ?? promptTokens + completionTokens;
+        await recordUsageSuccess(reasoningContent);
+        return {
+          content: reasoningContent,
+          latencyMs,
+          finishReason,
+          usage: { promptTokens, completionTokens, totalTokens },
+        };
       } catch {
         // 思考文本中不含完整 JSON，继续抛出明确错误
       }
+    }
+
+    const emptyErrMsg = `空响应 (${finishReason || 'unknown'})`;
+    collector?.endCallError({
+      model: modelName,
+      promptTokens: usage?.promptTokens ?? estimatedPromptTokens,
+      latencyMs,
+      errorMessage: emptyErrMsg,
+    });
+    if (callCtx) {
+      await persistAiCallLog(callCtx, {
+        model: modelName,
+        baseUrl: config.baseUrl,
+        configSource: config.source,
+        promptTokens: usage?.promptTokens ?? estimatedPromptTokens,
+        completionTokens: 0,
+        totalTokens: usage?.promptTokens ?? estimatedPromptTokens,
+        estimated: !usage,
+        latencyMs,
+        tokensPerSec: 0,
+        status: 'error',
+        finishReason,
+        errorMessage: emptyErrMsg,
+      });
     }
 
     if (finishReason === 'length' && reasoningContent.trim().length > 0) {
@@ -940,12 +1742,204 @@ export interface AiExtractOptions {
   autoInferMissingAnswer?: boolean;
   existingFingerprints?: Set<string>;
   signal?: AbortSignal;
+  plannerConfig?: ResolvedAIConfig;
+  executorConfig?: ResolvedAIConfig;
+  usePlannerExecutor?: boolean;
   onProgress?: (event: {
-    phase: 'starting' | 'extracting' | 'validating';
+    phase: 'starting' | 'planning' | 'extracting' | 'reviewing' | 'validating';
     chunkIndex: number;
     totalChunks: number;
     chunkDrafts?: ParsedQuestionDraft[];
+    plan?: ImportExecutionPlan;
+    message?: string;
+    reviewedCount?: number;
   }) => void | Promise<void>;
+}
+
+function normalizeStringList(raw: unknown, maxLen = 8): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map((x) => String(x ?? '').trim())
+        .filter(Boolean)
+    )
+  ).slice(0, maxLen);
+}
+
+function buildFallbackImportPlan(reason: string): ImportExecutionPlan {
+  return {
+    documentProfile: '通用题库/试卷文档（默认策略）',
+    recommendedChunkSize: 2000,
+    chapterStructure: [],
+    skipPatterns: ['页码', '页眉页脚', '无关封面水印'],
+    questionBoundaryRule: '按题号与章节/大题型标题逐题切分，保持子问与选项完整',
+    answerMappingRule: '优先读取题内答案；若有文末集中答案区则按章节/题型/题号精确对齐',
+    typeInferenceRule: '依据大题标题、选项特征、填空空位与答案形态判定单选/多选/判断/填空/简答',
+    specialDirectives: ['原位保留所有 ![题图](/api/media/...) 图片标记'],
+    needPlannerReview: true,
+    fallbackReason: reason,
+  };
+}
+
+function formatPlanDirectivesForExecutor(plan?: ImportExecutionPlan): string {
+  if (!plan) return '';
+  const lines: string[] = [
+    `【决策者制定的本文档抽取方案（请严格遵守）】`,
+    `- 文档特征：${plan.documentProfile}`,
+  ];
+  if (plan.chapterStructure.length > 0) {
+    lines.push(`- 章节体系：${plan.chapterStructure.join(' / ')}`);
+  }
+  if (plan.skipPatterns.length > 0) {
+    lines.push(`- 忽略/跳过内容：${plan.skipPatterns.join('；')}`);
+  }
+  if (plan.questionBoundaryRule) {
+    lines.push(`- 切题边界规则：${plan.questionBoundaryRule}`);
+  }
+  if (plan.answerMappingRule) {
+    lines.push(`- 答案匹配规则：${plan.answerMappingRule}`);
+  }
+  if (plan.typeInferenceRule) {
+    lines.push(`- 题型判定规则：${plan.typeInferenceRule}`);
+  }
+  if (plan.specialDirectives.length > 0) {
+    lines.push(`- 特别指令：${plan.specialDirectives.join('；')}`);
+  }
+  return `\n${lines.join('\n')}\n`;
+}
+
+export async function planImportStrategy(
+  plannerConfig: ResolvedAIConfig,
+  rawText: string,
+  meta: {
+    defaultChapter?: string;
+    detectedAnswerKey?: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<{
+  plan: ImportExecutionPlan;
+  tokens: number;
+  usedFallback: boolean;
+}> {
+  const collector = aiTelemetryStorage.getStore();
+  collector?.setPhase('planning', `决策者全局规划 (${plannerConfig.model})`);
+
+  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+  const detectedChapters: string[] = [];
+  const detectedSections: string[] = [];
+  for (const rawLine of lines) {
+    const t = rawLine.trim();
+    if (!t) continue;
+    const ch = matchChapterHeading(t);
+    if (ch && !detectedChapters.includes(ch)) detectedChapters.push(ch);
+    const sec = matchSectionTypeHeading(t);
+    if (sec && !detectedSections.includes(t)) detectedSections.push(t);
+  }
+
+  let ruleSummaryText = '未运行';
+  try {
+    const quickDrafts = parseStructuredText(rawText, meta.defaultChapter || '');
+    const errCount = quickDrafts.filter((d) => d.errors.length > 0).length;
+    const warnCount = quickDrafts.filter((d) => d.warnings.length > 0).length;
+    const sampleErrs = quickDrafts
+      .filter((d) => d.errors.length > 0)
+      .slice(0, 3)
+      .map((d) => `${d.type}:${d.errors[0]}`);
+    ruleSummaryText = `规则预检 ${quickDrafts.length} 题（报错 ${errCount}，警告 ${warnCount}${
+      sampleErrs.length > 0 ? `，示例：${sampleErrs.join('；')}` : ''
+    }）`;
+  } catch {
+    ruleSummaryText = '规则预检异常';
+  }
+
+  const totalLen = rawText.length;
+  const head = rawText.slice(0, 900);
+  const midStart = Math.max(900, Math.floor(totalLen * 0.45) - 350);
+  const mid = totalLen > 1600 ? rawText.slice(midStart, midStart + 700) : '';
+  const tail = totalLen > 2300 ? rawText.slice(Math.max(midStart + 700, totalLen - 700)) : '';
+  const hasImages = /!\[[^\]]*\]\([^)]+\)/.test(rawText);
+  const hasCode = /```|(?:public\s+class|def\s+\w+\s*\(|#include\s*<)/.test(rawText);
+
+  const scoutPrompt = `你是题库导题系统的【决策者 / 总规划师】。请根据下方文档侦察摘要，为下游【执行者（高性价比模型）】制定一份紧凑、精确、零废话的 JSON 抽取执行方案，使执行者少走弯路、避免拆错题或漏答案。
+
+【文档侦察统计】
+- 总字符数：${totalLen}，总行数：${lines.length}
+- 默认章节：${meta.defaultChapter || '（未指定）'}
+- 已识别章节标题（${detectedChapters.length} 个）：${detectedChapters.slice(0, 12).join(' | ') || '无'}
+- 已识别大题型标题：${detectedSections.slice(0, 10).join(' | ') || '无'}
+- 是否检测到文末集中答案区：${meta.detectedAnswerKey ? '是' : '否'}
+- 是否包含题图占位符 (![题图]...)：${hasImages ? '是' : '否'}
+- 是否包含程序代码：${hasCode ? '是' : '否'}
+- ${ruleSummaryText}（注：快速正则预检统计仅供参考，非标准排版下可能存在多拆或漏拆，一切以原文实际题目为准）
+
+【文档首部采样】
+${head}
+${mid ? `\n【文档中部采样】\n${mid}\n` : ''}${tail ? `\n【文档尾部采样】\n${tail}\n` : ''}
+
+严格只输出单个合法 JSON 对象：
+{
+  "documentProfile": "一句话描述文档类型、学科、排版特征与难点",
+  "recommendedChunkSize": 2000,
+  "chapterStructure": ["章节1", "章节2"],
+  "skipPatterns": ["需要跳过的页眉页脚/讲义说明特征"],
+  "questionBoundaryRule": "精确说明如何识别新题起点与题内子问",
+  "answerMappingRule": "精确说明答案所在位置与提取/匹配规则（若调用方允许合理推导且纯文本客观题确无答案，可结合学科常识补充并附推导说明；若题干依赖看不到的图片信息则留空待人工复核）",
+  "typeInferenceRule": "精确说明单选/多选/判断/填空/简答的判定要点",
+  "specialDirectives": ["例如：保留全部 ![题图](...)；代码按2空格围栏格式化"],
+  "needPlannerReview": true
+}
+要求：recommendedChunkSize 必须在 1200 到 3600 之间（代码/公式/超长题建议 1400~1800，短选择题建议 2400~3200）。`;
+
+  try {
+    const res = await callDeepSeekChat(
+      plannerConfig,
+      [
+        {
+          role: 'system',
+          content: '你是题库导题总规划师。严格只输出单个合法 JSON 对象，不含任何额外文字。',
+        },
+        { role: 'user', content: scoutPrompt },
+      ],
+      { temperature: 0.1, jsonMode: true, maxTokens: 2048, signal: meta.signal }
+    );
+    const parsed = extractJsonObject<Record<string, unknown>>(res.content);
+    const rawChunk = Number(parsed.recommendedChunkSize);
+    const recommendedChunkSize = Number.isFinite(rawChunk)
+      ? Math.min(3600, Math.max(1200, Math.round(rawChunk)))
+      : 2000;
+    const plan: ImportExecutionPlan = {
+      documentProfile:
+        String(parsed.documentProfile || '').trim().slice(0, 200) ||
+        '已自动识别的混合题库文档',
+      recommendedChunkSize,
+      chapterStructure:
+        normalizeStringList(parsed.chapterStructure, 16).length > 0
+          ? normalizeStringList(parsed.chapterStructure, 16)
+          : detectedChapters.slice(0, 12),
+      skipPatterns: normalizeStringList(parsed.skipPatterns, 8),
+      questionBoundaryRule: String(parsed.questionBoundaryRule || '').trim().slice(0, 280),
+      answerMappingRule: String(parsed.answerMappingRule || '').trim().slice(0, 280),
+      typeInferenceRule: String(parsed.typeInferenceRule || '').trim().slice(0, 280),
+      specialDirectives: normalizeStringList(parsed.specialDirectives, 8),
+      needPlannerReview: parsed.needPlannerReview !== false,
+    };
+    return {
+      plan,
+      tokens: res.usage?.totalTokens ?? estimateTokensFromText(scoutPrompt + res.content),
+      usedFallback: false,
+    };
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError' || meta.signal?.aborted) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : '决策者规划失败';
+    return {
+      plan: buildFallbackImportPlan(`决策者规划异常已安全降级：${reason.slice(0, 120)}`),
+      tokens: 0,
+      usedFallback: true,
+    };
+  }
 }
 
 function splitChunkInHalf(chunkText: string): [string, string] | null {
@@ -1011,21 +2005,66 @@ export async function aiExtractQuestionsFromText(
   canonicalText: string;
   chunksProcessed: number;
   detectedAnswerKey: boolean;
+  dualModel?: AiDualModelSummary;
 }> {
   const defaultChapter = (options.defaultChapter || '').trim();
   const preserveOriginalWording = options.preserveOriginalWording !== false;
   const autoGenerateExplanation = options.autoGenerateExplanation !== false;
   const autoInferMissingAnswer = Boolean(options.autoInferMissingAnswer);
 
+  const useDual = Boolean(options.usePlannerExecutor);
+  const plannerCfg = options.plannerConfig || config;
+  const executorCfg = options.executorConfig || config;
+  const collector = aiTelemetryStorage.getStore();
+
+  let plannerCalls = 0;
+  let executorCalls = 0;
+  let plannerTokens = 0;
+  let executorTokens = 0;
+  let reviewedCount = 0;
+  let executionPlan: ImportExecutionPlan | undefined;
+
   const { bodyText, answerKeyText } = extractAnswerKeySection(rawText);
   const detectedAnswerKey = Boolean(answerKeyText);
-  const chunks = splitTextIntoChunks(bodyText || rawText);
+
+  if (useDual) {
+    await options.onProgress?.({
+      phase: 'planning',
+      chunkIndex: 0,
+      totalChunks: 0,
+      message: `决策者模型 (${plannerCfg.model}) 正在侦察文档结构与制定抽取方案...`,
+    });
+    const planRes = await planImportStrategy(plannerCfg, bodyText || rawText, {
+      defaultChapter,
+      detectedAnswerKey,
+      signal: options.signal,
+    });
+    executionPlan = planRes.plan;
+    if (!planRes.usedFallback) {
+      plannerCalls += 1;
+      plannerTokens += planRes.tokens;
+    }
+    await options.onProgress?.({
+      phase: 'planning',
+      chunkIndex: 0,
+      totalChunks: 0,
+      plan: executionPlan,
+      message: executionPlan.fallbackReason
+        ? `决策者已降级默认策略，交由执行者 (${executorCfg.model}) 处理`
+        : `决策者规划完成：${executionPlan.documentProfile}（推荐分块 ${executionPlan.recommendedChunkSize} 字）`,
+    });
+  }
+
+  const chunkSize = executionPlan?.recommendedChunkSize ?? 2000;
+  const chunks = splitTextIntoChunks(bodyText || rawText, chunkSize);
   const collectedWithMeta: AiDraftWithMeta[] = [];
+  const planDirectiveBlock = useDual ? formatPlanDirectivesForExecutor(executionPlan) : '';
 
   await options.onProgress?.({
     phase: 'starting',
     chunkIndex: 0,
     totalChunks: chunks.length,
+    ...(executionPlan ? { plan: executionPlan } : {}),
   });
 
   const buildChunkPrompt = (chunk: string, chunkLabel: string, scopedAnswerKey: string) =>
@@ -1042,6 +2081,7 @@ export async function aiExtractQuestionsFromText(
      * 若选择题明确包含 ≥2 个正确选项，type 必须设为 "multiple"，严禁标为 "single"。
    - "stem": 题干正文。
      * 去掉前导序号（如 "1." / "(1)" / "第1题："）和题型标签（如 "[单选]"）；修复 OCR/PDF 异常断行；填空空位统一写成 "（____）"；${preserveOriginalWording ? '其余文字务必忠实保留原题措辞，不要随意改写。' : '可适度润色不通顺语句。'}
+     * **题图保留规范（关键）**：若原文或选项、解析中已含有 Markdown 图片标记（如 \`![题图](/api/media/...)\`），必须在对应的 stem、options 或 explanation 原位完整保留，严禁删除或改写图片路径。
      * **代码格式化规范（关键）**：若题干或解析中包含多行/多语句代码（如 Java/C/C++/Python/JS/SQL），必须完整包裹在标准围栏代码块中（示例：\`\`\`java\\npublic class Test {\\n  ...\\n}\\n\`\`\`），采用 **2 空格标准缩进**、控制关键字与运算符空格规范（如 \`if (a == 1) {\`、\`boolean b = false;\`）；短代码片段或变量/表达式使用行内反引号 \`int a = 1;\` 包裹。
    - "options":
      * single / multiple: 必须为对象数组 [{"key":"A","content":"..."}, {"key":"B","content":"..."}]（保留原文全部选项，去掉 "A." 等前缀，严禁把选项本身写成字母答案或合并多个选项）
@@ -1089,7 +2129,7 @@ export async function aiExtractQuestionsFromText(
     }
   ]
 }
-${
+${planDirectiveBlock}${
   scopedAnswerKey
     ? `\n【本段关联的原文集中参考答案区（请优先按「章节 -> 题型 -> 原题号 sourceNumber」精准核对并回填答案，严禁跨章节借用）】\n"""\n${scopedAnswerKey}\n"""\n`
     : ''
@@ -1112,8 +2152,13 @@ ${chunk}
     }
 
     try {
-      const { content } = await callDeepSeekChat(
-        config,
+      const targetCfg = useDual ? executorCfg : config;
+      collector?.setPhase(
+        'extracting',
+        useDual ? `执行者 · ${chunkLabel}` : chunkLabel
+      );
+      const callRes = await callDeepSeekChat(
+        targetCfg,
         [
           {
             role: 'system',
@@ -1124,8 +2169,12 @@ ${chunk}
         ],
         { temperature: 0, jsonMode: true, maxTokens: 16384, signal: options.signal }
       );
+      if (useDual) {
+        executorCalls += 1;
+        executorTokens += callRes.usage?.totalTokens ?? 0;
+      }
 
-      const parsed = extractJsonObject<{ questions?: unknown[] }>(content);
+      const parsed = extractJsonObject<{ questions?: unknown[] }>(callRes.content);
       const items = Array.isArray(parsed)
         ? parsed
         : Array.isArray(parsed.questions)
@@ -1239,21 +2288,81 @@ ${chunk}
 
   let validated = validateDraftBatch(alignedDrafts, options.existingFingerprints);
 
-  // 开启自动补全缺失答案时，若仍有格式错误残缺草稿（不超过 24 题），自动走一轮 AI 定向修复
-  const errorCount = validated.drafts.filter((d) => d.errors.length > 0).length;
-  if (autoInferMissingAnswer && errorCount > 0 && errorCount <= 24 && !options.signal?.aborted) {
-    try {
-      const repaired = await aiRepairQuestions(config, validated.drafts, {
-        fillMissingExplanation: autoGenerateExplanation,
-        existingFingerprints: options.existingFingerprints,
+  // 阶段 3（决策者-执行者模式）：仅筛选存在报错或填空空位不匹配警告的疑难题目交由决策者强模型定向终审
+  if (useDual && executionPlan?.needPlannerReview !== false && !options.signal?.aborted) {
+    const suspectIndices: number[] = [];
+    validated.drafts.forEach((d, idx) => {
+      const hasSlotMismatch = d.warnings.some((w) => w.includes('填空位'));
+      if (d.errors.length > 0 || hasSlotMismatch) {
+        suspectIndices.push(idx);
+      }
+    });
+    const reviewIndices = suspectIndices.slice(0, 24);
+    if (reviewIndices.length > 0) {
+      await options.onProgress?.({
+        phase: 'reviewing',
+        chunkIndex: chunks.length,
+        totalChunks: chunks.length,
+        reviewedCount: reviewIndices.length,
+        message: `决策者模型 (${plannerCfg.model}) 正在对 ${reviewIndices.length} 道疑难/报错题执行定向终审复核...`,
       });
-      validated = {
-        drafts: repaired.drafts,
-        summary: repaired.summary,
-      };
-    } catch {
-      // 定向修复失败时保留已抽取的校验结果
+      collector?.setPhase('reviewing', `决策者终审复核 (${reviewIndices.length} 题)`);
+      try {
+        const reviewed = await aiRepairQuestions(plannerCfg, validated.drafts, {
+          onlyIndices: reviewIndices,
+          fillMissingExplanation: autoGenerateExplanation,
+          existingFingerprints: options.existingFingerprints,
+          signal: options.signal,
+        });
+        validated = {
+          drafts: reviewed.drafts,
+          summary: reviewed.summary,
+        };
+        reviewedCount = reviewed.repairedCount;
+        plannerCalls += reviewed.plannerCalls ?? 0;
+        plannerTokens += reviewed.plannerTokens ?? 0;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError' || options.signal?.aborted) {
+          throw err;
+        }
+        // 终审失败保留执行者已抽取结果
+      }
     }
+  } else {
+    // 开启自动补全缺失答案时，若仍有格式错误残缺草稿（不超过 24 题），自动走一轮 AI 定向修复
+    const errorCount = validated.drafts.filter((d) => d.errors.length > 0).length;
+    if (autoInferMissingAnswer && errorCount > 0 && errorCount <= 24 && !options.signal?.aborted) {
+      try {
+        const repaired = await aiRepairQuestions(config, validated.drafts, {
+          fillMissingExplanation: autoGenerateExplanation,
+          existingFingerprints: options.existingFingerprints,
+        });
+        validated = {
+          drafts: repaired.drafts,
+          summary: repaired.summary,
+        };
+      } catch {
+        // 定向修复失败时保留已抽取的校验结果
+      }
+    }
+  }
+
+  const dualModelSummary: AiDualModelSummary | undefined = useDual
+    ? {
+        enabled: true,
+        plannerModel: plannerCfg.model,
+        executorModel: executorCfg.model,
+        ...(executionPlan ? { plan: executionPlan } : {}),
+        plannerCalls,
+        executorCalls,
+        plannerTokens,
+        executorTokens,
+        reviewedCount,
+      }
+    : undefined;
+
+  if (dualModelSummary) {
+    collector?.setDualModel(dualModelSummary);
   }
 
   return {
@@ -1262,57 +2371,195 @@ ${chunk}
     canonicalText: formatDraftsToCanonicalText(validated.drafts),
     chunksProcessed: chunks.length,
     detectedAnswerKey,
+    ...(dualModelSummary ? { dualModel: dualModelSummary } : {}),
   };
+}
+
+export interface AiRepairProgressEvent {
+  phase: 'starting' | 'batch' | 'done';
+  batchIndex: number;
+  totalBatches: number;
+  processedCount: number;
+  totalTargetCount: number;
+  repairedCount: number;
+  message: string;
+  batchChanges?: AiRepairChangeItem[];
 }
 
 export async function aiRepairQuestions(
   config: ResolvedAIConfig,
   drafts: ParsedQuestionDraft[],
-  options?: { fillMissingExplanation?: boolean; existingFingerprints?: Set<string> }
+  options?: {
+    fillMissingExplanation?: boolean;
+    existingFingerprints?: Set<string>;
+    signal?: AbortSignal;
+    plannerConfig?: ResolvedAIConfig;
+    executorConfig?: ResolvedAIConfig;
+    onlyIndices?: number[];
+    onProgress?: (ev: AiRepairProgressEvent) => void | Promise<void>;
+  }
 ): Promise<{
   drafts: ParsedQuestionDraft[];
   summary: ImportValidationSummary;
   canonicalText: string;
   repairedCount: number;
+  changes: AiRepairChangeItem[];
+  plannerCalls?: number;
+  executorCalls?: number;
+  plannerTokens?: number;
+  executorTokens?: number;
 }> {
   const fillExp = options?.fillMissingExplanation !== false;
   const targetIndices: number[] = [];
-  drafts.forEach((d, idx) => {
-    if (d.errors.length > 0 || (fillExp && !d.explanation.trim()) || d.warnings.length > 0) {
-      targetIndices.push(idx);
+  if (Array.isArray(options?.onlyIndices)) {
+    for (const idx of options.onlyIndices) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < drafts.length && !targetIndices.includes(idx)) {
+        targetIndices.push(idx);
+      }
     }
-  });
+  } else {
+    drafts.forEach((d, idx) => {
+      if (d.errors.length > 0 || (fillExp && !d.explanation.trim()) || d.warnings.length > 0) {
+        targetIndices.push(idx);
+      }
+    });
+  }
 
   if (targetIndices.length === 0) {
     const validated = validateDraftBatch(drafts, options?.existingFingerprints);
+    await options?.onProgress?.({
+      phase: 'done',
+      batchIndex: 0,
+      totalBatches: 0,
+      processedCount: 0,
+      totalTargetCount: 0,
+      repairedCount: 0,
+      message: '当前全部题目答案与解析已完整规范，无需补全修复',
+      batchChanges: [],
+    });
     return {
       drafts: validated.drafts,
       summary: validated.summary,
       canonicalText: formatDraftsToCanonicalText(validated.drafts),
       repairedCount: 0,
+      changes: [],
     };
   }
 
   const nextDrafts = drafts.map((d) => ({ ...d }));
+  const allChanges: AiRepairChangeItem[] = [];
   let repairedCount = 0;
+  let plannerCalls = 0;
+  let executorCalls = 0;
+  let plannerTokens = 0;
+  let executorTokens = 0;
+  const batchSize = 6;
+  const collector = aiTelemetryStorage.getStore();
 
-  for (let start = 0; start < targetIndices.length; start += 6) {
-    const batchIdx = targetIndices.slice(start, start + 6);
-    const payload = batchIdx.map((origIdx) => {
-      const item = nextDrafts[origIdx];
-      return {
-        index: origIdx,
-        type: item.type,
-        stem: item.stem,
-        options: item.options,
-        answer: item.answer,
-        explanation: item.explanation,
-        errors: item.errors,
-        warnings: item.warnings,
-      };
+  const useDualSplit = Boolean(
+    !options?.onlyIndices &&
+      options?.plannerConfig &&
+      options?.executorConfig &&
+      (options.plannerConfig.model !== options.executorConfig.model ||
+        options.plannerConfig.baseUrl !== options.executorConfig.baseUrl)
+  );
+
+  interface RepairWorkGroup {
+    role: 'planner' | 'executor' | 'default';
+    label: string;
+    cfg: ResolvedAIConfig;
+    indices: number[];
+  }
+
+  const workGroups: RepairWorkGroup[] = [];
+  if (useDualSplit && options?.plannerConfig && options?.executorConfig) {
+    const hardIndices: number[] = [];
+    const explainOnlyIndices: number[] = [];
+    for (const idx of targetIndices) {
+      const d = drafts[idx];
+      const hasHardIssue =
+        d.errors.length > 0 || d.warnings.some((w) => w.includes('填空位'));
+      if (hasHardIssue) {
+        hardIndices.push(idx);
+      } else {
+        explainOnlyIndices.push(idx);
+      }
+    }
+    if (hardIndices.length > 0) {
+      workGroups.push({
+        role: 'planner',
+        label: '决策者修复',
+        cfg: options.plannerConfig,
+        indices: hardIndices,
+      });
+    }
+    if (explainOnlyIndices.length > 0) {
+      workGroups.push({
+        role: 'executor',
+        label: '执行者补解析',
+        cfg: options.executorConfig,
+        indices: explainOnlyIndices,
+      });
+    }
+  } else {
+    workGroups.push({
+      role: options?.onlyIndices ? 'planner' : 'default',
+      label: options?.onlyIndices ? '决策者复核' : '补全',
+      cfg: config,
+      indices: targetIndices,
     });
+  }
 
-    const prompt = `下面是一批存在格式问题（如缺答案、选项/题型不匹配、填空空位数量不符、缺解析）的试题草稿。请按 kaoshibao.qbank.v1 标准逐题修复：
+  const totalBatches = workGroups.reduce(
+    (sum, g) => sum + Math.ceil(g.indices.length / batchSize),
+    0
+  );
+
+  await options?.onProgress?.({
+    phase: 'starting',
+    batchIndex: 0,
+    totalBatches,
+    processedCount: 0,
+    totalTargetCount: targetIndices.length,
+    repairedCount: 0,
+    message: useDualSplit
+      ? `共扫描到 ${targetIndices.length} 道待处理题目，已按难度分流（决策者修复 + 执行者补解析），共 ${totalBatches} 批…`
+      : `共扫描到 ${targetIndices.length} 道待修复/补全解析与答案的题目，分 ${totalBatches} 批处理…`,
+  });
+
+  let batchNo = 0;
+  let processedCount = 0;
+
+  for (const group of workGroups) {
+    for (let start = 0; start < group.indices.length; start += batchSize) {
+      if (options?.signal?.aborted) {
+        const abortErr = new Error('任务已取消');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      batchNo += 1;
+      const batchIdx = group.indices.slice(start, start + batchSize);
+      collector?.setPhase(
+        group.role === 'planner' ? 'reviewing' : 'repair',
+        `第 ${batchNo}/${totalBatches} 批${group.label}`
+      );
+
+      const payload = batchIdx.map((origIdx) => {
+        const item = nextDrafts[origIdx];
+        return {
+          index: origIdx,
+          type: item.type,
+          stem: item.stem,
+          options: item.options,
+          answer: item.answer,
+          explanation: item.explanation,
+          errors: item.errors,
+          warnings: item.warnings,
+        };
+      });
+
+      const prompt = `下面是一批存在格式问题（如缺答案、选项/题型不匹配、填空空位数量不符、缺解析）的试题草稿。请按 kaoshibao.qbank.v1 标准逐题修复：
 1. 若某题原本没有 answer，请推导并补全标准答案；若原题标注为多选但只有1个正确项，请把 type 修正为 "single"（或补充正确项）；
 2. 若填空题题干空位数量与 answer 用 "|" 分隔的数量不一致，请修正题干 （____） 空位或规范化答案；
 3. 为每道缺少 explanation 的题目补充精准简明的解析；
@@ -1336,35 +2583,77 @@ export async function aiRepairQuestions(
 待修复试题列表：
 ${JSON.stringify(payload, null, 2)}`;
 
-    const { content } = await callDeepSeekChat(
-      config,
-      [
-        { role: 'system', content: '你是题库质检专家，只输出严格 JSON。' },
-        { role: 'user', content: prompt },
-      ],
-      { temperature: 0.15, jsonMode: true, maxTokens: 16384 }
-    );
-
-    const parsed = extractJsonObject<{ repaired?: Array<Record<string, unknown>> }>(content);
-    const list = Array.isArray(parsed.repaired) ? parsed.repaired : [];
-    for (const fixed of list) {
-      const idx = Number(fixed.index);
-      if (!Number.isInteger(idx) || idx < 0 || idx >= nextDrafts.length) continue;
-      const orig = nextDrafts[idx];
-      const merged = normalizeAndValidateDraft(
-        {
-          ...orig,
-          type: (fixed.type as QuestionType) || orig.type,
-          stem: String(fixed.stem ?? orig.stem),
-          options: Array.isArray(fixed.options) ? (fixed.options as QuestionOption[]) : orig.options,
-          answer: String(fixed.answer ?? orig.answer),
-          explanation: String(fixed.explanation ?? orig.explanation),
-          aiInferredAnswer: !orig.answer.trim() ? true : orig.aiInferredAnswer,
-        },
-        idx
+      const callRes = await callDeepSeekChat(
+        group.cfg,
+        [
+          { role: 'system', content: '你是题库质检专家，只输出严格 JSON。' },
+          { role: 'user', content: prompt },
+        ],
+        { temperature: 0.15, jsonMode: true, maxTokens: 16384, signal: options?.signal }
       );
-      nextDrafts[idx] = merged;
-      repairedCount += 1;
+      if (group.role === 'planner') {
+        plannerCalls += 1;
+        plannerTokens += callRes.usage?.totalTokens ?? 0;
+      } else if (group.role === 'executor') {
+        executorCalls += 1;
+        executorTokens += callRes.usage?.totalTokens ?? 0;
+      }
+
+      const parsed = extractJsonObject<{ repaired?: Array<Record<string, unknown>> }>(callRes.content);
+      const list = Array.isArray(parsed.repaired) ? parsed.repaired : [];
+      const batchChanges: AiRepairChangeItem[] = [];
+
+      for (const fixed of list) {
+        const idx = Number(fixed.index);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= nextDrafts.length) continue;
+        const orig = nextDrafts[idx];
+        const merged = normalizeAndValidateDraft(
+          {
+            ...orig,
+            type: (fixed.type as QuestionType) || orig.type,
+            stem: String(fixed.stem ?? orig.stem),
+            options: Array.isArray(fixed.options) ? (fixed.options as QuestionOption[]) : orig.options,
+            answer: String(fixed.answer ?? orig.answer),
+            explanation: String(fixed.explanation ?? orig.explanation),
+            aiInferredAnswer: !orig.answer.trim() ? true : orig.aiInferredAnswer,
+          },
+          idx
+        );
+        nextDrafts[idx] = merged;
+        repairedCount += 1;
+
+        const changeItem: AiRepairChangeItem = {
+          index: idx + 1,
+          tempId: orig.tempId,
+          stem: merged.stem.slice(0, 140),
+          oldType: orig.type,
+          newType: merged.type,
+          oldAnswer: orig.answer || '',
+          newAnswer: merged.answer || '',
+          oldExplanation: orig.explanation || '',
+          newExplanation: merged.explanation || '',
+          answerFilled:
+            (!orig.answer.trim() && Boolean(merged.answer.trim())) ||
+            orig.answer.trim() !== merged.answer.trim(),
+          explanationFilled:
+            (!orig.explanation.trim() && Boolean(merged.explanation.trim())) ||
+            orig.explanation.trim() !== merged.explanation.trim(),
+        };
+        batchChanges.push(changeItem);
+        allChanges.push(changeItem);
+      }
+
+      processedCount += batchIdx.length;
+      await options?.onProgress?.({
+        phase: 'batch',
+        batchIndex: batchNo,
+        totalBatches,
+        processedCount,
+        totalTargetCount: targetIndices.length,
+        repairedCount,
+        message: `已完成第 ${batchNo} / ${totalBatches} 批·${group.label}（已处理 ${processedCount}/${targetIndices.length} 题，累计修复 ${repairedCount} 题）`,
+        batchChanges,
+      });
     }
   }
 
@@ -1374,6 +2663,9 @@ ${JSON.stringify(payload, null, 2)}`;
     summary: validated.summary,
     canonicalText: formatDraftsToCanonicalText(validated.drafts),
     repairedCount,
+    changes: allChanges,
+    ...(plannerCalls > 0 ? { plannerCalls, plannerTokens } : {}),
+    ...(executorCalls > 0 ? { executorCalls, executorTokens } : {}),
   };
 }
 
@@ -1457,6 +2749,41 @@ ${params.topicOrMaterial.slice(0, 6000)}
   };
 }
 
+export function normalizeAiExplainOutput(
+  parsed: { analysis?: unknown; keyPoint?: unknown; mnemonic?: unknown },
+  fallbackRaw: string
+): { analysis: string; keyPoint: string; mnemonic: string } {
+  const cleanSingleLine = (raw: unknown, prefixRe: RegExp, fallback: string): string => {
+    let text = String(raw ?? '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\\r\\n?|\\n/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    text = text.replace(/^\*{1,2}(.+?)\*{1,2}$/, '$1').trim();
+    text = text.replace(prefixRe, '').replace(/^\*{1,2}(.+?)\*{1,2}$/, '$1').trim();
+    return text || fallback;
+  };
+
+  let analysis = String(parsed.analysis ?? fallbackRaw ?? '').replace(/\r\n?/g, '\n');
+  if (analysis.includes('\\n')) {
+    const escapedCount = (analysis.match(/\\n/g) || []).length;
+    const realCount = (analysis.match(/\n/g) || []).length;
+    if (escapedCount >= 2 && realCount <= 1) {
+      analysis = analysis.replace(/\\r\\n?/g, '\n').replace(/\\n/g, '\n');
+    }
+  }
+  analysis = analysis
+    .replace(/\t/g, '  ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return {
+    keyPoint: cleanSingleLine(parsed.keyPoint, /^(?:核心)?考点[：:]\s*/, '核心概念辨析'),
+    analysis,
+    mnemonic: cleanSingleLine(parsed.mnemonic, /^(?:记忆)?口诀[：:]\s*/, ''),
+  };
+}
+
 export async function aiExplainQuestion(
   config: ResolvedAIConfig,
   params: {
@@ -1466,39 +2793,53 @@ export async function aiExplainQuestion(
     answer: string;
     explanation?: string;
     userAnswer?: string;
+    ragReferences?: Array<{
+      stem: string;
+      answer: string;
+      explanation: string;
+      similarity?: number;
+    }>;
   }
 ): Promise<{ analysis: string; keyPoint: string; mnemonic: string }> {
   const optionsText = params.options.map((o) => `${o.key}. ${o.content}`).join('\n');
+  const isChoice = params.type === 'single' || params.type === 'multiple';
+  const ragBlock =
+    Array.isArray(params.ragReferences) && params.ragReferences.length > 0
+      ? `\n\n【题库相似参考题及标准解析（经 BGE-M3 语义检索，仅供对齐考点与术语，请结合本题独立验证）】\n${params.ragReferences
+          .map(
+            (r, idx) =>
+              `${idx + 1}. 参考题干：${r.stem}\n   参考答案：${r.answer}\n   参考解析：${r.explanation}`
+          )
+          .join('\n')}`
+      : '';
   const prompt = `请为考生深度讲解下面这道题，帮助彻底吃透考点并避坑：
 题型：${params.type}
 题干：${params.stem}
 ${optionsText ? `选项：\n${optionsText}` : ''}
 标准答案：${params.answer}
 ${params.userAnswer ? `考生作答：${params.userAnswer}` : ''}
-${params.explanation ? `已有简略解析：${params.explanation}` : ''}
+${params.explanation ? `已有简略解析：${params.explanation}` : ''}${ragBlock}
 
-请返回 JSON 格式：
+请返回严格 JSON 格式（不要输出 Markdown 表格，不要多余装饰符号）：
 {
-  "keyPoint": "一句话核心考点定位",
-  "analysis": "深度解析（包含：1. 为什么正确答案是对的；2. 每个错误/干扰选项为什么错；3. 考生若做错可能踩了什么思维陷阱）",
-  "mnemonic": "一句朗朗上口的记忆口诀或秒杀技巧"
-}`;
+  "keyPoint": "一句话概括核心考点（不要带“核心考点：”前缀）",
+  "analysis": "结构化 Markdown 深度解析，必须按以下三段组织且段落清晰换行：\n### 正确答案解析\n简明说明为什么标准答案 ${params.answer} 正确。\n\n### ${isChoice ? '干扰项逐一排错' : '常见误区与评分要点'}\n${isChoice ? '- **X 选项**：说明该干扰项错在哪里' : '- 列出常见错误写法或漏答要点'}\n\n### 易错陷阱与避坑\n- 指出本题最容易踩的思维陷阱",
+  "mnemonic": "一句简明易记的口诀或秒杀技巧（不要带“记忆口诀：”前缀）"
+}
+
+格式要求：涉及多行代码时请使用标准围栏代码块（如 \`\`\`java\\n...\\n\`\`\`），行内变量/表达式用反引号 \`...\` 包裹，保持要点分明、排版整洁。`;
 
   const { content } = await callDeepSeekChat(
     config,
     [
-      { role: 'system', content: '你是耐心、精准的备考名师，只返回标准 JSON。' },
+      { role: 'system', content: '你是耐心、精准的备考名师，只返回标准 JSON，解析使用整洁规范的 Markdown。' },
       { role: 'user', content: prompt },
     ],
     { temperature: 0.3, jsonMode: true, maxTokens: 4096 }
   );
 
   const parsed = extractJsonObject<{ analysis?: string; keyPoint?: string; mnemonic?: string }>(content);
-  return {
-    keyPoint: String(parsed.keyPoint ?? '核心概念辨析').trim(),
-    analysis: String(parsed.analysis ?? content).trim(),
-    mnemonic: String(parsed.mnemonic ?? '').trim(),
-  };
+  return normalizeAiExplainOutput(parsed, content);
 }
 
 export async function aiGenerateSimilarQuestion(

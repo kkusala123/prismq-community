@@ -82,6 +82,7 @@ import com.prismq.app.ui.screens.ExamAnalyticsScreen
 import com.prismq.app.ui.screens.ExamReportScreen
 import com.prismq.app.ui.screens.ExamTakeScreen
 import com.prismq.app.ui.screens.ExamsScreen
+import com.prismq.app.ui.screens.HybridWebShell
 import com.prismq.app.ui.screens.ImportScreen
 import com.prismq.app.ui.screens.MistakesScreen
 import com.prismq.app.ui.screens.PracticeScreen
@@ -111,6 +112,12 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
 
     if (mainViewModel.isInitializing) {
         KsbLoadingView("正在连接棱题 · PrismQ...")
+        return
+    }
+
+    if (mainViewModel.hybridWebMode) {
+        HybridWebShell(viewModel = mainViewModel)
+        AppUpdatePromptDialog(viewModel = mainViewModel)
         return
     }
 
@@ -351,6 +358,16 @@ fun KaoshibaoApp(mainViewModel: MainViewModel = viewModel()) {
                                 onClick = { mainViewModel.toggleDarkMode() }
                             )
                             if (isAdmin) {
+                                TextButton(
+                                    onClick = { mainViewModel.togglePtaTheme() }
+                                ) {
+                                    Text(
+                                        text = if (mainViewModel.effectivePtaTheme) "PTA中" else "PTA",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (mainViewModel.effectivePtaTheme) palette.brand else palette.textMuted
+                                    )
+                                }
                                 KsbCircleIconButton(
                                     icon = Icons.Default.AdminPanelSettings,
                                     contentDescription = "管理台",

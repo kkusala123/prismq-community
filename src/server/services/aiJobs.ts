@@ -3,16 +3,23 @@ import type {
   AiConversionJobDetail,
   AiConversionJobOptions,
   AiConversionJobSummary,
+  AiDualModelSummary,
   AiJobStatus,
+  AiJobTelemetry,
   ImportValidationSummary,
   ParsedQuestionDraft,
   UserRole,
 } from '../../shared/types.js';
 import {
   aiExtractQuestionsFromText,
+  AiTelemetryCollector,
   resolveEffectiveAIConfig,
+  resolveEffectiveImportDualConfig,
+  runWithAiCallContext,
+  runWithAiTelemetry,
   type AiExtractOptions,
   type ResolvedAIConfig,
+  type ResolvedImportDualConfig,
 } from './deepseek.js';
 import { batchInsertQuestionsToBank } from './bankImport.js';
 import { loadBankStemFingerprints } from '../routes/import.js';
@@ -22,6 +29,35 @@ export function maskModelNameForRole(config: ResolvedAIConfig, role: UserRole): 
     return config.model;
   }
   return '系统内置 AI';
+}
+
+export function maskDualModelDisplayForRole(
+  dualCfg: ResolvedImportDualConfig,
+  role: UserRole
+): string {
+  if (!dualCfg.enabled) {
+    return maskModelNameForRole(dualCfg.primary, role);
+  }
+  if (role === 'admin' || dualCfg.primary.source === 'personal') {
+    return `决策者: ${dualCfg.planner.model} → 执行者: ${dualCfg.executor.model}`;
+  }
+  return '系统双模型协作';
+}
+
+export function maskDualModelSummaryForRole(
+  summary: AiDualModelSummary | undefined,
+  source: 'personal' | 'system' | 'env',
+  role: UserRole
+): AiDualModelSummary | undefined {
+  if (!summary) return undefined;
+  if (role === 'admin' || source === 'personal') {
+    return summary;
+  }
+  return {
+    ...summary,
+    plannerModel: '系统决策者模型',
+    executorModel: '系统执行者模型',
+  };
 }
 
 export function sanitizeAiErrorMessage(
@@ -47,6 +83,7 @@ export type AiJobExtractorFn = (
   canonicalText: string;
   chunksProcessed: number;
   detectedAnswerKey: boolean;
+  dualModel?: AiDualModelSummary;
 }>;
 
 interface JobRow {
@@ -127,6 +164,9 @@ function normalizeJobOptions(raw: unknown): AiConversionJobOptions {
     preserveOriginalWording: obj.preserveOriginalWording !== false,
     autoGenerateExplanation: obj.autoGenerateExplanation !== false,
     autoInferMissingAnswer: Boolean(obj.autoInferMissingAnswer),
+    ...(typeof obj.usePlannerExecutor === 'boolean'
+      ? { usePlannerExecutor: obj.usePlannerExecutor }
+      : {}),
   };
 }
 
@@ -191,9 +231,15 @@ export class AiJobManager {
   private readonly pendingQueue: string[] = [];
   private readonly activeRunners = new Map<string, Promise<void>>();
   private readonly runningControllers = new Map<string, AbortController>();
+  private readonly liveTelemetry = new Map<string, AiTelemetryCollector>();
 
   constructor(db: DbClient) {
     this.db = db;
+  }
+
+  getLiveTelemetry(jobId: string): AiJobTelemetry | null {
+    const collector = this.liveTelemetry.get(jobId);
+    return collector ? collector.snapshot() : null;
   }
 
   /**
@@ -261,8 +307,10 @@ export class AiJobManager {
     }
 
     // 入队前立即校验是否存在可用的 AI API Key，避免排队后才失败
-    const cfg = await resolveEffectiveAIConfig(this.db, params.userId);
-    const modelUsed = maskModelNameForRole(cfg, params.userRole);
+    const dualCfg = await resolveEffectiveImportDualConfig(this.db, params.userId, {
+      forceDisable: params.options.usePlannerExecutor === false,
+    });
+    const modelUsed = maskDualModelDisplayForRole(dualCfg, params.userRole);
 
     const rawTargetBankId = (params.targetBankId || '').trim();
     let validatedTargetBankId: string | null = null;
@@ -396,6 +444,56 @@ export class AiJobManager {
     return latest.rows[0] ? rowToSummary(latest.rows[0]) : existing;
   }
 
+  async adminCancelJob(jobId: string, reason = '管理员手动终止任务'): Promise<AiConversionJobSummary | null> {
+    const { rows } = await this.db.query<JobRow>(
+      `SELECT ${SUMMARY_COLUMNS} FROM ai_conversion_jobs WHERE id = $1`,
+      [jobId]
+    );
+    if (rows.length === 0) return null;
+
+    const existing = rowToSummary(rows[0]);
+    if (existing.status === 'completed' || existing.status === 'failed' || existing.status === 'cancelled') {
+      return existing;
+    }
+
+    const idx = this.pendingQueue.indexOf(jobId);
+    if (idx >= 0) {
+      this.pendingQueue.splice(idx, 1);
+    }
+
+    const controller = this.runningControllers.get(jobId);
+    if (controller) {
+      controller.abort(new Error(reason));
+    }
+
+    const collector = this.liveTelemetry.get(jobId);
+    if (collector) {
+      collector.finishJob('cancelled');
+    }
+
+    const updated = await this.db.query<JobRow>(
+      `UPDATE ai_conversion_jobs
+       SET status = 'cancelled',
+           error_message = '',
+           progress_message = $2,
+           telemetry = COALESCE($3::jsonb, telemetry),
+           finished_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $1 AND status IN ('queued', 'running')
+       RETURNING ${SUMMARY_COLUMNS}`,
+      [jobId, reason, collector ? JSON.stringify(collector.snapshot()) : null]
+    );
+
+    if (updated.rows.length > 0) {
+      return rowToSummary(updated.rows[0]);
+    }
+    const latest = await this.db.query<JobRow>(
+      `SELECT ${SUMMARY_COLUMNS} FROM ai_conversion_jobs WHERE id = $1`,
+      [jobId]
+    );
+    return latest.rows[0] ? rowToSummary(latest.rows[0]) : existing;
+  }
+
   async retryJob(
     userId: string,
     userRole: UserRole,
@@ -432,6 +530,7 @@ export class AiJobManager {
            imported_bank_id = NULL,
            imported_count = 0,
            skipped_count = 0,
+           telemetry = '{}'::jsonb,
            error_message = '',
            started_at = NULL,
            finished_at = NULL,
@@ -508,6 +607,9 @@ export class AiJobManager {
     const job = rowToDetail(jobRow);
     const controller = new AbortController();
     this.runningControllers.set(jobId, controller);
+    const collector = new AiTelemetryCollector({ currentPhase: 'initializing' });
+    this.liveTelemetry.set(jobId, collector);
+    const accumulatedDrafts: ParsedQuestionDraft[] = [];
 
     let userRole: UserRole = 'member';
     let resolvedConfig: ResolvedAIConfig | undefined;
@@ -518,8 +620,18 @@ export class AiJobManager {
       ]);
       userRole = userRes.rows[0]?.role === 'admin' ? 'admin' : 'member';
 
-      resolvedConfig = await resolveEffectiveAIConfig(this.db, job.userId);
-      const displayModel = maskModelNameForRole(resolvedConfig, userRole);
+      const dualCfg = await resolveEffectiveImportDualConfig(this.db, job.userId, {
+        forceDisable: job.options.usePlannerExecutor === false,
+      });
+      resolvedConfig = dualCfg.primary;
+      collector.setConfigMeta({
+        model: dualCfg.enabled
+          ? `${dualCfg.planner.model} → ${dualCfg.executor.model}`
+          : resolvedConfig.model,
+        source: resolvedConfig.source,
+        baseUrl: resolvedConfig.baseUrl,
+      });
+      const displayModel = maskDualModelDisplayForRole(dualCfg, userRole);
 
       const existingFingerprints = job.targetBankId
         ? await loadBankStemFingerprints(this.db, job.targetBankId, job.userId, userRole)
@@ -529,51 +641,152 @@ export class AiJobManager {
         `UPDATE ai_conversion_jobs
          SET model_used = $2,
              progress_message = $3,
+             telemetry = $4::jsonb,
              updated_at = NOW()
          WHERE id = $1 AND status = 'running'`,
-        [jobId, displayModel, `已连接 ${displayModel}，正在分块清洗与识别试题...`]
+        [
+          jobId,
+          displayModel,
+          `已连接 ${displayModel}，正在分块清洗与识别试题...`,
+          JSON.stringify(collector.snapshot()),
+        ]
       );
 
-      const result = await this.extractor(resolvedConfig, job.sourceText, {
-        defaultChapter: job.options.defaultChapter || '',
-        preserveOriginalWording: job.options.preserveOriginalWording,
-        autoGenerateExplanation: job.options.autoGenerateExplanation,
-        autoInferMissingAnswer: job.options.autoInferMissingAnswer,
-        existingFingerprints,
-        signal: controller.signal,
-        onProgress: async (ev) => {
-          if (controller.signal.aborted) return;
-          let pct = 10;
-          let msg = '正在处理...';
-          if (ev.phase === 'starting') {
-            pct = 10;
-            msg =
-              ev.totalChunks > 0
-                ? `已拆分为 ${ev.totalChunks} 个片段，正在调用 ${displayModel} 识别转换...`
-                : `正在调用 ${displayModel} 识别转换...`;
-          } else if (ev.phase === 'extracting') {
-            const total = Math.max(1, ev.totalChunks);
-            pct = Math.min(88, Math.max(12, Math.round(10 + (ev.chunkIndex / total) * 78)));
-            msg = `已完成第 ${ev.chunkIndex} / ${ev.totalChunks} 段识别（本段新增 ${
-              ev.chunkDrafts?.length ?? 0
-            } 题）`;
-          } else if (ev.phase === 'validating') {
-            pct = 92;
-            msg = '正在执行标准 Schema 校验与去重检查...';
-          }
-
-          await this.db.query(
-            `UPDATE ai_conversion_jobs
-             SET progress_pct = $2,
-                 current_chunk = $3,
-                 total_chunks = $4,
-                 progress_message = $5,
-                 updated_at = NOW()
-             WHERE id = $1 AND status = 'running'`,
-            [jobId, pct, ev.chunkIndex, ev.totalChunks, msg]
-          );
+      const result = await runWithAiCallContext(
+        {
+          db: this.db,
+          userId: job.userId,
+          feature: 'extract_job',
+          targetType: 'ai_job',
+          targetId: jobId,
+          targetLabel: job.sourceFilename || job.newBankTitle || `导题任务 (${job.sourceCharCount}字)`,
+          configSource: resolvedConfig.source,
         },
-      });
+        () =>
+          runWithAiTelemetry(collector, () =>
+            this.extractor(resolvedConfig!, job.sourceText, {
+              defaultChapter: job.options.defaultChapter || '',
+              preserveOriginalWording: job.options.preserveOriginalWording,
+              autoGenerateExplanation: job.options.autoGenerateExplanation,
+              autoInferMissingAnswer: job.options.autoInferMissingAnswer,
+              existingFingerprints,
+              signal: controller.signal,
+              plannerConfig: dualCfg.planner,
+              executorConfig: dualCfg.executor,
+              usePlannerExecutor: dualCfg.enabled,
+              onProgress: async (ev) => {
+                if (controller.signal.aborted) return;
+                let pct = 10;
+                let msg = '正在处理...';
+                const hideInternals = userRole !== 'admin' && resolvedConfig?.source !== 'personal';
+                if (ev.phase === 'planning') {
+                  pct = 8;
+                  collector.setPhase('planning', hideInternals ? '分析文档结构' : '决策者全局规划');
+                  msg = hideInternals
+                    ? ev.plan
+                      ? '文档结构分析完成，准备逐段提取试题...'
+                      : '正在智能分析文档结构...'
+                    : ev.message ||
+                      (ev.plan
+                        ? `决策者已完成规划：${ev.plan.documentProfile}`
+                        : '决策者正在侦察文档结构与制定抽取方案...');
+                } else if (ev.phase === 'starting') {
+                  pct = 10;
+                  collector.setPhase(
+                    'extracting',
+                    ev.totalChunks > 0 ? `共 ${ev.totalChunks} 段待识别` : '准备分块识别'
+                  );
+                  msg = hideInternals
+                    ? ev.totalChunks > 0
+                      ? `已拆分为 ${ev.totalChunks} 个片段，正在智能提取试题...`
+                      : '正在智能提取试题...'
+                    : ev.totalChunks > 0
+                      ? `已拆分为 ${ev.totalChunks} 个片段，正在调用 ${displayModel} 识别转换...`
+                      : `正在调用 ${displayModel} 识别转换...`;
+                } else if (ev.phase === 'extracting') {
+                  const total = Math.max(1, ev.totalChunks);
+                  pct = Math.min(88, Math.max(12, Math.round(10 + (ev.chunkIndex / total) * 78)));
+                  collector.setPhase('extracting', `第 ${ev.chunkIndex} / ${ev.totalChunks} 段`);
+                  if (Array.isArray(ev.chunkDrafts) && ev.chunkDrafts.length > 0) {
+                    accumulatedDrafts.push(...ev.chunkDrafts);
+                  }
+                  msg = `已完成第 ${ev.chunkIndex} / ${ev.totalChunks} 段识别（本段新增 ${
+                    ev.chunkDrafts?.length ?? 0
+                  } 题）`;
+                } else if (ev.phase === 'reviewing') {
+                  pct = 90;
+                  collector.setPhase('reviewing', hideInternals ? '复核修正疑难题' : '决策者疑难终审');
+                  msg = hideInternals
+                    ? `正在自动复核修正 ${ev.reviewedCount ?? 0} 道疑难题...`
+                    : ev.message ||
+                      `决策者正在对 ${ev.reviewedCount ?? 0} 道疑难题执行定向终审...`;
+                } else if (ev.phase === 'validating') {
+                  pct = 92;
+                  collector.setPhase('validating', 'Schema 校验与去重');
+                  msg = '正在执行标准 Schema 校验与去重检查...';
+                }
+
+                if (accumulatedDrafts.length > 0) {
+                  const partialValid = accumulatedDrafts.filter(
+                    (d) => !Array.isArray(d.errors) || d.errors.length === 0
+                  ).length;
+                  const partialErr = accumulatedDrafts.length - partialValid;
+                  const partialDup = accumulatedDrafts.filter((d) => Boolean(d.isDuplicate)).length;
+                  const partialSummary: ImportValidationSummary = {
+                    total: accumulatedDrafts.length,
+                    validCount: partialValid,
+                    errorCount: partialErr,
+                    warningCount: accumulatedDrafts.filter(
+                      (d) => Array.isArray(d.warnings) && d.warnings.length > 0
+                    ).length,
+                    duplicateCount: partialDup,
+                  };
+                  await this.db.query(
+                    `UPDATE ai_conversion_jobs
+                     SET progress_pct = $2,
+                         current_chunk = $3,
+                         total_chunks = $4,
+                         progress_message = $5,
+                         result_drafts = $6::jsonb,
+                         result_summary = $7::jsonb,
+                         telemetry = $8::jsonb,
+                         updated_at = NOW()
+                     WHERE id = $1 AND status = 'running'`,
+                    [
+                      jobId,
+                      pct,
+                      ev.chunkIndex,
+                      ev.totalChunks,
+                      msg,
+                      JSON.stringify(accumulatedDrafts),
+                      JSON.stringify(partialSummary),
+                      JSON.stringify(collector.snapshot()),
+                    ]
+                  );
+                } else {
+                  await this.db.query(
+                    `UPDATE ai_conversion_jobs
+                     SET progress_pct = $2,
+                         current_chunk = $3,
+                         total_chunks = $4,
+                         progress_message = $5,
+                         telemetry = $6::jsonb,
+                         updated_at = NOW()
+                     WHERE id = $1 AND status = 'running'`,
+                    [
+                      jobId,
+                      pct,
+                      ev.chunkIndex,
+                      ev.totalChunks,
+                      msg,
+                      JSON.stringify(collector.snapshot()),
+                    ]
+                  );
+                }
+              },
+            })
+          )
+      );
 
       if (controller.signal.aborted) {
         return;
@@ -592,13 +805,15 @@ export class AiJobManager {
       let skippedCount = 0;
 
       if (job.autoImport && result.summary.validCount > 0) {
+        collector.setPhase('importing', '自动写入目标题库');
         await this.db.query(
           `UPDATE ai_conversion_jobs
            SET progress_pct = 96,
                progress_message = '正在将合格试题自动写入目标题库...',
+               telemetry = $2::jsonb,
                updated_at = NOW()
            WHERE id = $1 AND status = 'running'`,
-          [jobId]
+          [jobId, JSON.stringify(collector.snapshot())]
         );
 
         let destBankId = job.targetBankId;
@@ -628,6 +843,15 @@ export class AiJobManager {
         }
       }
 
+      const maskedDual = maskDualModelSummaryForRole(
+        result.dualModel,
+        resolvedConfig.source,
+        userRole
+      );
+      if (maskedDual) {
+        collector.setDualModel(maskedDual);
+      }
+      collector.finishJob('completed');
       const doneMsg = importedBankId
         ? `转换并自动入库完成：共 ${result.summary.total} 题，已入库 ${importedCount} 题${
             skippedCount > 0 ? `（跳过错误 ${skippedCount} 题）` : ''
@@ -649,6 +873,7 @@ export class AiJobManager {
              imported_bank_id = $9,
              imported_count = $10,
              skipped_count = $11,
+             telemetry = $12::jsonb,
              finished_at = NOW(),
              updated_at = NOW()
          WHERE id = $1 AND status = 'running'`,
@@ -664,6 +889,7 @@ export class AiJobManager {
           importedBankId,
           importedCount,
           skippedCount,
+          JSON.stringify(collector.snapshot()),
         ]
       );
     } catch (err) {
@@ -677,6 +903,7 @@ export class AiJobManager {
         currentStatus === 'cancelled' ||
         (err instanceof Error && err.name === 'AbortError')
       ) {
+        collector.finishJob('cancelled');
         if (currentStatus === 'running' || currentStatus === 'queued') {
           await this.db
             .query(
@@ -684,10 +911,11 @@ export class AiJobManager {
                SET status = 'cancelled',
                    error_message = '',
                    progress_message = '任务已手动取消',
+                   telemetry = $2::jsonb,
                    finished_at = COALESCE(finished_at, NOW()),
                    updated_at = NOW()
                WHERE id = $1 AND status IN ('queued', 'running')`,
-              [jobId]
+              [jobId, JSON.stringify(collector.snapshot())]
             )
             .catch(() => undefined);
         }
@@ -698,6 +926,7 @@ export class AiJobManager {
         return;
       }
 
+      collector.finishJob('failed');
       const safeErr = sanitizeAiErrorMessage(err, userRole, resolvedConfig, 'AI 后台转换失败');
       console.error(`[ai job ${jobId}]`, err);
       await this.db
@@ -706,14 +935,16 @@ export class AiJobManager {
            SET status = 'failed',
                error_message = $2,
                progress_message = '后台转换失败',
+               telemetry = $3::jsonb,
                finished_at = NOW(),
                updated_at = NOW()
            WHERE id = $1 AND status IN ('queued', 'running')`,
-          [jobId, safeErr]
+          [jobId, safeErr, JSON.stringify(collector.snapshot())]
         )
         .catch(() => undefined);
     } finally {
       this.runningControllers.delete(jobId);
+      this.liveTelemetry.delete(jobId);
     }
   }
 }

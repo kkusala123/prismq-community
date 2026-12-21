@@ -1,5 +1,6 @@
 import type { DbClient } from '../db/client.js';
 import type {
+  AiJobTelemetry,
   BankAuditJobDetail,
   BankAuditJobStatus,
   BankAuditJobSummary,
@@ -14,7 +15,10 @@ import { maskModelNameForRole, sanitizeAiErrorMessage } from './aiJobs.js';
 import { applyBankAnswerAuditFixes } from './bankAnswerAudit.js';
 import {
   aiAuditBankAnswersBatch,
+  AiTelemetryCollector,
   resolveEffectiveAIConfig,
+  runWithAiCallContext,
+  runWithAiTelemetry,
   type AnswerAuditItemResult,
   type AnswerAuditQuestionInput,
   type ResolvedAIConfig,
@@ -135,9 +139,15 @@ export class BankAuditJobManager {
   private readonly pendingQueue: string[] = [];
   private readonly activeRunners = new Map<string, Promise<void>>();
   private readonly runningControllers = new Map<string, AbortController>();
+  private readonly liveTelemetry = new Map<string, AiTelemetryCollector>();
 
   constructor(db: DbClient) {
     this.db = db;
+  }
+
+  getLiveTelemetry(jobId: string): AiJobTelemetry | null {
+    const collector = this.liveTelemetry.get(jobId);
+    return collector ? collector.snapshot() : null;
   }
 
   /** 测试替身注入点，传入 null 恢复真实 aiAuditBankAnswersBatch */
@@ -292,6 +302,52 @@ export class BankAuditJobManager {
     return this.getJobDetail(bankId, jobId);
   }
 
+  async adminCancelJob(jobId: string, reason = '管理员手动终止校题任务'): Promise<BankAuditJobSummary | null> {
+    const res = await this.db.query<AuditJobRow>(
+      `SELECT ${SUMMARY_COLUMNS} FROM bank_audit_jobs WHERE id = $1`,
+      [jobId]
+    );
+    if (res.rows.length === 0) return null;
+    const existing = rowToSummary(res.rows[0]);
+    if (existing.status === 'completed' || existing.status === 'failed' || existing.status === 'cancelled') {
+      return existing;
+    }
+
+    const qIdx = this.pendingQueue.indexOf(jobId);
+    if (qIdx >= 0) {
+      this.pendingQueue.splice(qIdx, 1);
+    }
+    const controller = this.runningControllers.get(jobId);
+    if (controller) {
+      controller.abort(new Error(reason));
+    }
+
+    const collector = this.liveTelemetry.get(jobId);
+    if (collector) {
+      collector.finishJob('cancelled');
+    }
+
+    const updated = await this.db.query<AuditJobRow>(
+      `UPDATE bank_audit_jobs
+       SET status = 'cancelled',
+           progress_message = $2,
+           telemetry = COALESCE($3::jsonb, telemetry),
+           finished_at = COALESCE(finished_at, NOW()),
+           updated_at = NOW()
+       WHERE id = $1 AND status IN ('queued', 'running')
+       RETURNING ${SUMMARY_COLUMNS}`,
+      [jobId, reason, collector ? JSON.stringify(collector.snapshot()) : null]
+    );
+    if (updated.rows.length > 0) {
+      return rowToSummary(updated.rows[0]);
+    }
+    const latest = await this.db.query<AuditJobRow>(
+      `SELECT ${SUMMARY_COLUMNS} FROM bank_audit_jobs WHERE id = $1`,
+      [jobId]
+    );
+    return latest.rows[0] ? rowToSummary(latest.rows[0]) : existing;
+  }
+
   async updateJobItem(
     bankId: string,
     jobId: string,
@@ -377,6 +433,7 @@ export class BankAuditJobManager {
         return {
           ...item,
           verdict: 'correct' as const,
+          originalAnswer: item.originalAnswer ?? item.currentAnswer,
           currentAnswer: normalizedAns,
           suggestedAnswer: normalizedAns,
           suggestedExplanation:
@@ -517,6 +574,8 @@ export class BankAuditJobManager {
     const job = rowToDetail(claimed.rows[0]);
     const controller = new AbortController();
     this.runningControllers.set(jobId, controller);
+    const collector = new AiTelemetryCollector({ currentPhase: 'initializing' });
+    this.liveTelemetry.set(jobId, collector);
 
     let userRole: UserRole = 'member';
     let resolvedConfig: ResolvedAIConfig | undefined;
@@ -528,6 +587,11 @@ export class BankAuditJobManager {
       );
       userRole = userRes.rows[0]?.role === 'admin' ? 'admin' : 'member';
       resolvedConfig = await resolveEffectiveAIConfig(this.db, job.userId);
+      collector.setConfigMeta({
+        model: resolvedConfig.model,
+        source: resolvedConfig.source,
+        baseUrl: resolvedConfig.baseUrl,
+      });
       const displayModel = maskModelNameForRole(resolvedConfig, userRole);
 
       const { rows: targetRows } = await this.db.query<{
@@ -547,6 +611,7 @@ export class BankAuditJobManager {
 
       const totalQuestions = targetRows.length;
       if (totalQuestions === 0) {
+        collector.finishJob('completed');
         await this.db.query(
           `UPDATE bank_audit_jobs
            SET status = 'completed',
@@ -555,10 +620,11 @@ export class BankAuditJobManager {
                progress_pct = 100,
                progress_message = '题库暂无题目',
                model_used = $2,
+               telemetry = $3::jsonb,
                finished_at = NOW(),
                updated_at = NOW()
            WHERE id = $1 AND status = 'running'`,
-          [jobId, displayModel]
+          [jobId, displayModel, JSON.stringify(collector.snapshot())]
         );
         return;
       }
@@ -568,6 +634,7 @@ export class BankAuditJobManager {
          SET total_questions = $2,
              model_used = $3,
              progress_message = $4,
+             telemetry = $5::jsonb,
              updated_at = NOW()
          WHERE id = $1 AND status = 'running'`,
         [
@@ -575,6 +642,7 @@ export class BankAuditJobManager {
           totalQuestions,
           displayModel,
           `已连接 ${displayModel}，开始分批核验 ${totalQuestions} 道试题...`,
+          JSON.stringify(collector.snapshot()),
         ]
       );
 
@@ -590,102 +658,139 @@ export class BankAuditJobManager {
 
       const accumulatedItems: BankAuditResultItem[] = [];
       const batchSize = 6;
+      const totalBatches = Math.max(1, Math.ceil(auditInputs.length / batchSize));
 
-      for (let start = 0; start < auditInputs.length; start += batchSize) {
-        if (controller.signal.aborted) {
-          return;
-        }
-        const statusCheck = await this.db.query<{ status: string }>(
-          'SELECT status FROM bank_audit_jobs WHERE id = $1',
-          [jobId]
-        );
-        if (statusCheck.rows[0]?.status !== 'running') {
-          return;
-        }
+      const bankTitleRes = await this.db.query<{ title: string }>(
+        'SELECT title FROM question_banks WHERE id = $1',
+        [job.bankId]
+      );
+      const bankTitle = bankTitleRes.rows[0]?.title || job.bankId;
 
-        const chunk = auditInputs.slice(start, start + batchSize);
-        const batchResults = await this.runAuditChunkWithFallback(
-          resolvedConfig,
-          chunk,
-          controller.signal
-        );
+      await runWithAiCallContext(
+        {
+          db: this.db,
+          userId: job.userId,
+          feature: 'audit_job',
+          targetType: 'bank_audit_job',
+          targetId: jobId,
+          targetLabel: `${bankTitle} (${totalQuestions} 题)`,
+          configSource: resolvedConfig.source,
+        },
+        () =>
+          runWithAiTelemetry(collector, async () => {
+        for (let start = 0; start < auditInputs.length; start += batchSize) {
+          if (controller.signal.aborted) {
+            return;
+          }
+          const statusCheck = await this.db.query<{ status: string }>(
+            'SELECT status FROM bank_audit_jobs WHERE id = $1',
+            [jobId]
+          );
+          if (statusCheck.rows[0]?.status !== 'running') {
+            return;
+          }
 
-        if (controller.signal.aborted) {
-          return;
-        }
+          const batchNo = Math.floor(start / batchSize) + 1;
+          const chunk = auditInputs.slice(start, start + batchSize);
+          collector.setPhase(
+            'auditing',
+            `校题第 ${batchNo}/${totalBatches} 批 (${start + 1}~${start + chunk.length})`
+          );
 
-        const appliedIds = new Set<string>();
-        if (job.autoApplyHighConfidence) {
-          const autoFixes = batchResults
-            .filter(
-              (r) =>
-                r.verdict === 'incorrect' && r.confidence >= 90 && Boolean(r.suggestedAnswer)
-            )
-            .map((r) => ({
-              questionId: r.id,
-              answer: r.suggestedAnswer,
-              explanation: r.suggestedExplanation || undefined,
-            }));
-          if (autoFixes.length > 0) {
-            const autoRes = await applyBankAnswerAuditFixes(this.db, job.bankId, autoFixes);
-            for (const qid of autoRes.appliedIds) {
-              appliedIds.add(qid);
+          const batchResults = await this.runAuditChunkWithFallback(
+            resolvedConfig!,
+            chunk,
+            controller.signal
+          );
+
+          if (controller.signal.aborted) {
+            return;
+          }
+
+          const appliedIds = new Set<string>();
+          if (job.autoApplyHighConfidence) {
+            const autoFixes = batchResults
+              .filter(
+                (r) =>
+                  r.verdict === 'incorrect' && r.confidence >= 90 && Boolean(r.suggestedAnswer)
+              )
+              .map((r) => ({
+                questionId: r.id,
+                answer: r.suggestedAnswer,
+                explanation: r.suggestedExplanation || undefined,
+              }));
+            if (autoFixes.length > 0) {
+              const autoRes = await applyBankAnswerAuditFixes(this.db, job.bankId, autoFixes);
+              for (const qid of autoRes.appliedIds) {
+                appliedIds.add(qid);
+              }
             }
           }
+
+          for (const r of batchResults) {
+            const q = inputMap.get(r.id);
+            const isAutoApplied = appliedIds.has(r.id);
+            accumulatedItems.push({
+              questionId: r.id,
+              type: q?.type || 'single',
+              stem: q?.stem || '',
+              options: q?.options || [],
+              verdict: isAutoApplied ? 'correct' : r.verdict,
+              originalAnswer: r.currentAnswer,
+              originalExplanation: q?.explanation || '',
+              currentAnswer:
+                isAutoApplied && r.suggestedAnswer ? r.suggestedAnswer : r.currentAnswer,
+              suggestedAnswer: r.suggestedAnswer,
+              confidence: r.confidence,
+              reason: r.reason,
+              suggestedExplanation: r.suggestedExplanation,
+              applied: isAutoApplied,
+            });
+          }
+
+          const processedCount = accumulatedItems.length;
+          const stats = computeStats(accumulatedItems);
+          const pct =
+            processedCount >= totalQuestions
+              ? 98
+              : Math.min(97, Math.max(8, Math.round((processedCount / totalQuestions) * 95)));
+          const progressMsg = `正在后台逐批核验答案：${processedCount} / ${totalQuestions} 题（疑似错答 ${stats.incorrectCount}、存疑 ${stats.suspectCount}）`;
+
+          await this.db.query(
+            `UPDATE bank_audit_jobs
+             SET processed_count = $2,
+                 correct_count = $3,
+                 suspect_count = $4,
+                 incorrect_count = $5,
+                 applied_count = $6,
+                 progress_pct = $7,
+                 progress_message = $8,
+                 items = $9::jsonb,
+                 telemetry = $10::jsonb,
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'running'`,
+            [
+              jobId,
+              processedCount,
+              stats.correctCount,
+              stats.suspectCount,
+              stats.incorrectCount,
+              stats.appliedCount,
+              pct,
+              progressMsg,
+              JSON.stringify(accumulatedItems),
+              JSON.stringify(collector.snapshot()),
+            ]
+          );
         }
+      })
+      );
 
-        for (const r of batchResults) {
-          const q = inputMap.get(r.id);
-          const isAutoApplied = appliedIds.has(r.id);
-          accumulatedItems.push({
-            questionId: r.id,
-            type: q?.type || 'single',
-            stem: q?.stem || '',
-            options: q?.options || [],
-            verdict: isAutoApplied ? 'correct' : r.verdict,
-            currentAnswer: isAutoApplied && r.suggestedAnswer ? r.suggestedAnswer : r.currentAnswer,
-            suggestedAnswer: r.suggestedAnswer,
-            confidence: r.confidence,
-            reason: r.reason,
-            suggestedExplanation: r.suggestedExplanation,
-            applied: isAutoApplied,
-          });
-        }
-
-        const processedCount = accumulatedItems.length;
-        const stats = computeStats(accumulatedItems);
-        const pct =
-          processedCount >= totalQuestions
-            ? 98
-            : Math.min(97, Math.max(8, Math.round((processedCount / totalQuestions) * 95)));
-        const progressMsg = `正在后台逐批核验答案：${processedCount} / ${totalQuestions} 题（疑似错答 ${stats.incorrectCount}、存疑 ${stats.suspectCount}）`;
-
-        await this.db.query(
-          `UPDATE bank_audit_jobs
-           SET processed_count = $2,
-               correct_count = $3,
-               suspect_count = $4,
-               incorrect_count = $5,
-               applied_count = $6,
-               progress_pct = $7,
-               progress_message = $8,
-               items = $9::jsonb,
-               updated_at = NOW()
-           WHERE id = $1 AND status = 'running'`,
-          [
-            jobId,
-            processedCount,
-            stats.correctCount,
-            stats.suspectCount,
-            stats.incorrectCount,
-            stats.appliedCount,
-            pct,
-            progressMsg,
-            JSON.stringify(accumulatedItems),
-          ]
-        );
+      if (controller.signal.aborted) {
+        return;
       }
 
+      collector.finishJob('completed');
       const finalStats = computeStats(accumulatedItems);
       const doneMsg = `AI 校题完成：共核验 ${accumulatedItems.length} 题，疑似错答 ${finalStats.incorrectCount} 题、存疑 ${finalStats.suspectCount} 题${
         finalStats.appliedCount > 0 ? `（已自动修正 ${finalStats.appliedCount} 题）` : ''
@@ -702,6 +807,7 @@ export class BankAuditJobManager {
              progress_pct = 100,
              progress_message = $7,
              items = $8::jsonb,
+             telemetry = $9::jsonb,
              finished_at = NOW(),
              updated_at = NOW()
          WHERE id = $1 AND status = 'running'`,
@@ -714,6 +820,7 @@ export class BankAuditJobManager {
           finalStats.appliedCount,
           doneMsg,
           JSON.stringify(accumulatedItems),
+          JSON.stringify(collector.snapshot()),
         ]
       );
     } catch (err) {
@@ -727,6 +834,7 @@ export class BankAuditJobManager {
         currentStatus === 'cancelled' ||
         (err instanceof Error && err.name === 'AbortError')
       ) {
+        collector.finishJob('cancelled');
         if (currentStatus === 'running' || currentStatus === 'queued') {
           await this.db
             .query(
@@ -734,10 +842,11 @@ export class BankAuditJobManager {
                SET status = 'cancelled',
                    error_message = '',
                    progress_message = '校题任务已手动取消',
+                   telemetry = $2::jsonb,
                    finished_at = COALESCE(finished_at, NOW()),
                    updated_at = NOW()
                WHERE id = $1 AND status IN ('queued', 'running')`,
-              [jobId]
+              [jobId, JSON.stringify(collector.snapshot())]
             )
             .catch(() => undefined);
         }
@@ -746,6 +855,7 @@ export class BankAuditJobManager {
 
       if (!currentStatus) return;
 
+      collector.finishJob('failed');
       const safeErr = sanitizeAiErrorMessage(err, userRole, resolvedConfig, '后台 AI 校题失败');
       console.error(`[bank audit job ${jobId}]`, err);
       await this.db
@@ -754,14 +864,16 @@ export class BankAuditJobManager {
            SET status = 'failed',
                error_message = $2,
                progress_message = '后台 AI 校题失败',
+               telemetry = $3::jsonb,
                finished_at = NOW(),
                updated_at = NOW()
            WHERE id = $1 AND status IN ('queued', 'running')`,
-          [jobId, safeErr]
+          [jobId, safeErr, JSON.stringify(collector.snapshot())]
         )
         .catch(() => undefined);
     } finally {
       this.runningControllers.delete(jobId);
+      this.liveTelemetry.delete(jobId);
     }
   }
 }

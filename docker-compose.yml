@@ -15,6 +15,34 @@ services:
       timeout: 5s
       retries: 10
 
+  oj:
+    build:
+      context: .
+      dockerfile: oj-server/Dockerfile
+    container_name: kaoshibao-oj
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,mode=1777,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    networks:
+      - oj_internal
+    environment:
+      NODE_ENV: production
+      OJ_PORT: 3080
+      OJ_MAX_CONCURRENCY: ${OJ_MAX_CONCURRENCY:-3}
+      OJ_JUDGE_TOKEN: ${OJ_JUDGE_TOKEN:-}
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3080/health >/dev/null || exit 1']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
   app:
     build:
       context: .
@@ -24,6 +52,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      oj:
+        condition: service_healthy
+    networks:
+      - default
+      - oj_internal
     ports:
       - '${APP_PORT:-3000}:3000'
     environment:
@@ -44,6 +77,8 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       APP_UPDATE_CACHE_DIR: ${APP_UPDATE_CACHE_DIR:-/app/data/updates}
       APP_UPDATE_POLL_INTERVAL_MINUTES: ${APP_UPDATE_POLL_INTERVAL_MINUTES:-15}
+      OJ_JUDGE_URL: ${OJ_JUDGE_URL:-http://oj:3080}
+      OJ_JUDGE_TOKEN: ${OJ_JUDGE_TOKEN:-}
     volumes:
       - ./data/updates:/app/data/updates
     healthcheck:
@@ -54,3 +89,7 @@ services:
 
 volumes:
   kaoshibao_pgdata:
+
+networks:
+  oj_internal:
+    internal: true

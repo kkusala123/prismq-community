@@ -4,6 +4,7 @@ import type {
   QuestionOption,
   QuestionType,
 } from './types.js';
+import { collapseWrappedNumberedBlanks, splitFillAnswerSlots } from './questionSubtypes.js';
 
 export const STANDARD_SCHEMA_VERSION = 'kaoshibao.qbank.v1';
 
@@ -166,7 +167,11 @@ function extractStrictChoiceLetters(raw: string): string[] | null {
   return null;
 }
 
-export function normalizeCanonicalAnswer(type: QuestionType, raw: string): string {
+export function normalizeCanonicalAnswer(
+  type: QuestionType,
+  raw: string,
+  expectedSlots?: number
+): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return '';
 
@@ -194,11 +199,7 @@ export function normalizeCanonicalAnswer(type: QuestionType, raw: string): strin
     return stripped;
   }
   if (type === 'fill') {
-    return trimmed
-      .split(/[|｜\n]+/)
-      .map((p) => p.trim())
-      .filter((p, idx, arr) => p.length > 0 || arr.length === 1)
-      .join('|');
+    return splitFillAnswerSlots(trimmed, expectedSlots).join('|');
   }
   return trimmed;
 }
@@ -213,14 +214,41 @@ export function cleanStemText(rawStem: string, type: QuestionType): string {
     .trim();
 
   const tagRe =
-    /^(?:[【\[（(]\s*(?:单选题|多选题|多项选择题|单项选择题|单选|多选|不定项|判断题|判断|填空题|填空|简答题|简答|问答)\s*[】\]）)])\s*/;
+    /^(?:[【\[（(]\s*(?:单选题|多选题|多项选择题|单项选择题|单选|多选|不定项|程序判断题|代码判断题|判断题|判断|代码填空题|程序填空题|填空题|填空|代码纠错题|代码纠错|改错题|场景选型题|场景选型|看片段写结果题|看片段写结果|程序设计题|程序设计|编程题|函数题|简答题|简答|问答)\s*[】\]）)])\s*/;
   const numRe =
     /^(?:第\s*\d+\s*题\s*[：:.\s]*|\d{1,4}\s*[.、．)）]\s*|[（(]\s*\d{1,4}\s*[)）]\s*[.、．:：]?\s*)/;
 
   stem = stem.replace(tagRe, '').replace(numRe, '').replace(tagRe, '').trim();
 
   if (type === 'fill') {
-    stem = stem.replace(/[（(][\s_＿]*[）)]|_{3,}|＿{3,}/g, '（____）');
+    const imgTokens: string[] = [];
+    const masked = stem.replace(/!\[[^\]]*\]\([^)]+\)/g, (full) => {
+      const token = `\uE000IMG${imgTokens.length}\uE001`;
+      imgTokens.push(full);
+      return token;
+    });
+
+    let replaced: string;
+    if (masked.includes('```')) {
+      const fencedSegments = masked.split(/(```[\s\S]*?```)/g);
+      replaced = fencedSegments
+        .map((seg, idx) =>
+          idx % 2 === 1
+            ? collapseWrappedNumberedBlanks(seg, '______', false).replace(/_{3,}|＿{3,}|（[\s_＿]+）/g, '______')
+            : collapseWrappedNumberedBlanks(seg, '（____）').replace(
+                /(?<![A-Za-z0-9_＿.)\]])(?:（[\s_＿]*）|\([\s_＿]+\))|(?<=[\u4e00-\u9fa5，,。：:？?])\(\)|_{3,}|＿{3,}/g,
+                '（____）'
+              )
+        )
+        .join('');
+    } else {
+      replaced = collapseWrappedNumberedBlanks(masked, '（____）').replace(
+        /(?<![A-Za-z0-9_＿.)\]])(?:（[\s_＿]*）|\([\s_＿]+\))|(?<=[\u4e00-\u9fa5，,。：:？?])\(\)|_{3,}|＿{3,}/g,
+        '（____）'
+      );
+    }
+
+    stem = replaced.replace(/\uE000IMG(\d+)\uE001/g, (_m, i: string) => imgTokens[Number(i)] || '');
   }
 
   return stem;
@@ -283,7 +311,11 @@ export function normalizeOptionsForType(
 }
 
 export function countFillBlankSlots(stem: string): number {
-  const matches = stem.match(/（____）|[（(][\s_＿]*[）)]|_{3,}|＿{3,}/g);
+  const withoutImages = String(stem || '').replace(/!\[[^\]]*\]\([^)]+\)/g, ' ');
+  const collapsed = collapseWrappedNumberedBlanks(withoutImages, '（____）');
+  const matches = collapsed.match(
+    /(?:（[\s_＿]+）|(?<![A-Za-z0-9_＿.)\]])（[\s_＿]*）|(?<![A-Za-z0-9_＿.)\]])\(\s*[_＿\s]+\)|_{3,}|＿{3,})/g
+  );
   return matches ? matches.length : 0;
 }
 
@@ -304,7 +336,8 @@ export function normalizeAndValidateDraft(
 
   const stem = cleanStemText(String(input.stem ?? ''), type);
   const options = normalizeOptionsForType(type, input.options);
-  const answer = normalizeCanonicalAnswer(type, String(input.answer ?? ''));
+  const expectedFillSlots = type === 'fill' ? countFillBlankSlots(stem) : undefined;
+  const answer = normalizeCanonicalAnswer(type, String(input.answer ?? ''), expectedFillSlots);
   const explanation = String(input.explanation ?? '').trim();
   const chapterTitle = String(input.chapterTitle ?? '').trim();
   const difficulty = Math.min(5, Math.max(1, Number(input.difficulty ?? 2) || 2));
@@ -348,7 +381,11 @@ export function normalizeAndValidateDraft(
     }
   } else if (type === 'fill') {
     const slotCount = countFillBlankSlots(stem);
-    const ansParts = answer.split('|').filter((p) => p.trim().length > 0);
+    const resolvedFillAnswer =
+      slotCount > 1 && answer.includes(';') && !answer.includes('|')
+        ? splitFillAnswerSlots(answer, slotCount).join('|')
+        : answer;
+    const ansParts = resolvedFillAnswer.split('|').filter((p) => p.trim().length > 0);
     if (slotCount > 0 && ansParts.length !== slotCount) {
       warnings.push(
         `题干共有 ${slotCount} 个填空位，但答案按 | 拆分共 ${ansParts.length} 项，请核对`
@@ -459,10 +496,20 @@ export function formatDraftsToCanonicalText(drafts: ParsedQuestionDraft[]): stri
             ? '错误'
             : d.answer
         : d.answer;
-    lines.push(`答案：${displayAnswer}`);
+    if (displayAnswer.includes('\n')) {
+      lines.push('答案：');
+      lines.push(displayAnswer);
+    } else {
+      lines.push(`答案：${displayAnswer}`);
+    }
 
     if (d.explanation) {
-      lines.push(`解析：${d.explanation}`);
+      if (d.explanation.includes('\n')) {
+        lines.push('解析：');
+        lines.push(d.explanation);
+      } else {
+        lines.push(`解析：${d.explanation}`);
+      }
     }
     if (d.difficulty && d.difficulty !== 2) {
       lines.push(`难度：${d.difficulty}`);

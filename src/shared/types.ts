@@ -1,3 +1,5 @@
+import type { QuestionSubtype } from './questionSubtypes.js';
+
 export type QuestionType = 'single' | 'multiple' | 'boolean' | 'fill' | 'short';
 
 export type UserRole = 'admin' | 'member';
@@ -7,11 +9,45 @@ export interface QuestionOption {
   content: string;
 }
 
+export interface AiRoleEndpointConfig {
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}
+
+export interface ImportExecutionPlan {
+  documentProfile: string;
+  recommendedChunkSize: number;
+  chapterStructure: string[];
+  skipPatterns: string[];
+  questionBoundaryRule: string;
+  answerMappingRule: string;
+  typeInferenceRule: string;
+  specialDirectives: string[];
+  needPlannerReview: boolean;
+  fallbackReason?: string;
+}
+
+export interface AiDualModelSummary {
+  enabled: boolean;
+  plannerModel: string;
+  executorModel: string;
+  plan?: ImportExecutionPlan;
+  plannerCalls: number;
+  executorCalls: number;
+  plannerTokens: number;
+  executorTokens: number;
+  reviewedCount: number;
+}
+
 export interface AIConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
   allowMemberUseSystemKey?: boolean;
+  importPlanner?: AiRoleEndpointConfig;
+  importExecutor?: AiRoleEndpointConfig;
+  enableImportPlannerExecutor?: boolean;
 }
 
 export interface UserSettings {
@@ -24,6 +60,9 @@ export interface UserSettings {
     baseUrl?: string;
     apiKey?: string;
     model?: string;
+    importPlanner?: AiRoleEndpointConfig;
+    importExecutor?: AiRoleEndpointConfig;
+    enableImportPlannerExecutor?: boolean;
   };
 }
 
@@ -41,6 +80,7 @@ export interface PublicUser {
   settings: UserSettings;
   hasPersonalAiKey: boolean;
   systemAiAvailable: boolean;
+  dualModelImportAvailable?: boolean;
   createdAt: string;
 }
 
@@ -64,6 +104,8 @@ export interface QuestionBankSummary {
   sharedWithMe?: boolean;
   shareRole?: 'owner' | 'admin' | 'editor' | 'viewer' | null;
   canEdit?: boolean;
+  canExport?: boolean;
+  canClone?: boolean;
   canManageShare?: boolean;
   allowedChapterIds?: string[];
   sharedUserCount?: number;
@@ -271,6 +313,7 @@ export interface AiConversionJobOptions {
   preserveOriginalWording: boolean;
   autoGenerateExplanation: boolean;
   autoInferMissingAnswer: boolean;
+  usePlannerExecutor?: boolean;
 }
 
 export interface AiConversionJobSummary {
@@ -393,6 +436,19 @@ export interface GradingDetailItem {
   correctAnswer: string;
   explanation: string;
   comment?: string;
+  subtype?: QuestionSubtype;
+  blankResults?: Array<{
+    index: number;
+    userValue: string;
+    standardValue: string;
+    isCorrect: boolean;
+  }>;
+  ojResult?: {
+    verdict: string;
+    passCount: number;
+    totalCount: number;
+    timeMs: number;
+  };
 }
 
 export interface ExamSubmissionItem {
@@ -626,21 +682,130 @@ export interface AdminExamItem {
   createdAt: string;
 }
 
+export type AdminAiJobCategory = 'extract' | 'audit';
+
+export interface AiTelemetryCallEvent {
+  seq: number;
+  phase: string;
+  label: string;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  latencyMs: number;
+  tokensPerSec: number;
+  estimated: boolean;
+  finishReason?: string;
+  status: 'ok' | 'error';
+  errorMessage?: string;
+  timestamp: string;
+}
+
+export interface AiJobTelemetry {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimated: boolean;
+  callCount: number;
+  errorCount: number;
+  totalLatencyMs: number;
+  lastLatencyMs: number;
+  currentTokensPerSec: number;
+  avgTokensPerSec: number;
+  peakTokensPerSec: number;
+  inFlight: boolean;
+  inFlightStartedAt: string | null;
+  inFlightElapsedMs: number;
+  currentPhase: string;
+  modelActual: string;
+  configSource: 'personal' | 'system' | 'env' | 'unknown';
+  endpointHost: string;
+  lastCallAt: string | null;
+  events: AiTelemetryCallEvent[];
+  dualModel?: AiDualModelSummary;
+}
+
 export interface AdminAiJobItem {
   id: string;
+  category: AdminAiJobCategory;
   userId: string;
   username: string;
   nickname: string;
   jobType: string;
   status: string;
+  title: string;
+  bankId: string | null;
+  bankTitle: string;
   sourceFilename: string;
   sourceCharCount: number;
   progressPct: number;
+  currentStep: number;
+  totalSteps: number;
+  progressMessage: string;
   modelUsed: string;
+  extractedCount: number;
   importedCount: number;
+  skippedCount: number;
+  totalQuestions: number;
+  processedCount: number;
+  correctCount: number;
+  suspectCount: number;
+  incorrectCount: number;
+  appliedCount: number;
   errorMessage: string;
   createdAt: string;
+  startedAt: string | null;
   finishedAt: string | null;
+  updatedAt: string | null;
+  durationMs: number | null;
+  telemetry: AiJobTelemetry;
+}
+
+export interface AdminAiJobsSummary {
+  total: number;
+  running: number;
+  queued: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  extractCount: number;
+  auditCount: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalTokens: number;
+  activeTokensPerSec: number;
+  avgTokensPerSec: number;
+  totalImportedCount: number;
+  totalAppliedCount: number;
+}
+
+export interface AdminAiJobExtractedDraftPreview {
+  index: number;
+  type: QuestionType;
+  stem: string;
+  answer: string;
+  explanation: string;
+  chapterTitle: string;
+  optionCount: number;
+  valid: boolean;
+  duplicate: boolean;
+  warnings: string[];
+  errors: string[];
+}
+
+export interface AdminAiJobDetail extends AdminAiJobItem {
+  autoImport: boolean;
+  newBankTitle: string;
+  importedBankId: string | null;
+  importedBankTitle: string;
+  detectedAnswerKey: boolean;
+  options: Record<string, unknown>;
+  resultSummary: ImportValidationSummary | null;
+  typeBreakdown: Array<{ type: QuestionType; label: string; count: number }>;
+  draftPreviews: AdminAiJobExtractedDraftPreview[];
+  draftTotalCount: number;
+  autoApplyHighConfidence: boolean;
+  auditItems: BankAuditResultItem[];
 }
 
 export interface AdminAuditLogItem {
@@ -701,6 +866,8 @@ export interface BankAuditResultItem {
   stem: string;
   options: QuestionOption[];
   verdict: 'correct' | 'suspect' | 'incorrect';
+  originalAnswer?: string;
+  originalExplanation?: string;
   currentAnswer: string;
   suggestedAnswer: string;
   confidence: number;
@@ -808,6 +975,8 @@ export interface ResourcePackInfo {
   releaseNotes: string;
   minAppVersionCode: number;
   silentUpdate: boolean;
+  hasWebBundle?: boolean;
+  webFileCount?: number;
   fileName: string;
   fileSize: number;
   sha256: string;
@@ -821,6 +990,482 @@ export interface ResourcePackCheckResponse {
   currentPackVersion: number;
   appVersionCode: number;
   latest: ResourcePackInfo | null;
+}
+
+export type AiCallFeature =
+  | 'explain'
+  | 'similar'
+  | 'repair'
+  | 'extract'
+  | 'extract_job'
+  | 'audit'
+  | 'audit_job'
+  | 'rate'
+  | 'generate'
+  | 'test'
+  | 'admin_ops'
+  | 'other';
+
+export const AI_CALL_FEATURE_LABELS: Record<AiCallFeature, string> = {
+  explain: 'AI 一键解析',
+  similar: 'AI 举一反三',
+  repair: '一键修复/补解析',
+  extract: 'AI 实时导题',
+  extract_job: '后台导题任务',
+  audit: '同步题库校题',
+  audit_job: '后台校题任务',
+  rate: 'AI 星级评级',
+  generate: 'AI 智能出题',
+  test: '接口连通探测',
+  admin_ops: 'AI 运维助手',
+  other: '其他 AI 调用',
+};
+
+export interface AiRepairChangeItem {
+  index: number;
+  tempId: string;
+  stem: string;
+  oldType: QuestionType;
+  newType: QuestionType;
+  oldAnswer: string;
+  newAnswer: string;
+  oldExplanation: string;
+  newExplanation: string;
+  answerFilled: boolean;
+  explanationFilled: boolean;
+}
+
+export interface AdminAiCallLogItem {
+  id: string;
+  userId: string | null;
+  username: string;
+  nickname: string;
+  feature: AiCallFeature;
+  featureLabel: string;
+  targetType: string;
+  targetId: string;
+  targetLabel: string;
+  model: string;
+  configSource: 'personal' | 'system' | 'env' | 'unknown';
+  endpointHost: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimated: boolean;
+  latencyMs: number;
+  tokensPerSec: number;
+  status: 'ok' | 'error';
+  finishReason: string;
+  errorMessage: string;
+  createdAt: string;
+}
+
+export interface AdminAiCallFeatureStat {
+  feature: AiCallFeature;
+  label: string;
+  callCount: number;
+  totalTokens: number;
+  promptTokens: number;
+  completionTokens: number;
+}
+
+export interface AdminAiCallUserRank {
+  userId: string;
+  username: string;
+  nickname: string;
+  callCount: number;
+  explainCount: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  lastCallAt: string;
+}
+
+export interface AdminAiCallLogsSummary {
+  totalCalls: number;
+  okCalls: number;
+  errorCalls: number;
+  todayCalls: number;
+  todayTokens: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalTokens: number;
+  avgTokensPerSec: number;
+  avgLatencyMs: number;
+  byFeature: AdminAiCallFeatureStat[];
+  byUser: AdminAiCallUserRank[];
+}
+
+export type SecurityEventType =
+  | 'virus_detected'
+  | 'macro_blocked'
+  | 'zip_bomb_blocked'
+  | 'malware_file_blocked'
+  | 'scanner_probe'
+  | 'crawler_blocked'
+  | 'readonly_export_blocked'
+  | 'readonly_clone_blocked'
+  | 'rate_limited'
+  | 'login_lockout';
+
+export const SECURITY_EVENT_LABELS: Record<SecurityEventType, string> = {
+  virus_detected: '病毒/木马拦截',
+  macro_blocked: 'Office 宏文件拦截',
+  zip_bomb_blocked: 'Zip 炸弹拦截',
+  malware_file_blocked: '伪装可执行文件拦截',
+  scanner_probe: '恶意扫描探测拦截',
+  crawler_blocked: '自动化爬虫拦截',
+  readonly_export_blocked: '只读分享越权导出拦截',
+  readonly_clone_blocked: '只读分享越权克隆拦截',
+  rate_limited: '高频请求限流',
+  login_lockout: '连续登录失败锁定',
+};
+
+export interface AdminSecurityEventItem {
+  id: string;
+  eventType: SecurityEventType;
+  eventLabel: string;
+  severity: 'info' | 'warn' | 'high';
+  userId: string | null;
+  username: string;
+  clientIp: string;
+  path: string;
+  method: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface AdminSecurityEventsResponse {
+  clamav: {
+    enabled: boolean;
+    online: boolean;
+    host: string;
+    port: number;
+  };
+  oj?: {
+    mode: 'remote' | 'local';
+    enabled: boolean;
+    online: boolean;
+    url: string;
+    languages: string[];
+  };
+  summary: {
+    totalCount: number;
+    todayCount: number;
+    highSeverityCount: number;
+    byType: Array<{ eventType: SecurityEventType; label: string; count: number }>;
+  };
+  events: AdminSecurityEventItem[];
+}
+
+export interface AdminAiOpsSnapshot {
+  generatedAt: string;
+  dbEngine: string;
+  clamavOnline: boolean;
+  clamavEnabled: boolean;
+  ojOnline?: boolean;
+  ojMode?: 'remote' | 'local';
+  systemAiConfigured: boolean;
+  systemAiModel: string;
+  totalUsers: number;
+  disabledUsers: number;
+  recent7dNewUsers: number;
+  activeUsers7d: number;
+  totalBanks: number;
+  totalQuestions: number;
+  totalExams: number;
+  aiCalls7d: number;
+  aiFailedCalls7d: number;
+  aiTokens7d: number;
+  securityEvents7d: number;
+  highSecurityEvents7d: number;
+}
+
+export interface AdminAiOpsResponse {
+  mode: 'inspect' | 'chat';
+  prompt: string;
+  answer: string;
+  model: string;
+  generatedAt: string;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    latencyMs: number;
+  };
+  snapshot: AdminAiOpsSnapshot;
+}
+
+export interface ExamGenerationLogQuestionItem {
+  index: number;
+  questionId: string;
+  bankId?: string;
+  type: QuestionType;
+  stem: string;
+  options: QuestionOption[];
+  answer: string;
+  liveAnswer: string | null;
+  answerMismatch: boolean;
+  explanation?: string;
+  score?: number;
+}
+
+export interface AdminExamGenerationLogItem {
+  id: string;
+  examId: string | null;
+  creatorId: string | null;
+  creatorName: string;
+  examTitle: string;
+  examType: string;
+  sourceBankIds: string[];
+  shuffleQuestions: boolean;
+  shuffleOptions: boolean;
+  questionCount: number;
+  mismatchCount: number;
+  deletedQuestionCount: number;
+  assemblyMeta: Record<string, unknown>;
+  questions: ExamGenerationLogQuestionItem[];
+  createdAt: string;
+}
+
+export interface AdminExamGenerationLogsResponse {
+  retentionDays: number;
+  logs: AdminExamGenerationLogItem[];
+}
+
+export interface BankCompareAnswerDiffItem {
+  questionId: string;
+  type: QuestionType;
+  stem: string;
+  bankOptions: QuestionOption[];
+  fileOptions: QuestionOption[];
+  bankAnswer: string;
+  fileAnswer: string;
+  bankExplanation: string;
+  fileExplanation: string;
+}
+
+export interface BankCompareFileOnlyItem {
+  index: number;
+  type: QuestionType;
+  stem: string;
+  options: QuestionOption[];
+  answer: string;
+  explanation: string;
+  chapterTitle?: string;
+  difficulty: number;
+  tags: string[];
+}
+
+export interface BankCompareBankOnlyItem {
+  questionId: string;
+  type: QuestionType;
+  stem: string;
+  answer: string;
+}
+
+export type BankReimportChangeField =
+  | 'stem'
+  | 'options'
+  | 'answer'
+  | 'explanation'
+  | 'type'
+  | 'chapter';
+
+export interface BankReimportSideItem {
+  questionId?: string;
+  index: number;
+  type: QuestionType;
+  stem: string;
+  options: QuestionOption[];
+  answer: string;
+  explanation: string;
+  chapterTitle: string;
+  difficulty: number;
+  tags: string[];
+}
+
+export interface BankReimportDiffPair {
+  pairId: string;
+  status: 'modified' | 'unchanged' | 'added' | 'removed';
+  matchKind: 'exact' | 'skeleton' | 'similarity' | 'none';
+  changedFields: BankReimportChangeField[];
+  oldItem: BankReimportSideItem | null;
+  newItem: BankReimportSideItem | null;
+}
+
+export interface BankCompareResult {
+  filename: string;
+  bankId: string;
+  bankTitle: string;
+  canEdit: boolean;
+  fileQuestionCount: number;
+  bankQuestionCount: number;
+  sameCount: number;
+  answerDiffs: BankCompareAnswerDiffItem[];
+  onlyInFile: BankCompareFileOnlyItem[];
+  onlyInBank: BankCompareBankOnlyItem[];
+  pairs?: BankReimportDiffPair[];
+  modifiedCount?: number;
+  unchangedCount?: number;
+  addedCount?: number;
+  removedCount?: number;
+}
+
+export type OjLanguage = 'python3' | 'cpp' | 'c' | 'javascript' | 'typescript' | 'java';
+export type OjVerdict = 'AC' | 'PE' | 'PC' | 'WA' | 'TLE' | 'MLE' | 'OLE' | 'RE' | 'CE';
+
+export interface OjRuntimeInfo {
+  available: boolean;
+  binary: string;
+  version: string;
+}
+
+export interface OjEngineStatus {
+  mode: 'remote' | 'local';
+  remoteConfigured: boolean;
+  remoteOnline: boolean;
+  remoteUrl: string;
+  service: string;
+  version: string;
+  concurrencyLimit: number;
+  activeJobs: number;
+  queuedJobs: number;
+  latencyMs: number;
+  runtimes: Partial<Record<OjLanguage, OjRuntimeInfo>>;
+}
+
+export interface OjTestPair {
+  name: string;
+  input: string;
+  output: string;
+  score?: number;
+}
+
+export interface OjProblemConfig {
+  questionId: string;
+  timeLimitMs: number;
+  memoryLimitMb: number;
+  judgeMode: 'oi' | 'acm';
+  sampleInput: string;
+  sampleOutput: string;
+  prependCode: Partial<Record<OjLanguage, string>>;
+  templateCode: Partial<Record<OjLanguage, string>>;
+  appendCode: Partial<Record<OjLanguage, string>>;
+  testCases: OjTestPair[];
+}
+
+export interface OjTestCaseResult {
+  index: number;
+  name: string;
+  status: OjVerdict;
+  resultCode?: number;
+  passed: boolean;
+  score: number;
+  maxScore: number;
+  timeMs: number;
+  memoryKb?: number;
+  message: string;
+}
+
+export interface OjJudgeResponse {
+  submissionId?: string;
+  verdict: OjVerdict;
+  resultCode?: number;
+  passRate?: number;
+  score: number;
+  maxScore: number;
+  passCount: number;
+  totalCount: number;
+  timeMs: number;
+  memoryKb: number;
+  testResults: OjTestCaseResult[];
+  feedback: string;
+  judgedBy?: 'kaoshibao-oj' | 'local';
+  createdAt?: string;
+}
+
+export interface OjSubmissionItem {
+  id: string;
+  userId: string | null;
+  username?: string;
+  questionId: string;
+  questionTitle?: string;
+  bankId: string | null;
+  bankTitle?: string;
+  language: OjLanguage;
+  code: string;
+  verdict: OjVerdict;
+  resultCode?: number;
+  passRate?: number;
+  score: number;
+  maxScore: number;
+  passCount: number;
+  totalCount: number;
+  timeMs: number;
+  memoryKb: number;
+  testResults: OjTestCaseResult[];
+  feedback: string;
+  createdAt: string;
+}
+
+export interface OjProblemSummary {
+  questionId: string;
+  bankId: string;
+  bankTitle: string;
+  chapterTitle: string;
+  subtype: 'program' | 'code_fill';
+  subtypeLabel: string;
+  title: string;
+  stem: string;
+  difficulty: number;
+  tags: string[];
+  bestVerdict: OjVerdict | null;
+  bestScore: number | null;
+  submissionCount: number;
+  lastSubmittedAt: string | null;
+}
+
+export interface EmbeddingConfigPublic {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+}
+
+export interface EmbeddingIndexStatus {
+  totalQuestions: number;
+  indexedQuestions: number;
+  running: boolean;
+  processedInCurrentRun: number;
+  totalInCurrentRun: number;
+  lastIndexedAt: string | null;
+  lastError: string | null;
+  model: string;
+}
+
+export interface SimilarQuestionItem {
+  questionId: string;
+  bankId: string;
+  bankTitle: string;
+  chapterTitle: string;
+  type: QuestionType;
+  stem: string;
+  options: QuestionOption[];
+  answer: string;
+  explanation: string;
+  similarityScore: number;
+}
+
+export interface WeaknessClusterItem {
+  clusterId: string;
+  label: string;
+  questionCount: number;
+  totalWrongCount: number;
+  questionIds: string[];
+  sampleStems: string[];
+  bankTitles: string[];
 }
 
 export function isPresent(value: unknown): boolean {

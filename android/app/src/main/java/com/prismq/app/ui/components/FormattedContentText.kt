@@ -1,34 +1,48 @@
 package com.prismq.app.ui.components
 
+import android.graphics.BitmapFactory
+import android.util.Base64
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -42,17 +56,25 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.prismq.app.data.local.AppPreferences
 import com.prismq.app.ui.theme.KsbTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 sealed interface RichSegment {
     data class Plain(val text: String) : RichSegment
     data class InlineCode(val code: String) : RichSegment
     data class CodeBlock(val lang: String, val code: String) : RichSegment
+    data class ImageBlock(val alt: String, val url: String) : RichSegment
 }
 
 private val FENCE_REGEX = Regex("```([a-zA-Z0-9_+#-]*)\\s*\\n?([\\s\\S]*?)```")
-private val INLINE_BACKTICK_REGEX = Regex("`([^`\\n]+)`")
+private val INLINE_TOKEN_REGEX = Regex("!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)|`([^`\\n]+)`")
 private val INCLUDE_HEADER_REGEX = Regex("^#\\s*include\\s*(<[^>]+>|\"[^\"]+\")(.*)$")
 private val CONTROL_PARENS_REGEX = Regex("^(?:if|for|while|switch|catch)$")
 private val CASE_LABEL_REGEX = Regex("^(?:case\\s+[^:]+|default)\\s*:?$")
@@ -64,7 +86,7 @@ private val SQL_CLAUSE_REGEX = Regex(
 
 private val BRACE_LANGS = setOf(
     "java", "c", "cpp", "c++", "cs", "csharp", "js", "javascript",
-    "ts", "typescript", "go", "rust", "php", "kotlin", "swift", "css", "code"
+    "ts", "typescript", "go", "rust", "php", "kotlin", "swift", "css"
 )
 
 private val LANG_ALIASES = mapOf(
@@ -87,7 +109,7 @@ private val SPACED_MULTI_OPS = listOf(
 )
 
 private val CODE_KEYWORD_REGEX = Regex(
-    "(//[^\\n]*|/\\*[\\s\\S]*?\\*/|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|\\b(?:public|private|protected|static|final|class|interface|extends|implements|void|return|if|else|for|while|do|switch|case|default|break|continue|new|import|package|from|def|elif|pass|yield|async|await|function|const|let|var|struct|enum|SELECT|FROM|WHERE|GROUP|BY|ORDER|JOIN|LEFT|RIGHT|INNER|INSERT|INTO|UPDATE|SET|DELETE|CREATE|TABLE|int|long|double|float|char|boolean|bool|String|true|false|null|None|undefined)\\b|\\b\\d+(?:\\.\\d+)?\\b)"
+    "(#[^\\n]*|//[^\\n]*|/\\*[\\s\\S]*?\\*/|\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|（[\\s_＿]+）|_{3,}|@[A-Za-z_]\\w*|\\b(?:public|private|protected|static|final|class|interface|extends|implements|void|return|if|else|elif|for|while|do|switch|case|default|break|continue|new|import|package|from|as|with|try|except|finally|raise|def|async|await|pass|yield|lambda|in|is|not|and|or|self|cls|print|function|const|let|var|struct|enum|SELECT|FROM|WHERE|GROUP|BY|ORDER|JOIN|LEFT|RIGHT|INNER|INSERT|INTO|UPDATE|SET|DELETE|CREATE|TABLE|int|long|double|float|char|boolean|bool|str|list|dict|tuple|String|true|false|True|False|null|None|undefined)\\b|\\b\\d+(?:\\.\\d+)?\\b)"
 )
 
 object ContentCodeParser {
@@ -132,13 +154,19 @@ object ContentCodeParser {
 
     private fun parseInlineAndText(chunk: String, out: MutableList<RichSegment>) {
         var cursor = 0
-        for (m in INLINE_BACKTICK_REGEX.findAll(chunk)) {
+        for (m in INLINE_TOKEN_REGEX.findAll(chunk)) {
             if (m.range.first > cursor) {
                 out.add(RichSegment.Plain(chunk.substring(cursor, m.range.first)))
             }
-            val inner = m.groupValues[1].trim()
-            val formattedInline = if (inner.any { it in '\u4e00'..'\u9fa5' }) inner else normalizeCodeLineSpacing(inner)
-            out.add(RichSegment.InlineCode(formattedInline))
+            val imgUrl = m.groupValues[2]
+            if (imgUrl.isNotEmpty()) {
+                val imgAlt = m.groupValues[1].trim().ifEmpty { "题图" }
+                out.add(RichSegment.ImageBlock(imgAlt, imgUrl))
+            } else {
+                val inner = m.groupValues[3].trim()
+                val formattedInline = if (inner.any { it in '\u4e00'..'\u9fa5' }) inner else normalizeCodeLineSpacing(inner)
+                out.add(RichSegment.InlineCode(formattedInline))
+            }
             cursor = m.range.last + 1
         }
         if (cursor < chunk.length) {
@@ -189,7 +217,7 @@ object ContentCodeParser {
             val asciiCodeLine = Regex("^[A-Za-z0-9_\\s()\\[\\]{}.,;:=+\\-*/<>!&|\"'`]+$")
             lines.forEachIndexed { idx, rawLine ->
                 val t = rawLine.trim()
-                if (t.isEmpty()) return@forEachIndexed
+                if (t.isEmpty() || Regex("^!\\[[^\\]]*\\]\\([^)]+\\)$").matches(t)) return@forEachIndexed
                 val isCodeLine = codeLineHead.containsMatchIn(t) ||
                     (asciiCodeLine.matches(t) && t.any { it == ';' || it == '{' || it == '}' || it == '(' || it == ')' })
                 if (isCodeLine) {
@@ -227,8 +255,8 @@ object ContentCodeParser {
             Regex("^\\s*#\\s*include\\b|std::|cout\\s*<<|cin\\s*>>", RegexOption.MULTILINE).containsMatchIn(s) -> "cpp"
             Regex("\\bprintf\\s*\\(|\\bscanf\\s*\\(|\\bmalloc\\s*\\(").containsMatchIn(s) -> "c"
             Regex("\\bpublic\\s+(?:static\\s+)?(?:class|void|int|String)\\b|System\\.out\\.print|\\bString\\[\\]\\s*args\\b").containsMatchIn(s) -> "java"
-            Regex("^\\s*(?:def\\s+\\w+\\s*\\(|class\\s+\\w+\\s*[:(]|elif\\b|print\\s*\\([^;]*$)", RegexOption.MULTILINE).containsMatchIn(s) ||
-                Regex("\\bfrom\\s+\\w+\\s+import\\b").containsMatchIn(s) -> "python"
+            Regex("^\\s*(?:(?:async\\s+)?def\\s+\\w+\\s*\\(|class\\s+\\w+\\s*[:(]|from\\s+[\\w.]+\\s+import\\b|import\\s+(?:re|json|requests|sqlite3|time|hashlib|pymongo|urllib|bs4|lxml|selenium|playwright|datetime|pathlib)\\b|with\\s+open\\s*\\(|elif\\b|print\\s*\\([^;]*$)", RegexOption.MULTILINE).containsMatchIn(s) ||
+                Regex("\\b(?:requests\\.(?:get|post|Session)|BeautifulSoup|etree\\.HTML|MongoClient|WebDriverWait|#\\s*第\\s*\\d+\\s*空)\\b").containsMatchIn(s) -> "python"
             Regex("\\b(?:interface|type)\\s+\\w+\\s*=|:\\s*(?:string|number|boolean|void)\\b").containsMatchIn(s) -> "typescript"
             Regex("\\b(?:console\\.log|function\\s+\\w+|const\\s+\\w+\\s*=|let\\s+\\w+\\s*=|=>\\s*\\{)").containsMatchIn(s) -> "javascript"
             Regex("^\\s*(?:SELECT|INSERT\\s+INTO|UPDATE\\s+\\w+\\s+SET|DELETE\\s+FROM|CREATE\\s+TABLE)\\b", RegexOption.IGNORE_CASE).containsMatchIn(s) -> "sql"
@@ -489,11 +517,7 @@ object ContentCodeParser {
     }
 
     private fun formatPythonCode(code: String): String {
-        return dedentLines(code).joinToString("\n") { line ->
-            val spaces = line.takeWhile { it == ' ' || it == '\t' }.replace("\t", "    ").length
-            val normalizedIndent = " ".repeat(((spaces + 1) / 2) * 2)
-            "$normalizedIndent${normalizeInlineCommaOnly(line.trim())}"
-        }
+        return dedentLines(code).joinToString("\n") { it.trimEnd() }
     }
 
     private fun formatSqlCode(code: String): String {
@@ -816,8 +840,8 @@ fun FormattedContentText(
 
     if (segments.isEmpty()) return
 
-    val hasCodeBlock = segments.any { it is RichSegment.CodeBlock }
-    if (!hasCodeBlock) {
+    val hasBlockSegments = segments.any { it is RichSegment.CodeBlock || it is RichSegment.ImageBlock }
+    if (!hasBlockSegments) {
         val annotated = remember(segments, palette, fontSize) {
             buildAnnotatedString {
                 segments.forEach { seg ->
@@ -836,6 +860,7 @@ fun FormattedContentText(
                             }
                         }
                         is RichSegment.CodeBlock -> append(seg.code)
+                        is RichSegment.ImageBlock -> append(" [${seg.alt}] ")
                     }
                 }
             }
@@ -858,21 +883,31 @@ fun FormattedContentText(
         var i = 0
         while (i < segments.size) {
             val seg = segments[i]
-            if (seg is RichSegment.CodeBlock) {
+            if (seg is RichSegment.ImageBlock) {
+                QuestionImageBlock(alt = seg.alt, url = seg.url)
+                i += 1
+            } else if (seg is RichSegment.CodeBlock) {
                 var copied by remember(seg.code) { mutableStateOf(false) }
+                var wrapLines by remember(seg.code) { mutableStateOf(false) }
+                var expanded by remember(seg.code) { mutableStateOf(false) }
                 LaunchedEffect(copied) {
                     if (copied) {
                         delay(1600)
                         copied = false
                     }
                 }
-                val codeLines = remember(seg.code) { seg.code.split('\n') }
-                val showLineNumbers = codeLines.size >= 2
+                val allLines = remember(seg.code) { seg.code.split('\n') }
+                val isLongCode = allLines.size > 20
+                val visibleCode = remember(allLines, expanded, isLongCode) {
+                    if (isLongCode && !expanded) allLines.take(20).joinToString("\n") else seg.code
+                }
+                val codeLines = remember(visibleCode) { visibleCode.split('\n') }
+                val showLineNumbers = codeLines.size >= 2 && !wrapLines
                 val lineNumbersText = remember(codeLines.size) {
                     (1..codeLines.size).joinToString("\n")
                 }
-                val highlighted = remember(seg.code) {
-                    buildHighlightedCode(seg.code)
+                val highlighted = remember(visibleCode) {
+                    buildHighlightedCode(visibleCode)
                 }
 
                 Surface(
@@ -895,23 +930,46 @@ fun FormattedContentText(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = seg.lang.uppercase(),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF94A3B8)
-                            )
-                            Text(
-                                text = if (copied) "已复制" else "复制代码",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (copied) Color(0xFF34D399) else Color(0xFF93C5FD),
-                                modifier = Modifier.clickable {
-                                    clipboard.setText(AnnotatedString(seg.code))
-                                    copied = true
-                                }
-                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = seg.lang.uppercase(),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF7DD3FC)
+                                )
+                                Text(
+                                    text = "${allLines.size} 行",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (wrapLines) "横滑" else "换行",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (wrapLines) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
+                                    modifier = Modifier.clickable { wrapLines = !wrapLines }
+                                )
+                                Text(
+                                    text = if (copied) "已复制" else "复制",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (copied) Color(0xFF34D399) else Color(0xFF93C5FD),
+                                    modifier = Modifier.clickable {
+                                        clipboard.setText(AnnotatedString(seg.code))
+                                        copied = true
+                                    }
+                                )
+                            }
                         }
                         val codeScrollState = rememberScrollState()
                         val consumeHorizontalNestedScroll = remember {
@@ -960,31 +1018,55 @@ fun FormattedContentText(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 12.5.sp,
                                 lineHeight = 20.sp,
-                                softWrap = false,
+                                softWrap = wrapLines,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .nestedScroll(consumeHorizontalNestedScroll)
-                                    .horizontalScroll(codeScrollState)
                                     .then(
-                                        if (codeScrollState.maxValue == 0) {
-                                            Modifier.pointerInput(Unit) {
-                                                detectHorizontalDragGestures { change, _ ->
-                                                    change.consume()
-                                                }
-                                            }
+                                        if (wrapLines) {
+                                            Modifier
                                         } else {
                                             Modifier
+                                                .nestedScroll(consumeHorizontalNestedScroll)
+                                                .horizontalScroll(codeScrollState)
+                                                .then(
+                                                    if (codeScrollState.maxValue == 0) {
+                                                        Modifier.pointerInput(Unit) {
+                                                            detectHorizontalDragGestures { change, _ ->
+                                                                change.consume()
+                                                            }
+                                                        }
+                                                    } else {
+                                                        Modifier
+                                                    }
+                                                )
                                         }
                                     )
                                     .padding(horizontal = 12.dp, vertical = 10.dp)
                             )
+                        }
+                        if (isLongCode) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF172033))
+                                    .clickable { expanded = !expanded }
+                                    .padding(vertical = 7.dp),
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = if (expanded) "收起代码" else "展开完整代码（共 ${allLines.size} 行）",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF7DD3FC)
+                                )
+                            }
                         }
                     }
                 }
                 i += 1
             } else {
                 val batch = mutableListOf<RichSegment>()
-                while (i < segments.size && segments[i] !is RichSegment.CodeBlock) {
+                while (i < segments.size && segments[i] !is RichSegment.CodeBlock && segments[i] !is RichSegment.ImageBlock) {
                     batch.add(segments[i])
                     i += 1
                 }
@@ -1032,15 +1114,22 @@ private fun buildHighlightedCode(code: String) = buildAnnotatedString {
         }
         val token = m.value
         val style = when {
-            token.startsWith("//") || token.startsWith("/*") ->
+            Regex("^_{3,}$|^（[\\s_＿]+）$").matches(token) ->
+                SpanStyle(color = Color(0xFFFDE68A), background = Color(0x4DB45309), fontWeight = FontWeight.Bold)
+            token.startsWith("//") || token.startsWith("/*") ||
+                (token.startsWith("#") && !Regex("^#\\s*(?:include|define|ifdef|endif|pragma)\\b").containsMatchIn(token)) ->
                 SpanStyle(color = Color(0xFF94A3B8), fontStyle = FontStyle.Italic)
+            token.startsWith("#") ->
+                SpanStyle(color = Color(0xFFC084FC), fontWeight = FontWeight.SemiBold)
+            token.startsWith("@") ->
+                SpanStyle(color = Color(0xFFF472B6), fontWeight = FontWeight.SemiBold)
             token.startsWith("\"") || token.startsWith("'") ->
                 SpanStyle(color = Color(0xFF6EE7B7))
             token.firstOrNull()?.isDigit() == true ->
                 SpanStyle(color = Color(0xFFFCD34D))
-            token in setOf("true", "false", "null", "None", "undefined") ->
+            token in setOf("true", "false", "True", "False", "null", "None", "undefined") ->
                 SpanStyle(color = Color(0xFFFDBA74))
-            token in setOf("int", "long", "double", "float", "char", "boolean", "bool", "String", "void") ->
+            token in setOf("int", "long", "double", "float", "char", "boolean", "bool", "str", "list", "dict", "tuple", "String", "void") ->
                 SpanStyle(color = Color(0xFF67E8F9))
             else ->
                 SpanStyle(color = Color(0xFF7DD3FC), fontWeight = FontWeight.SemiBold)
@@ -1053,6 +1142,131 @@ private fun buildHighlightedCode(code: String) = buildAnnotatedString {
     if (cursor < code.length) {
         withStyle(SpanStyle(color = Color(0xFFF1F5F9))) {
             append(code.substring(cursor))
+        }
+    }
+}
+
+private object QuestionImageLoader {
+    private val httpClient = OkHttpClient()
+    private val memoryCache = LruCache<String, ImageBitmap>(40)
+
+    fun resolveUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("data:", ignoreCase = true)
+        ) {
+            return trimmed
+        }
+        val base = AppPreferences.FIXED_SERVER_URL.trimEnd('/')
+        val rel = if (trimmed.startsWith('/')) trimmed else "/$trimmed"
+        return "$base$rel"
+    }
+
+    suspend fun load(rawUrl: String): ImageBitmap? {
+        val resolved = resolveUrl(rawUrl)
+        memoryCache.get(resolved)?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            try {
+                val bytes: ByteArray? = if (resolved.startsWith("data:image/", ignoreCase = true)) {
+                    val commaIdx = resolved.indexOf(',')
+                    if (commaIdx > 0) {
+                        Base64.decode(resolved.substring(commaIdx + 1), Base64.DEFAULT)
+                    } else null
+                } else {
+                    val req = Request.Builder().url(resolved).get().build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) resp.body?.bytes() else null
+                    }
+                }
+                if (bytes == null || bytes.isEmpty()) return@withContext null
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
+                val imageBmp = bmp.asImageBitmap()
+                memoryCache.put(resolved, imageBmp)
+                imageBmp
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuestionImageBlock(alt: String, url: String) {
+    val palette = KsbTheme.colors
+    var zoomed by remember(url) { mutableStateOf(false) }
+    val loadState by produceState<Pair<Boolean, ImageBitmap?>>(
+        initialValue = true to null,
+        key1 = url
+    ) {
+        value = false to QuestionImageLoader.load(url)
+    }
+    val isLoading = loadState.first
+    val bitmap = loadState.second
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = palette.cardElevated,
+        border = BorderStroke(1.dp, palette.border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = bitmap != null) { zoomed = true }
+    ) {
+        when {
+            isLoading -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = palette.brand)
+                }
+            }
+            bitmap != null -> {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = alt,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .padding(6.dp)
+                )
+            }
+            else -> {
+                Text(
+                    text = "图片加载失败：$alt",
+                    fontSize = 12.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+    }
+
+    if (zoomed && bitmap != null) {
+        Dialog(
+            onDismissRequest = { zoomed = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.88f))
+                    .clickable { zoomed = false }
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = alt,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
     }
 }

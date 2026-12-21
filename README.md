@@ -2,42 +2,43 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-一套开箱即用、完全开源自托管的极简 AI 刷题、智能组卷与多端同步学习平台（当前社区版对应纯原生架构 `v2.5.8`）。涵盖 **Web / PWA（暗黑 Obsidian + 日间双主题）**、**Android 原生客户端（Kotlin + Jetpack Compose）** 以及 **微信小程序端**，支持 DeepSeek / OpenAI 兼容 AI 一键解析、全库异步校题与智能建库、全服考试与一键开考、动态均衡组卷、自建服务器 APK 与资源包 OTA 推送，以及 Docker Compose + PostgreSQL 一键独立部署。
+一套开箱即用、完全开源自托管的极简 AI 刷题、智能组卷与多端同步学习平台（当前社区版同步至 **`v2.7.6`**）。涵盖 **Web / PWA（暗黑 Obsidian + 日间双主题 + PTA 测试主题）**、**Android 原生客户端（Kotlin + Jetpack Compose）**、**微信小程序端** 以及 **Go + C++17 高性能混编后端底座**，支持 DeepSeek / OpenAI 兼容 AI 一键解析、决策者-执行者双模型与图文多模态导题、BGE-M3 语义检索与聚类、独立内核级 OJ 编程题沙箱、Docker Compose + PostgreSQL 一键独立部署。
 
 ---
 
 ## 核心功能亮点
 
-1. **多端同步与原生体验（Web + PWA + Android + 微信小程序）**：
-   - **Web / PWA**：支持 PC 与移动端响应式适配、亮/暗色主题切换、护眼模式、一键重置进度、A4 打印视图与 Excel/Word 导出。
-   - **Android 原生客户端**：`com.prismq.app`（Jetpack Compose 纯原生架构），支持多账号本地数据严格隔离（DataStore 按用户分域 + Android Keystore AES-256-GCM 加密令牌）、120Hz 高刷新率丝滑切题、AI 深度讲题、独立校题 Activity、应用内异常日志收集，并可通过构建参数 `-PPRISMQ_SERVER_URL=https://your-domain.com` 编译并混淆写入你的自建服务器地址。
-   - **微信小程序端**：`kaoshibao-miniprogram/` 目录内置完整小程序代码，与 Android 端保持一致的视觉交互体系，支持微信一键登录/账号绑定、自测组卷、考试防切屏与 AI 一键解析。
-2. **服务器自托管 APK 更新 & 资源包热更新**：
-   - 支持管理员在后台直接上传新版 Android `.apk`（也可放至 `./data/updates` 自动扫描或对接自有 `GITHUB_REPO`），自动解析真实 `AndroidManifest.xml` `versionCode`，通过 SSE 实时推送更新。
-   - 支持 **Android 资源包热更新（Resource Pack OTA）**：零重复安装即可下发轻量远程配置与样式/参数增量更新包（带 SHA-256 校验与版本回退兜底）。
-3. **行业规范数据契约 & 多格式智能导题**：
-   - 统一 `kaoshibao.qbank.v1` JSON Schema（`GET /api/import/schema.json`）与标准文本规范，支持 `.xlsx` / `.xls` / `.csv` / `.docx`（Word）/ `.pdf` / `.txt` / `.md` / `.json` / `.gift`（Moodle GIFT）与 Aiken 格式。
-   - **左右分栏智能录题工作台**：左侧带行号标准文本编辑器，右侧实时预览标准考题卡片、自动区分阻塞错误与建议警告。
-4. **DeepSeek / OpenAI 兼容 AI 引擎（管理员权限严格隔离）**：
-   - **AI 异步建库 & 全库 AI 异步校题（SSE 进度推送）**：将杂乱试卷或讲义清洗为规范题库，支持全题库异步校题审查答案与解析、合并编辑及一键修复异常题。
-   - **AI 一键深度讲题 & 智能评级 & 按主题出题**：刷题与交卷后可一键触发考点总结与记忆口诀，并支持难度/星级评级与均衡组卷。
-   - **权限隔离**：全局 AI Key 与模型配置仅系统管理员可见与管理；普通成员仅可配置个人 Key（或使用管理员开启的共享额度）。
-5. **全模式刷题、题库共享与全服/组织在线考试**：
-   - 顺序续刷（记忆断点）、乱序出题（支持原地重新洗牌不丢失本轮答题状态）、选项乱序、章节/题型/难度/星级筛选、背题模式、斩题过滤、收藏笔记与精准学习时长统计。
-   - **题库协同分享与实时更新提示**：支持生成 `BK-` 前缀分享码/短链/二维码，共享题库更新后订阅者可收到实时更新提醒。
-   - **全服考试 & 一键开考 & 严格防作弊**：支持全服考试广场与预设模板一键开考、8 位分享码/二维码邀请、入场口令、限制作答次数、切屏/分屏/录屏监测、倒计时强制交卷与排行榜看板。
-6. **邮件验证码与通知服务（可选）**：
-   - 支持管理员配置 SMTP 或 Resend 邮件服务，按需开启注册邮箱验证码校验、密码找回与考试成绩通知。
+1. **Go + C++17 高性能混编后端（零前端改动、平滑可演进）**：
+   - **Go 边缘网关 (`ksb-gateway`)**：内置于应用容器监听 `:3000` 并托管内部 Node Worker（`:3001`），提供动态 Gzip 静态资源托管与 SPA 回退、32 MiB 字节上限 LRU 媒体缓存、高并发滑动窗口限流（45/150/600）、SSE 零缓冲反代与统一安全响应头，同时完整保留扫描探针/爬虫审计逻辑。
+   - **C++17 Node-API 计算加速核 (`ksb_core.node`)**：基于 ABI 稳定的 N-API v8 与 zlib（零 `node-gyp` 依赖），在进程内加速 `bge-m3` 向量 L2 归一化 / 批量余弦 Top-K / 贪心错题聚类、RGBA 选项截图绿点检测脱敏、原生 PNG 编码及 HUSTOJ `compare_zoj` 输出比对（无原生模块环境自动静默回退 TypeScript）。
+   - **Go + C++17 独立 OJ 判题微服务 (`kaoshibao-oj`)**：支持 Python 3 / C / C++ / JavaScript / TypeScript / Java 21，使用 C++17 `ksb-oj-runner`（`fork + setpgid + setrlimit + wait4 + /proc/<pid>/status`）精确统计 CPU 耗时与真实峰值 RSS 内存，支持 HUSTOJ `.in/.out`、OI/ACM 模式及 FPS XML 导入。
+2. **多端同步与原生体验（Web + PWA + Android + 微信小程序）**：
+   - **Web / PWA**：支持 PC 与移动端响应式适配、亮/暗色主题与 PTA 测试主题切换、护眼模式、全格式智能表格渲染（Markdown 管道表 / 制表符 TSV 表 / 空格对齐数据表）、A4 打印视图与 Excel/Word 导出。
+   - **Android 原生客户端**：`com.prismq.app`（Jetpack Compose 纯原生架构），支持多账号本地数据严格隔离（DataStore 分域 + Keystore AES-256-GCM）、120Hz 丝滑切题、AI 深度讲题、独立校题 Activity、整包 Web Bundle 资源包热更新（免重装 OTA），构建参数 `-PPRISMQ_SERVER_URL=https://your-domain.com` 可自定义服务器地址。
+   - **微信小程序端**：`kaoshibao-miniprogram/` 目录内置完整小程序代码，支持微信一键登录/账号绑定、自测组卷、考试防切屏与 AI 一键解析。
+3. **图文多模态与双模型智能导题**：
+   - 统一 `kaoshibao.qbank.v1` JSON Schema（`GET /api/import/schema.json`），支持 `.xlsx` / `.xls` / `.csv` / `.docx`（Word 表格+内嵌 `<table>` 转 Markdown+题图）/ `.pdf`（空间行重构+题图坐标穿插）/ 图片单图 / `.txt` / `.md` / `.json` / `.gift`（Moodle GIFT）与 Aiken 格式。
+   - **决策者-执行者双模型架构**：管理员可自由配置高能力决策模型与高性价比执行模型协作规划/抽取/终审，支持单模型自动回退；对普通成员隐藏底层模型名与技术细节。
+   - **选项截图 5 图合批视觉识别与防剧透脱敏**：自动将在线作业绿点选项截图左侧绿点中性灰化防止剧透答案，并发批量识别转写文字或判断题（`✓/✗` 自动映射语义答案），纯图像选项精确保留实际选项数量。
+   - **题库重导与新老同屏比对**：支持 Word/Excel 重导与现库图文骨架配对、全字段差异高亮、原地更新保留刷题记录。
+4. **BGE-M3 语义向量与 AI 引擎**：
+   - 支持配置 OpenAI 兼容 Embedding 服务（如 `bge-m3`），实现全局语义/混合搜题、相似真题「举一反三」、错题薄弱知识点聚类与 AI 讲题 RAG 增强。
+   - 支持 AI 异步建库、全库异步校题（SSE 进度推送）、AI 流式补全答案解析（`/api/ai/repair-stream`）、管理员精细化 AI Token/速度遥测与调用日志监控。
+5. **全模式刷题、协同分享、在线考试与安全防护**：
+   - 顺序续刷、乱序与原地重洗牌、默认按题型分类排序、章节/难度/星级筛选、背题/斩题/收藏笔记与考情知识点分析。
+   - 题库 `BK-` 分享码/短链/二维码、只读分享禁导出禁克隆、公开转私有即时回收订阅访问权。
+   - 全服考试与一键开考、8 位分享码/口令、整卷/单题双模式与右侧进度预览、防切屏/分屏监控与试卷生成日志复查。
+   - 内置安全响应头（CSP/HSTS）、CORS 白名单、SSRF 防护、ClamAV 查毒（可选）/防宏/Zip 炸弹拦截、Excel 公式防注入、扫描探针拦截、反爬虫守卫与 3 天日志自动清理。
 
 ---
 
 ## 一键部署到 Docker 服务器
 
 ```bash
-# 1. 复制环境变量配置并修改数据库密码、域名与 JWT 密钥
+# 1. 复制环境变量配置并修改数据库密码、域名、JWT 与 OJ 鉴权密钥
 cp .env.example .env
 
-# 2. 启动 PostgreSQL 17 容器与棱题 · PrismQ 应用容器
+# 2. 启动 PostgreSQL 17、Go+C++ OJ 隔离沙箱与 Go+Node+C++ 主应用
 docker compose up -d --build
 
 # 3. 查看服务状态
@@ -66,8 +67,15 @@ docker compose ps
 ```bash
 npm install
 npm run dev    # 未配置 DATABASE_URL 时自动使用本地 ./data/pglite
-npm test       # 运行服务端与 API 自动化集成测试
+npm test       # 运行服务端与 API 自动化集成测试（66/66）
 npm run build  # 构建前端与服务端生产产物
+```
+
+Go 后端单元测试（需 Go 1.22+）：
+
+```bash
+cd backend-go
+go test -v ./...
 ```
 
 Android 单元测试：

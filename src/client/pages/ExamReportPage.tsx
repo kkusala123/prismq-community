@@ -18,9 +18,16 @@ import {
   type ActiveExamSessionItem,
   type ExamQuestionSnapshot,
   type ExamSubmissionItem,
+  type QuestionType,
 } from '../../shared/types.js';
+import {
+  QUESTION_SUBTYPE_LABELS,
+  formatSlotPrimaryAnswer,
+  getQuestionDisplayTypeLabel,
+} from '../../shared/questionSubtypes.js';
 import { apiFetch } from '../lib/api';
 import { RichCodeText } from '../components/RichCodeText';
+import { AiMarkdownContent } from '../components/AiMarkdownContent';
 import {
   Alert,
   Badge,
@@ -65,7 +72,9 @@ interface AnalyticsData {
     questionId: string;
     type: string;
     stem: string;
+    answer?: string;
     chapterTitle: string;
+    tags?: string[];
     score: number;
     correctTimes: number;
     wrongTimes: number;
@@ -74,6 +83,21 @@ interface AnalyticsData {
   }>;
   chapterMastery: Array<{
     chapter: string;
+    masteryRate: number;
+  }>;
+  knowledgeMastery?: Array<{
+    point: string;
+    questionCount: number;
+    correctTimes: number;
+    wrongTimes: number;
+    masteryRate: number;
+    isWeak: boolean;
+  }>;
+  typeMastery?: Array<{
+    type: QuestionType;
+    questionCount: number;
+    correctTimes: number;
+    wrongTimes: number;
     masteryRate: number;
   }>;
 }
@@ -106,9 +130,35 @@ export const ExamReportPage: React.FC = () => {
   const [gradeInputs, setGradeInputs] = useState<Record<string, number>>({});
   const [terminating, setTerminating] = useState(false);
   const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
+  const [aiElapsedMs, setAiElapsedMs] = useState(0);
+  const [onlyWrongReport, setOnlyWrongReport] = useState(false);
+  const [selectedKpFilter, setSelectedKpFilter] = useState<string>('');
+  const [onlyWrongAnalytics, setOnlyWrongAnalytics] = useState(false);
   const [aiExplainMap, setAiExplainMap] = useState<
-    Record<string, { keyPoint: string; analysis: string; mnemonic: string }>
+    Record<
+      string,
+      {
+        keyPoint: string;
+        analysis: string;
+        mnemonic: string;
+        latencyMs?: number;
+        totalTokens?: number;
+        tokensPerSec?: number;
+      }
+    >
   >({});
+
+  useEffect(() => {
+    if (!aiLoadingId) {
+      setAiElapsedMs(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      setAiElapsedMs(Date.now() - start);
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [aiLoadingId]);
   const [aiErrorMap, setAiErrorMap] = useState<Record<string, string>>({});
 
   const loadData = async (silent = false) => {
@@ -233,7 +283,14 @@ export const ExamReportPage: React.FC = () => {
       return next;
     });
     try {
-      const res = await apiFetch<{ keyPoint: string; analysis: string; mnemonic: string }>(
+      const res = await apiFetch<{
+        keyPoint: string;
+        analysis: string;
+        mnemonic: string;
+        latencyMs?: number;
+        totalTokens?: number;
+        tokensPerSec?: number;
+      }>(
         '/api/ai/explain',
         {
           method: 'POST',
@@ -349,27 +406,218 @@ export const ExamReportPage: React.FC = () => {
           )}
         </Card>
 
-        <div className="space-y-3">
-          <h2 className="text-sm font-bold text-slate-900 sm:text-base">逐题得分与错题复盘</h2>
-          {questions.map((q, idx) => {
-            const detail = submission.gradingDetail[q.questionId];
-            const isOk = detail?.isCorrect;
-            return (
-              <Card
-                key={q.questionId}
-                className={isOk ? 'border-emerald-200' : 'border-rose-200'}
-              >
+        {(() => {
+          const kpMap = new Map<string, { total: number; correct: number }>();
+          const typeMap = new Map<QuestionType, { total: number; correct: number }>();
+          for (const q of questions) {
+            const ok = Boolean(submission.gradingDetail[q.questionId]?.isCorrect);
+            const kps =
+              Array.isArray(q.tags) && q.tags.length > 0
+                ? q.tags.map((t) => String(t).trim()).filter(Boolean)
+                : [q.chapterTitle?.trim() || '综合知识点'];
+            for (const kp of kps) {
+              const prev = kpMap.get(kp) || { total: 0, correct: 0 };
+              prev.total += 1;
+              if (ok) prev.correct += 1;
+              kpMap.set(kp, prev);
+            }
+            const tPrev = typeMap.get(q.type) || { total: 0, correct: 0 };
+            tPrev.total += 1;
+            if (ok) tPrev.correct += 1;
+            typeMap.set(q.type, tPrev);
+          }
+
+          const kpList = Array.from(kpMap.entries())
+            .map(([point, v]) => ({
+              point,
+              total: v.total,
+              correct: v.correct,
+              wrong: v.total - v.correct,
+              rate: Math.round((v.correct / Math.max(1, v.total)) * 100),
+            }))
+            .sort((a, b) => a.rate - b.rate || b.wrong - a.wrong);
+
+          const typeList = (['single', 'multiple', 'boolean', 'fill', 'short'] as QuestionType[])
+            .filter((t) => typeMap.has(t))
+            .map((t) => {
+              const v = typeMap.get(t)!;
+              return {
+                type: t,
+                label: QUESTION_TYPE_LABELS[t] || t,
+                total: v.total,
+                correct: v.correct,
+                rate: Math.round((v.correct / Math.max(1, v.total)) * 100),
+              };
+            });
+
+          const wrongTotalCount = questions.filter(
+            (q) => !submission.gradingDetail[q.questionId]?.isCorrect
+          ).length;
+
+          const filteredQuestions = questions
+            .map((q, origIdx) => ({ q, origIdx }))
+            .filter(({ q }) => {
+              if (onlyWrongReport && submission.gradingDetail[q.questionId]?.isCorrect) return false;
+              if (selectedKpFilter) {
+                const kps =
+                  Array.isArray(q.tags) && q.tags.length > 0
+                    ? q.tags.map((t) => String(t).trim()).filter(Boolean)
+                    : [q.chapterTitle?.trim() || '综合知识点'];
+                if (!kps.includes(selectedKpFilter)) return false;
+              }
+              return true;
+            });
+
+          return (
+            <>
+              {kpList.length > 0 && (
+                <Card>
+                  <CardHeader
+                    title="本次考试知识点与题型薄弱分析"
+                    subtitle="点击任意知识点可快速筛选对应考题（薄弱点优先排前）"
+                    icon={<BarChart3 className="h-4 w-4 text-brand-600" />}
+                    action={
+                      selectedKpFilter ? (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setSelectedKpFilter('')}
+                        >
+                          清除筛选：{selectedKpFilter}
+                        </Button>
+                      ) : null
+                    }
+                  />
+                  <div className="mb-4 flex flex-wrap gap-2">
+                    {typeList.map((tl) => (
+                      <Badge
+                        key={tl.type}
+                        tone={tl.rate < 60 ? 'danger' : tl.rate < 85 ? 'warning' : 'success'}
+                      >
+                        {tl.label}：{tl.correct}/{tl.total} ({tl.rate}%)
+                      </Badge>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {kpList.map((kp) => {
+                      const active = selectedKpFilter === kp.point;
+                      return (
+                        <button
+                          key={kp.point}
+                          type="button"
+                          onClick={() =>
+                            setSelectedKpFilter(active ? '' : kp.point)
+                          }
+                          className={`rounded-xl border p-3 text-left transition ${
+                            active
+                              ? 'border-brand-600 bg-brand-50 ring-2 ring-brand-600/15'
+                              : 'border-slate-200 bg-slate-50/70 hover:border-brand-300'
+                          }`}
+                        >
+                          <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                            <span className="truncate font-bold text-slate-800">{kp.point}</span>
+                            <div className="flex shrink-0 items-center gap-1.5 tabular-nums">
+                              {kp.rate < 60 && <Badge tone="danger">薄弱</Badge>}
+                              <span className="font-bold text-slate-700">
+                                {kp.correct}/{kp.total} ({kp.rate}%)
+                              </span>
+                            </div>
+                          </div>
+                          <div className="h-1.5 overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full ${
+                                kp.rate < 60
+                                  ? 'bg-rose-500'
+                                  : kp.rate < 85
+                                    ? 'bg-amber-500'
+                                    : 'bg-emerald-500'
+                              }`}
+                              style={{ width: `${kp.rate}%` }}
+                            />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </Card>
+              )}
+
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-900 sm:text-base">
+                    逐题得分与错题复盘（显示 {filteredQuestions.length} / {questions.length} 题）
+                  </h2>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setOnlyWrongReport(false)}
+                      className={`rounded-lg border px-3 py-1 font-semibold transition ${
+                        !onlyWrongReport
+                          ? 'border-brand-600 bg-brand-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      全部 ({questions.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOnlyWrongReport(true)}
+                      className={`rounded-lg border px-3 py-1 font-semibold transition ${
+                        onlyWrongReport
+                          ? 'border-rose-600 bg-rose-600 text-white'
+                          : 'border-slate-200 bg-white text-rose-600 hover:bg-rose-50'
+                      }`}
+                    >
+                      一键只看错题 ({wrongTotalCount})
+                    </button>
+                  </div>
+                </div>
+                {filteredQuestions.map(({ q, origIdx: idx }) => {
+                  const detail = submission.gradingDetail[q.questionId];
+                  const isOk = detail?.isCorrect;
+                  const earned = detail?.earnedScore ?? 0;
+                  const isPartial = !isOk && earned > 0;
+                  const subtypeLabel =
+                    (detail?.subtype && QUESTION_SUBTYPE_LABELS[detail.subtype]) ||
+                    getQuestionDisplayTypeLabel(q);
+                  const userAnsText = detail?.userAnswer || '';
+                  const stdAnsText = detail?.correctAnswer || q.answer || '';
+                  const userNeedsRich =
+                    userAnsText.includes('\n') ||
+                    userAnsText.includes('```') ||
+                    userAnsText.includes('![') ||
+                    detail?.subtype === 'program';
+                  const stdNeedsRich =
+                    stdAnsText.includes('\n') ||
+                    stdAnsText.includes('```') ||
+                    stdAnsText.includes('![') ||
+                    detail?.subtype === 'program';
+                  return (
+                    <Card
+                      key={q.questionId}
+                      className={
+                        isOk
+                          ? 'border-emerald-200'
+                          : isPartial
+                            ? 'border-amber-200'
+                            : 'border-rose-200'
+                      }
+                    >
                 <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-slate-600 tabular-nums">#{idx + 1}</span>
-                    <Badge tone="neutral">{QUESTION_TYPE_LABELS[q.type]}</Badge>
+                    <Badge tone="brand">{subtypeLabel}</Badge>
                     <span className="text-xs font-medium text-slate-600 tabular-nums">
-                      得分 {detail?.earnedScore ?? 0} / {q.score}
+                      得分 {earned} / {q.score}
                     </span>
                   </div>
                   {isOk ? (
                     <Badge tone="success">
                       <CheckCircle2 className="h-3.5 w-3.5" /> 正确
+                    </Badge>
+                  ) : isPartial ? (
+                    <Badge tone="warning">
+                      <AlertTriangle className="h-3.5 w-3.5" /> 部分正确
                     </Badge>
                   ) : (
                     <Badge tone="danger">
@@ -402,18 +650,92 @@ export const ExamReportPage: React.FC = () => {
                   </div>
                 )}
 
-                <div className="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-xs">
-                  <div>
-                    你的答案：
-                    <span className={`font-bold ${isOk ? 'text-emerald-700' : 'text-rose-600'}`}>
-                      {detail?.userAnswer || '未作答'}
-                    </span>
-                    <span className="mx-2 text-slate-300">|</span>
-                    标准答案：
-                    <span className="font-bold text-emerald-700">
-                      {detail?.correctAnswer || q.answer}
-                    </span>
-                  </div>
+                <div className="mt-3 space-y-2 border-t border-slate-100 pt-2.5 text-xs">
+                  {detail?.ojResult && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-[11px] text-slate-700">
+                      <Badge
+                        tone={
+                          detail.ojResult.verdict === 'AC'
+                            ? 'success'
+                            : detail.ojResult.verdict === 'PC'
+                              ? 'warning'
+                              : 'danger'
+                        }
+                      >
+                        OJ 评测：{detail.ojResult.verdict}
+                      </Badge>
+                      <span>
+                        通过 {detail.ojResult.passCount}/{detail.ojResult.totalCount} 测试点
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span>{detail.ojResult.timeMs}ms</span>
+                    </div>
+                  )}
+
+                  {detail?.blankResults && detail.blankResults.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {detail.blankResults.map((b) => (
+                        <div
+                          key={b.index}
+                          className={`inline-flex max-w-full flex-wrap items-center gap-1 rounded-md border px-2 py-1 text-[11px] ${
+                            b.isCorrect
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              : 'border-rose-200 bg-rose-50 text-rose-800'
+                          }`}
+                        >
+                          <span className="font-bold">第 {b.index} 空</span>
+                          <span className="font-mono break-all">
+                            {b.userValue || '未填'}
+                          </span>
+                          {!b.isCorrect && (
+                            <span className="text-slate-500">
+                              → 参考：
+                              <code className="font-mono font-semibold text-emerald-700">
+                                {formatSlotPrimaryAnswer(b.standardValue)}
+                              </code>
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {userNeedsRich || stdNeedsRich ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
+                        <div className="mb-1 font-semibold text-slate-600">你的答案：</div>
+                        {userAnsText ? (
+                          <RichCodeText text={userAnsText} />
+                        ) : (
+                          <span className="text-rose-600 font-semibold">未作答</span>
+                        )}
+                      </div>
+                      <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-2.5">
+                        <div className="mb-1 font-semibold text-emerald-700">标准答案：</div>
+                        <RichCodeText text={stdAnsText || '无'} />
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      你的答案：
+                      <span
+                        className={`font-bold ${
+                          isOk ? 'text-emerald-700' : isPartial ? 'text-amber-700' : 'text-rose-600'
+                        }`}
+                      >
+                        {userAnsText || '未作答'}
+                      </span>
+                      <span className="mx-2 text-slate-300">|</span>
+                      标准答案：
+                      <span className="font-bold text-emerald-700">{stdAnsText}</span>
+                    </div>
+                  )}
+
+                  {detail?.comment && (
+                    <div className="rounded-md bg-amber-50/70 px-2.5 py-1 text-[11px] font-medium text-amber-800">
+                      判分说明：{detail.comment}
+                    </div>
+                  )}
                   {(detail?.explanation || q.explanation) && (
                     <div className="text-slate-600">
                       解析：
@@ -438,7 +760,7 @@ export const ExamReportPage: React.FC = () => {
                     >
                       <Sparkles className="h-3.5 w-3.5 text-amber-500" />
                       {aiLoadingId === q.questionId
-                        ? 'AI 正在生成解析…'
+                        ? `AI 正在生成解析… (${(aiElapsedMs / 1000).toFixed(1)}s)`
                         : aiExplainMap[q.questionId]
                           ? '重新 AI 一键解析'
                           : 'AI 一键解析'}
@@ -452,25 +774,35 @@ export const ExamReportPage: React.FC = () => {
                   )}
 
                   {aiExplainMap[q.questionId] && (
-                    <div className="mt-2 space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-xs leading-relaxed text-slate-700">
-                      <div className="flex items-center gap-1.5 font-bold text-indigo-700">
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>AI 深度解析</span>
+                    <div className="ksb-ai-explain-card mt-2 space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs leading-relaxed text-slate-700 dark:border-indigo-500/30 dark:bg-indigo-950/35 dark:text-slate-200">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-indigo-200/70 pb-2 font-bold text-indigo-700 dark:border-indigo-500/20 dark:text-indigo-300">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>AI 深度解析</span>
+                        </span>
+                        {(aiExplainMap[q.questionId].totalTokens ||
+                          aiExplainMap[q.questionId].latencyMs) && (
+                          <span className="rounded-full bg-white/90 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-slate-800 dark:text-indigo-300 tabular-nums">
+                            {aiExplainMap[q.questionId].latencyMs
+                              ? `${(aiExplainMap[q.questionId].latencyMs! / 1000).toFixed(1)}s`
+                              : ''}
+                            {aiExplainMap[q.questionId].totalTokens
+                              ? ` · ${aiExplainMap[q.questionId].totalTokens} tok`
+                              : ''}
+                          </span>
+                        )}
                       </div>
                       {aiExplainMap[q.questionId].keyPoint && (
-                        <div>
-                          <span className="font-semibold text-slate-900">核心考点：</span>
+                        <div className="rounded-md bg-white/75 px-2.5 py-1.5 dark:bg-slate-900/50">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">核心考点：</span>
                           <span>{aiExplainMap[q.questionId].keyPoint}</span>
                         </div>
                       )}
                       {aiExplainMap[q.questionId].analysis && (
-                        <div>
-                          <div className="font-semibold text-slate-900">深度解析：</div>
-                          <RichCodeText text={aiExplainMap[q.questionId].analysis} />
-                        </div>
+                        <AiMarkdownContent content={aiExplainMap[q.questionId].analysis} compact />
                       )}
                       {aiExplainMap[q.questionId].mnemonic && (
-                        <div className="rounded-lg bg-white/80 px-2.5 py-1.5 text-indigo-800">
+                        <div className="rounded-lg bg-white/85 px-2.5 py-1.5 text-indigo-800 dark:bg-slate-900/70 dark:text-indigo-200">
                           <span className="font-semibold">记忆口诀：</span>
                           <span>{aiExplainMap[q.questionId].mnemonic}</span>
                         </div>
@@ -481,7 +813,10 @@ export const ExamReportPage: React.FC = () => {
               </Card>
             );
           })}
-        </div>
+              </div>
+            </>
+          );
+        })()}
       </div>
     );
   }
@@ -798,18 +1133,56 @@ export const ExamReportPage: React.FC = () => {
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Card>
-            <CardHeader title="各章节知识点掌握度" />
+            <CardHeader
+              title="考试知识点薄弱与题型分析"
+              subtitle="按考点标签与章节汇总全场掌握度（＜60% 标记为薄弱考点）"
+              icon={<BarChart3 className="h-4 w-4 text-brand-600" />}
+            />
+            {(analytics.typeMastery?.length ?? 0) > 0 && (
+              <div className="mb-4 flex flex-wrap gap-2">
+                {analytics.typeMastery!.map((tm) => (
+                  <Badge
+                    key={tm.type}
+                    tone={tm.masteryRate < 60 ? 'danger' : tm.masteryRate < 85 ? 'warning' : 'success'}
+                  >
+                    {QUESTION_TYPE_LABELS[tm.type] || tm.type} ({tm.questionCount}题) · {tm.masteryRate}%
+                  </Badge>
+                ))}
+              </div>
+            )}
             <div className="space-y-3">
-              {analytics.chapterMastery.map((c) => (
-                <div key={c.chapter}>
-                  <div className="mb-1 flex justify-between text-xs tabular-nums">
-                    <span className="font-semibold text-slate-700">{c.chapter}</span>
-                    <span className="font-bold text-brand-700">{c.masteryRate}%</span>
+              {(analytics.knowledgeMastery && analytics.knowledgeMastery.length > 0
+                ? analytics.knowledgeMastery
+                : analytics.chapterMastery.map((c) => ({
+                    point: c.chapter,
+                    questionCount: 0,
+                    correctTimes: 0,
+                    wrongTimes: 0,
+                    masteryRate: c.masteryRate,
+                    isWeak: c.masteryRate < 60,
+                  }))
+              ).map((kp) => (
+                <div key={kp.point}>
+                  <div className="mb-1 flex items-center justify-between gap-2 text-xs tabular-nums">
+                    <span className="truncate font-semibold text-slate-700">{kp.point}</span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {kp.isWeak && <Badge tone="danger">薄弱</Badge>}
+                      {kp.wrongTimes > 0 && (
+                        <span className="text-[11px] text-rose-600">错 {kp.wrongTimes} 人次</span>
+                      )}
+                      <span className="font-bold text-brand-700">{kp.masteryRate}%</span>
+                    </div>
                   </div>
                   <div className="h-2 overflow-hidden rounded-full bg-slate-200">
                     <div
-                      className="h-full rounded-full bg-brand-600"
-                      style={{ width: `${c.masteryRate}%` }}
+                      className={`h-full rounded-full ${
+                        kp.masteryRate < 60
+                          ? 'bg-rose-500'
+                          : kp.masteryRate < 85
+                            ? 'bg-amber-500'
+                            : 'bg-brand-600'
+                      }`}
+                      style={{ width: `${kp.masteryRate}%` }}
                     />
                   </div>
                 </div>
@@ -818,25 +1191,78 @@ export const ExamReportPage: React.FC = () => {
           </Card>
 
           <Card>
-            <CardHeader title="单题正确率与高频错题" />
-            <div className="space-y-2.5">
-              {analytics.questionStats.slice(0, 8).map((qs) => (
+            <CardHeader
+              title="单题正确率与高频错题"
+              action={
+                <div className="flex flex-wrap gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setOnlyWrongAnalytics(false)}
+                    className={`rounded-lg border px-2.5 py-1 font-semibold transition ${
+                      !onlyWrongAnalytics
+                        ? 'border-brand-600 bg-brand-600 text-white'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    全部 ({analytics.questionStats.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyWrongAnalytics(true)}
+                    className={`rounded-lg border px-2.5 py-1 font-semibold transition ${
+                      onlyWrongAnalytics
+                        ? 'border-rose-600 bg-rose-600 text-white'
+                        : 'border-slate-200 bg-white text-rose-600 hover:bg-rose-50'
+                    }`}
+                  >
+                    一键只看错题 ({analytics.questionStats.filter((q) => q.wrongTimes > 0).length})
+                  </button>
+                </div>
+              }
+            />
+            <div className="max-h-[420px] space-y-2.5 overflow-y-auto pr-1">
+              {(onlyWrongAnalytics
+                ? analytics.questionStats.filter((q) => q.wrongTimes > 0)
+                : analytics.questionStats
+              ).map((qs) => (
                 <div
                   key={qs.questionId}
-                  className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs"
+                  className={`rounded-xl border p-3 text-xs ${
+                    qs.wrongTimes > 0
+                      ? 'border-rose-200 bg-rose-50/40'
+                      : 'border-slate-200 bg-slate-50'
+                  }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-slate-800">第 {qs.index} 题</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold text-slate-800">第 {qs.index} 题</span>
+                      <Badge tone="neutral">
+                        {QUESTION_TYPE_LABELS[qs.type as QuestionType] || qs.type}
+                      </Badge>
+                      {(qs.tags || []).slice(0, 2).map((tg) => (
+                        <Badge key={tg} tone="ai">
+                          {tg}
+                        </Badge>
+                      ))}
+                    </div>
                     <div className="flex items-center gap-1.5 tabular-nums">
                       <Badge tone="success">
                         正确率 {qs.correctRate ?? 100 - qs.errorRate}%
                       </Badge>
-                      <Badge tone="danger">错误率 {qs.errorRate}%</Badge>
+                      <Badge tone="danger">
+                        错 {qs.wrongTimes} 人次 ({qs.errorRate}%)
+                      </Badge>
                     </div>
                   </div>
                   <p className="mt-1 line-clamp-2 text-slate-600">{qs.stem}</p>
                 </div>
               ))}
+              {onlyWrongAnalytics &&
+                analytics.questionStats.filter((q) => q.wrongTimes > 0).length === 0 && (
+                  <div className="py-8 text-center text-xs text-emerald-700">
+                    本场考试暂无错题，全员正确率 100%！
+                  </div>
+                )}
             </div>
           </Card>
         </div>

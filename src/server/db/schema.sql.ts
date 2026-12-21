@@ -341,4 +341,135 @@ export const SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE exams ADD COLUMN IF NOT EXISTS preset_key TEXT NOT NULL DEFAULT '';`,
   `CREATE INDEX IF NOT EXISTS idx_exams_global_status ON exams(is_global, status, created_at DESC);`,
   `UPDATE exams SET is_global = TRUE WHERE exam_type = 'global' AND is_global = FALSE;`,
+
+  // 后台 AI 任务 Token、生成速度与调用遥测明细
+  `ALTER TABLE ai_conversion_jobs ADD COLUMN IF NOT EXISTS telemetry JSONB NOT NULL DEFAULT '{}'::jsonb;`,
+  `ALTER TABLE bank_audit_jobs ADD COLUMN IF NOT EXISTS telemetry JSONB NOT NULL DEFAULT '{}'::jsonb;`,
+
+  // 全站 AI API 调用审计与 Token 统计表
+  `CREATE TABLE IF NOT EXISTS ai_api_call_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    feature TEXT NOT NULL DEFAULT 'other',
+    target_type TEXT NOT NULL DEFAULT '',
+    target_id TEXT NOT NULL DEFAULT '',
+    target_label TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    config_source TEXT NOT NULL DEFAULT 'unknown',
+    endpoint_host TEXT NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated BOOLEAN NOT NULL DEFAULT FALSE,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    tokens_per_sec NUMERIC(10,1) NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok',
+    finish_reason TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_call_logs_created ON ai_api_call_logs(created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_call_logs_user_created ON ai_api_call_logs(user_id, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_call_logs_feature_created ON ai_api_call_logs(feature, created_at DESC);`,
+
+  // 全站安全防护与上传查毒拦截事件表
+  `CREATE TABLE IF NOT EXISTS security_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    event_type TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'warn',
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    client_ip TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_security_events_type_created ON security_events(event_type, created_at DESC);`,
+
+  // 试卷生成日志表（记录组卷快照并支持与实时题库答案核对，自动清理保留 3 天）
+  `CREATE TABLE IF NOT EXISTS exam_generation_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    exam_id UUID REFERENCES exams(id) ON DELETE SET NULL,
+    creator_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    exam_title TEXT NOT NULL DEFAULT '',
+    exam_type TEXT NOT NULL DEFAULT 'mock',
+    source_bank_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    shuffle_questions BOOLEAN NOT NULL DEFAULT FALSE,
+    shuffle_options BOOLEAN NOT NULL DEFAULT FALSE,
+    question_count INTEGER NOT NULL DEFAULT 0,
+    assembly_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+    questions_log JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_exam_gen_logs_created ON exam_generation_logs(created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_exam_gen_logs_exam ON exam_generation_logs(exam_id);`,
+
+  // Pintia 风格在线编程 OJ 提交评测记录表
+  `CREATE TABLE IF NOT EXISTS oj_submissions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+    question_id UUID NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    bank_id UUID REFERENCES question_banks(id) ON DELETE CASCADE,
+    language TEXT NOT NULL DEFAULT 'python3',
+    code TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    score NUMERIC(6,2) NOT NULL DEFAULT 0,
+    max_score NUMERIC(6,2) NOT NULL DEFAULT 10,
+    pass_count INTEGER NOT NULL DEFAULT 0,
+    total_count INTEGER NOT NULL DEFAULT 0,
+    time_ms INTEGER NOT NULL DEFAULT 0,
+    memory_kb INTEGER NOT NULL DEFAULT 0,
+    test_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+    feedback TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_oj_submissions_user_q ON oj_submissions(user_id, question_id, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_oj_submissions_created ON oj_submissions(created_at DESC);`,
+  `ALTER TABLE oj_submissions ADD COLUMN IF NOT EXISTS result_code INTEGER NOT NULL DEFAULT 4;`,
+  `ALTER TABLE oj_submissions ADD COLUMN IF NOT EXISTS pass_rate NUMERIC(5,4) NOT NULL DEFAULT 0;`,
+
+  // HUSTOJ 题面配置与 .in/.out 测试数据、Prepend/Template/Append 附加代码表
+  `CREATE TABLE IF NOT EXISTS oj_problem_configs (
+    question_id UUID PRIMARY KEY REFERENCES questions(id) ON DELETE CASCADE,
+    time_limit_ms INTEGER NOT NULL DEFAULT 2000,
+    memory_limit_mb INTEGER NOT NULL DEFAULT 128,
+    judge_mode TEXT NOT NULL DEFAULT 'oi',
+    sample_input TEXT NOT NULL DEFAULT '',
+    sample_output TEXT NOT NULL DEFAULT '',
+    prepend_code JSONB NOT NULL DEFAULT '{}'::jsonb,
+    template_code JSONB NOT NULL DEFAULT '{}'::jsonb,
+    append_code JSONB NOT NULL DEFAULT '{}'::jsonb,
+    test_cases JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+
+  // 题目图片资源持久化存储表（按 sha256 去重，支持题目直显与 AI OCR 缓存）
+  `CREATE TABLE IF NOT EXISTS question_media (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    sha256 TEXT NOT NULL UNIQUE,
+    mime_type TEXT NOT NULL DEFAULT 'image/png',
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    alt_text TEXT NOT NULL DEFAULT '',
+    ocr_text TEXT,
+    triage_decision TEXT,
+    uploader_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    data_base64 TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_question_media_sha256 ON question_media(sha256);`,
+
+  // 题目语义向量索引表（支持 bge-m3 语义搜题、相似题推荐、薄弱知识点聚类与 AI 解析 RAG）
+  `CREATE TABLE IF NOT EXISTS question_embeddings (
+    question_id UUID PRIMARY KEY REFERENCES questions(id) ON DELETE CASCADE,
+    bank_id UUID NOT NULL REFERENCES question_banks(id) ON DELETE CASCADE,
+    model TEXT NOT NULL DEFAULT 'bge-m3',
+    content_hash TEXT NOT NULL DEFAULT '',
+    dim INTEGER NOT NULL DEFAULT 0,
+    vector_b64 TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_question_embeddings_bank ON question_embeddings(bank_id);`,
 ];

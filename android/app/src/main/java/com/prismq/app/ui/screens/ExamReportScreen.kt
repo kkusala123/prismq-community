@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -76,6 +77,7 @@ fun ExamReportScreen(
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<ExamSubmissionDetailResponse?>(null) }
     var onlyWrong by remember { mutableStateOf(false) }
+    var selectedKnowledgePoint by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -129,9 +131,32 @@ fun ExamReportScreen(
             else -> {
                 val rep = detail ?: return@Scaffold
                 val sub = rep.submission
-                val displayQuestions = if (onlyWrong) {
-                    rep.questions.filter { q -> sub.gradingDetail[q.questionId]?.isCorrect != true }
-                } else rep.questions
+                val kpStats = remember(rep.questions, sub.gradingDetail) {
+                    val map = linkedMapOf<String, Pair<Int, Int>>() // total, correct
+                    rep.questions.forEach { q ->
+                        val ok = sub.gradingDetail[q.questionId]?.isCorrect == true
+                        val points = if (q.tags.isNotEmpty()) q.tags.map { it.trim() }.filter { it.isNotEmpty() }
+                        else listOf(q.chapterTitle?.trim()?.ifEmpty { "综合知识点" } ?: "综合知识点")
+                        points.forEach { pt ->
+                            val (t, c) = map[pt] ?: (0 to 0)
+                            map[pt] = (t + 1) to (c + if (ok) 1 else 0)
+                        }
+                    }
+                    map.entries.map { (pt, tc) ->
+                        val rate = if (tc.first > 0) (tc.second * 100 / tc.first) else 0
+                        Triple(pt, tc, rate)
+                    }.sortedBy { it.third }
+                }
+                val displayQuestions = rep.questions.filter { q ->
+                    if (onlyWrong && sub.gradingDetail[q.questionId]?.isCorrect == true) return@filter false
+                    val kp = selectedKnowledgePoint
+                    if (!kp.isNullOrBlank()) {
+                        val points = if (q.tags.isNotEmpty()) q.tags.map { it.trim() }.filter { it.isNotEmpty() }
+                        else listOf(q.chapterTitle?.trim()?.ifEmpty { "综合知识点" } ?: "综合知识点")
+                        if (kp !in points) return@filter false
+                    }
+                    true
+                }
 
                 KsbPullRefreshBox(
                     isRefreshing = isRefreshing,
@@ -202,6 +227,51 @@ fun ExamReportScreen(
                         }
                     }
 
+                    if (kpStats.isNotEmpty()) {
+                        item {
+                            KsbCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("考试知识点薄弱分析", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                                    if (selectedKnowledgePoint != null) {
+                                        TextButton(onClick = { selectedKnowledgePoint = null }) {
+                                            Text("清除筛选", fontSize = 11.sp, color = palette.brand)
+                                        }
+                                    }
+                                }
+                                Text("点击知识点可筛选对应试题（正确率＜60%为薄弱）", fontSize = 11.sp, color = palette.textMuted)
+                                Spacer(modifier = Modifier.height(8.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    kpStats.forEach { (pt, tc, rate) ->
+                                        val isWeak = rate < 60
+                                        FilterChip(
+                                            selected = selectedKnowledgePoint == pt,
+                                            onClick = {
+                                                selectedKnowledgePoint = if (selectedKnowledgePoint == pt) null else pt
+                                            },
+                                            label = {
+                                                Text(
+                                                    "$pt ${tc.second}/${tc.first} ($rate%)",
+                                                    fontSize = 11.sp
+                                                )
+                                            },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = if (isWeak) palette.errorBg else palette.brandSoft,
+                                                selectedLabelColor = if (isWeak) palette.error else palette.brandDark
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
@@ -213,10 +283,11 @@ fun ExamReportScreen(
                                     selectedLabelColor = palette.brandDark
                                 )
                             )
+                            val wrongCount = rep.questions.count { q -> sub.gradingDetail[q.questionId]?.isCorrect != true }
                             FilterChip(
                                 selected = onlyWrong,
                                 onClick = { onlyWrong = true },
-                                label = { Text("只看错题", fontSize = 12.sp) },
+                                label = { Text("只看错题 ($wrongCount)", fontSize = 12.sp) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = palette.errorBg,
                                     selectedLabelColor = palette.error
@@ -310,20 +381,39 @@ fun ExamReportScreen(
                             }
 
                             Spacer(modifier = Modifier.height(8.dp))
+                            val stdAnswerRaw = g?.correctAnswer?.ifBlank { q.answer ?: "无" } ?: q.answer ?: "无"
+                            val userAnswerRaw = g?.userAnswer?.ifBlank { "未作答" } ?: "未作答"
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 Text(
-                                    text = "你的作答：${g?.userAnswer?.ifBlank { "未作答" } ?: "未作答"}",
+                                    text = "你的作答：$userAnswerRaw",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (isCorrect) palette.success else palette.error
                                 )
+                                if (!stdAnswerRaw.contains("![") && !stdAnswerRaw.contains("```") && !stdAnswerRaw.contains('\n')) {
+                                    Text(
+                                        text = "标准答案：$stdAnswerRaw",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.success
+                                    )
+                                }
+                            }
+                            if (stdAnswerRaw.contains("![") || stdAnswerRaw.contains("```") || stdAnswerRaw.contains('\n')) {
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "标准答案：${g?.correctAnswer?.ifBlank { q.answer ?: "无" } ?: q.answer ?: "无"}",
+                                    text = "标准答案：",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                    color = palette.success
+                                )
+                                FormattedContentText(
+                                    text = stdAnswerRaw,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
                                     color = palette.success
                                 )
                             }

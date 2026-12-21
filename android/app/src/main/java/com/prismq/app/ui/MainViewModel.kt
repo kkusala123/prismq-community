@@ -78,6 +78,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var darkMode by mutableStateOf(false)
         private set
+    var ptaTheme by mutableStateOf(false)
+        private set
+    val effectivePtaTheme: Boolean
+        get() = currentUser?.role == "admin" && ptaTheme
     var fontSize by mutableStateOf("md")
         private set
     var eyeCare by mutableStateOf(false)
@@ -123,6 +127,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var resourcePackStatusMessage by mutableStateOf<String?>(null)
         private set
     private var dismissedNoticeBannerId by mutableStateOf("")
+    var hybridWebMode by mutableStateOf(true)
+        private set
+    var webBundleRevision by mutableIntStateOf(0)
+        private set
+    var cachedAuthToken by mutableStateOf("")
+        private set
     var practiceLaunchParams by mutableStateOf(PracticeLaunchParams())
         private set
     var pendingShareCode by mutableStateOf<String?>(null)
@@ -174,13 +184,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activePackVersionName = packName
             activeResourceConfig = ResourcePackManager.loadActiveConfig(getApplication(), packVer)
             dismissedNoticeBannerId = prefs.readDismissedNoticeId()
+            hybridWebMode = prefs.readHybridModeEnabled()
 
             val (token, storedUserId) = prefs.readSession()
+            cachedAuthToken = token
             if (storedUserId.isNotBlank()) {
                 val cached = prefs.readUserPrefs(storedUserId)
                 fontSize = cached.fontSize
                 eyeCare = cached.eyeCare
                 darkMode = cached.darkMode
+                ptaTheme = cached.ptaTheme
                 autoNextDelayMs = cached.autoNextDelayMs
                 switchAnimationMs = cached.switchAnimationMs
             }
@@ -190,8 +203,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val res = ApiClient.getApi().me()
                     activateUserSession(res.user, token)
                 } catch (e: Exception) {
-                    val msg = ApiClient.parseError(e)
-                    clearSessionState(if (e is HttpException && e.code() == 403) msg else null)
+                    if (e is HttpException && (e.code() == 401 || e.code() == 403)) {
+                        val msg = ApiClient.parseError(e)
+                        clearSessionState(if (e.code() == 403) msg else null)
+                    }
                 }
             }
             isInitializing = false
@@ -459,6 +474,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activePackVersionName = pack.versionName
                 activeResourceConfig = config
                 availableResourcePack = null
+                if (pack.hasWebBundle == true || ResourcePackManager.hasWebBundle(getApplication(), pack.versionCode)) {
+                    webBundleRevision += 1
+                }
                 val msg = "资源包 #${pack.versionCode} 已热更新生效（免重装 APK）"
                 resourcePackStatusMessage = if (silent) null else msg
                 onResult?.invoke(msg)
@@ -480,8 +498,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activePackVersionName = ""
             activeResourceConfig = ResourcePackManager.builtinConfig()
             availableResourcePack = null
+            webBundleRevision += 1
             resourcePackStatusMessage = "已恢复内置默认资源包"
             onResult?.invoke("已重置为内置默认资源")
+        }
+    }
+
+    fun setHybridWebModeEnabled(enabled: Boolean) {
+        hybridWebMode = enabled
+        viewModelScope.launch {
+            prefs.saveHybridModeEnabled(enabled)
+        }
+    }
+
+    fun syncAuthTokenFromWeb(token: String) {
+        val clean = token.trim()
+        if (clean == cachedAuthToken) return
+        cachedAuthToken = clean
+        ApiClient.updateToken(clean)
+        viewModelScope.launch {
+            if (clean.isEmpty()) {
+                clearSessionState(null)
+            } else {
+                withContext(NonCancellable) {
+                    prefs.saveAuthSession(clean, currentUser?.id.orEmpty())
+                }
+                try {
+                    val res = api().me()
+                    activateUserSession(res.user, clean)
+                } catch (e: Exception) {
+                    if (e is HttpException && (e.code() == 401 || e.code() == 403)) {
+                        val msg = ApiClient.parseError(e)
+                        clearSessionState(if (e.code() == 403) msg else null)
+                    }
+                }
+            }
         }
     }
 
@@ -489,6 +540,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun activateUserSession(user: PublicUser, token: String? = null) {
         if (token != null) {
+            cachedAuthToken = token
             prefs.saveAuthSession(token, user.id)
             ApiClient.updateToken(token)
         }
@@ -496,6 +548,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fontSize = userPrefs.fontSize
         eyeCare = userPrefs.eyeCare
         darkMode = userPrefs.darkMode
+        ptaTheme = if (user.role == "admin") userPrefs.ptaTheme else false
         val delay = user.settings.autoNextDelayMs.coerceIn(150, 2500)
         val anim = user.settings.switchAnimationMs.coerceIn(0, 600)
         autoNextDelayMs = delay
@@ -506,11 +559,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun clearSessionState(errorBanner: String? = null) {
+        cachedAuthToken = ""
         prefs.clearAuth()
         prefs.clearUserTempCaches()
         ApiClient.updateToken("")
         currentUser = null
         darkMode = false
+        ptaTheme = false
         fontSize = "md"
         eyeCare = false
         autoNextDelayMs = 650
@@ -620,6 +675,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             prefs.saveDarkMode(uid, enabled)
         }
+    }
+
+    fun setPtaThemeEnabled(enabled: Boolean) {
+        val user = currentUser ?: return
+        if (user.role != "admin") {
+            ptaTheme = false
+            return
+        }
+        ptaTheme = enabled
+        viewModelScope.launch {
+            prefs.savePtaTheme(user.id, enabled)
+        }
+    }
+
+    fun togglePtaTheme() {
+        setPtaThemeEnabled(!effectivePtaTheme)
     }
 
     fun updatePracticeAppearance(nextFontSize: String, nextEyeCare: Boolean) {

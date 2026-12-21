@@ -3,15 +3,37 @@ import net from 'node:net';
 import cors, { type CorsOptions, type CorsRequest } from 'cors';
 import type { NextFunction, Request, Response } from 'express';
 import { getAppConfig, type AppConfig } from '../config.js';
+import type { DbClient } from '../db/client.js';
+import {
+  encodePayloadEnvelope,
+  isEncryptedPayloadEnvelope,
+} from '../../shared/payloadCodec.js';
+import { recordSecurityEvent } from '../services/uploadSecurity.js';
+
+const DEFAULT_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https:",
+  "font-src 'self' data: https:",
+  "connect-src 'self' https: wss:",
+  "frame-ancestors 'none'",
+  "object-src 'none'",
+  "base-uri 'self'",
+].join('; ');
 
 /**
- * 生产/公网部署安全响应头：防止 MIME 嗅探、点击劫持，并在 HTTPS/反代终止 HTTPS 时下发 HSTS。
+ * 生产/公网部署安全响应头：防止 MIME 嗅探、点击劫持、脚本注入（CSP），并在 HTTPS/反代终止 HTTPS 时下发 HSTS。
  */
 export function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', DEFAULT_CSP);
+  if (req.path.startsWith('/api') || String(req.originalUrl || '').startsWith('/api')) {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+  }
 
   const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
     .split(',')[0]
@@ -49,7 +71,15 @@ export function createCorsMiddleware(cfg: AppConfig) {
   return cors((req, callback) => {
     const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
     const baseOpts: CorsOptions = {
-      exposedHeaders: ['Content-Disposition'],
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Requested-With',
+        'X-PrismQ-Client',
+        'X-PrismQ-Ts',
+        'X-PrismQ-Enc',
+      ],
+      exposedHeaders: ['Content-Disposition', 'X-PrismQ-Enc'],
       maxAge: 86400,
     };
 
@@ -80,6 +110,7 @@ export interface RateLimiterOptions {
   max: number;
   message: string;
   keyPrefix: string;
+  skip?: (req: Request) => boolean;
 }
 
 interface RateBucket {
@@ -104,7 +135,7 @@ export function createRateLimiter(options: RateLimiterOptions) {
   timer.unref();
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    if (getAppConfig().disableRateLimit) {
+    if (getAppConfig().disableRateLimit || options.skip?.(req)) {
       next();
       return;
     }
@@ -294,4 +325,215 @@ export async function assertSafeAiBaseUrl(
     }
   }
   return validated;
+}
+
+const SCANNER_PROBE_PATH_RE =
+  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.svn(?:\/|$)|\.hg(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|wp-login\.php|wp-admin(?:\/|$)|xmlrpc\.php|phpmyadmin(?:\/|$)|pma(?:\/|$)|adminer\.php|cgi-bin(?:\/|$)|vendor\/phpunit)/i;
+const SCANNER_PROBE_EXT_RE = /\.(?:php|phtml|asp|aspx|jsp|jspx|cgi|pl|bak|sql|sqlite|env)$/i;
+
+/**
+ * 拦截自动化漏扫工具探针（/.env、/.git、/wp-login.php 等），直接返回 404 并节流审计。
+ */
+export function createScannerGuardMiddleware(db: DbClient) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const reqPath = String(req.path || '');
+    if (SCANNER_PROBE_PATH_RE.test(reqPath) || SCANNER_PROBE_EXT_RE.test(reqPath)) {
+      const clientIp = req.ip || req.socket.remoteAddress || '';
+      void recordSecurityEvent(db, {
+        eventType: 'scanner_probe',
+        severity: 'warn',
+        clientIp,
+        path: String(req.originalUrl || reqPath),
+        method: req.method,
+        detail: `拦截疑似扫描探测路径：${reqPath}`,
+        throttleKey: `scan:${clientIp}:${reqPath.toLowerCase()}`,
+        throttleMs: 5 * 60 * 1000,
+      });
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
+    next();
+  };
+}
+
+const ANTI_CRAWLER_BOT_UA_RE =
+  /(?:python-requests|python-urllib|aiohttp|httpx|scrapy|curl\/|wget\/|go-http-client|headlesschrome|phantomjs|selenium|playwright|puppeteer|node-fetch|axios\/|postmanruntime|insomnia|libwww-perl|bytespider|gptbot|ccbot|claudebot|semrushbot|ahrefsbot|mj12bot|dotbot|petalbot|yandexbot|baiduspider|bingbot|googlebot)/i;
+const ANTI_CRAWLER_SENSITIVE_PATH_RE =
+  /^\/(?:banks|practice|exams|share|oj|media)(?:\/|$)/i;
+const ANTI_CRAWLER_NAV_SENSITIVE_PATH_RE =
+  /^\/(?:banks|practice|exams|oj)(?:\/|$)/i;
+const ANTI_CRAWLER_NAV_EXEMPT_SUFFIX_RE =
+  /\/(?:export|export-word|share-qrcode|wxacode|events)$/i;
+
+/**
+ * 反爬虫守卫中间件：
+ * - 放行健康检查、版本更新、原生 Android / 微信小程序等官方客户端
+ * - 拦截自动化爬虫 / 无头浏览器 / 采集脚本 UA、敏感内容接口的空 UA 探测与地址栏直接导航抓取
+ */
+export function createAntiCrawlerMiddleware(db: DbClient) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const rawSubPath = String(req.path || '');
+    const apiSubPath = rawSubPath.startsWith('/api/') ? rawSubPath.slice(4) : rawSubPath;
+
+    if (
+      apiSubPath === '/health' ||
+      apiSubPath.startsWith('/app-update')
+    ) {
+      next();
+      return;
+    }
+
+    const cfg = getAppConfig();
+    const forceInTest = req.headers['x-test-anticrawler'] === '1';
+    if ((cfg.disableRateLimit || cfg.nodeEnv === 'test') && !forceInTest) {
+      next();
+      return;
+    }
+
+    const ua = String(req.headers['user-agent'] || '').trim();
+    if (/PrismQAndroid\/|MicroMessenger/i.test(ua)) {
+      next();
+      return;
+    }
+
+    const secFetchMode = String(req.headers['sec-fetch-mode'] || '').trim().toLowerCase();
+    const directNavigateOnJsonApi =
+      secFetchMode === 'navigate' &&
+      ANTI_CRAWLER_NAV_SENSITIVE_PATH_RE.test(apiSubPath) &&
+      !ANTI_CRAWLER_NAV_EXEMPT_SUFFIX_RE.test(apiSubPath);
+
+    const hasBotUa = ua.length > 0 && ANTI_CRAWLER_BOT_UA_RE.test(ua);
+    const missingUaOnSensitivePath =
+      ua.length === 0 &&
+      !req.headers['x-prismq-client'] &&
+      ANTI_CRAWLER_SENSITIVE_PATH_RE.test(apiSubPath);
+
+    if (hasBotUa || missingUaOnSensitivePath || directNavigateOnJsonApi) {
+      const clientIp = req.ip || req.socket.remoteAddress || '';
+      const reason = directNavigateOnJsonApi
+        ? `拦截浏览器地址栏直接导航访问敏感 JSON 接口 (${apiSubPath})`
+        : hasBotUa
+          ? `拦截自动化爬虫 UA (${ua.slice(0, 80)})`
+          : `拦截敏感接口空 User-Agent 请求 (${apiSubPath})`;
+      void recordSecurityEvent(db, {
+        eventType: 'crawler_blocked',
+        severity: 'warn',
+        userId: req.user?.userId,
+        clientIp,
+        path: String(req.originalUrl || rawSubPath),
+        method: req.method,
+        detail: reason,
+        throttleKey: `crawler:${clientIp}:${
+          directNavigateOnJsonApi
+            ? `nav:${apiSubPath}`
+            : hasBotUa
+              ? ua.slice(0, 32).toLowerCase()
+              : 'empty-ua'
+        }`,
+        throttleMs: 3 * 60 * 1000,
+      });
+      res.status(403).json({ error: '检测到自动化爬虫或异常访问，请求已被拒绝' });
+      return;
+    }
+
+    next();
+  };
+}
+
+/**
+ * XHR 响应负载加密信封中间件：
+ * - 当客户端请求头携带 X-PrismQ-Enc: 1 时，将 2xx JSON 响应包装为动态 nonce + 时间戳派生流密钥的密文信封
+ * - 未携带该请求头的原生 Android / 小程序 / 兼容测试请求保持明文 JSON，零破坏兼容性
+ */
+export function createPayloadEncryptionMiddleware() {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (String(req.headers['x-prismq-enc'] || '').trim() !== '1') {
+      next();
+      return;
+    }
+
+    const reqTs = String(req.headers['x-prismq-ts'] || '').trim();
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (
+        res.statusCode >= 200 &&
+        res.statusCode < 300 &&
+        !isEncryptedPayloadEnvelope(body)
+      ) {
+        res.setHeader('X-PrismQ-Enc', '1');
+        return origJson(encodePayloadEnvelope(body, reqTs));
+      }
+      return origJson(body);
+    }) as typeof res.json;
+
+    next();
+  };
+}
+
+interface LoginFailBucket {
+  count: number;
+  firstFailAt: number;
+  lockedUntil: number;
+}
+
+export function createLoginBruteForceGuard(options?: {
+  maxFailures?: number;
+  windowMs?: number;
+  lockoutMs?: number;
+}) {
+  const maxFailures = options?.maxFailures ?? 10;
+  const windowMs = options?.windowMs ?? 15 * 60 * 1000;
+  const lockoutMs = options?.lockoutMs ?? 5 * 60 * 1000;
+  const buckets = new Map<string, LoginFailBucket>();
+
+  const timer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, b] of buckets.entries()) {
+      if (b.lockedUntil <= now && b.firstFailAt + windowMs <= now) {
+        buckets.delete(key);
+      }
+    }
+  }, 5 * 60 * 1000);
+  timer.unref();
+
+  const makeKey = (account: string, ip: string) => `${ip}:${account.trim().toLowerCase()}`;
+
+  return {
+    checkLocked(account: string, ip: string): { locked: boolean; retryAfterSec: number } {
+      if (getAppConfig().disableRateLimit) {
+        return { locked: false, retryAfterSec: 0 };
+      }
+      const bucket = buckets.get(makeKey(account, ip));
+      if (!bucket || bucket.lockedUntil <= Date.now()) {
+        return { locked: false, retryAfterSec: 0 };
+      }
+      return {
+        locked: true,
+        retryAfterSec: Math.max(1, Math.ceil((bucket.lockedUntil - Date.now()) / 1000)),
+      };
+    },
+    recordFailure(account: string, ip: string): { lockedNow: boolean; failCount: number } {
+      if (getAppConfig().disableRateLimit) {
+        return { lockedNow: false, failCount: 0 };
+      }
+      const key = makeKey(account, ip);
+      const now = Date.now();
+      let bucket = buckets.get(key);
+      if (!bucket || bucket.firstFailAt + windowMs <= now) {
+        bucket = { count: 1, firstFailAt: now, lockedUntil: 0 };
+      } else {
+        bucket.count += 1;
+      }
+      let lockedNow = false;
+      if (bucket.count >= maxFailures && bucket.lockedUntil <= now) {
+        bucket.lockedUntil = now + lockoutMs;
+        lockedNow = true;
+      }
+      buckets.set(key, bucket);
+      return { lockedNow, failCount: bucket.count };
+    },
+    clearSuccess(account: string, ip: string): void {
+      buckets.delete(makeKey(account, ip));
+    },
+  };
 }

@@ -23,6 +23,7 @@ import {
   isResourcePackCompatible,
   publishResourcePackConfig,
   publishUploadedResourcePackZip,
+  publishWebBundleResourcePack,
   resolveCachedResourcePackPath,
   subscribeResourcePackEvents,
 } from '../services/resourcePack.js';
@@ -316,6 +317,32 @@ export function createAppUpdateRouter(db: DbClient): Router {
       res.status(400).json({ error: err instanceof Error ? err.message : '打包发布资源包失败' });
     }
   });
+
+  // 管理员：将当前服务端 dist/client 全量前端页面打成离线资源包并实时推送（免重装 APK）
+  router.post(
+    '/admin/resource-pack/publish-web-bundle',
+    requireAuth,
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const result = await publishWebBundleResourcePack(db, {
+          versionName: req.body?.versionName ? String(req.body.versionName) : undefined,
+          releaseNotes: req.body?.releaseNotes ? String(req.body.releaseNotes) : undefined,
+          minAppVersionCode:
+            req.body?.minAppVersionCode !== undefined
+              ? Number(req.body.minAppVersionCode)
+              : undefined,
+          silentUpdate: req.body?.silentUpdate !== false,
+          config: req.body?.config,
+        });
+        res.status(201).json(result);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : '打包前端离线资源包失败',
+        });
+      }
+    }
+  );
 
   // 管理员：上传自定义 .zip 资源热更新包并热推送给在线客户端
   router.post(

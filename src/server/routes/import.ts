@@ -2,6 +2,8 @@ import { Router } from 'express';
 import multer from 'multer';
 import type { DbClient } from '../db/client.js';
 import { createAuthMiddlewares } from '../middleware/auth.js';
+import { createRateLimiter } from '../middleware/security.js';
+import { inspectUploadedDocument, recordSecurityEvent } from '../services/uploadSecurity.js';
 import {
   computeStemFingerprint,
   formatDraftsToCanonicalText,
@@ -15,6 +17,12 @@ import {
   parseStructuredText,
   parseUploadedFile,
 } from '../services/parser.js';
+import { runWithAiCallContext } from '../services/deepseek.js';
+import {
+  autoTriageUploadedImport,
+  sanitizeImageTriageForRole,
+} from '../services/imageQuestionImport.js';
+import { isImageFilename } from '../services/questionMedia.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -47,7 +55,7 @@ export async function loadBankStemFingerprints(
      WHERE q.bank_id = $1 AND (
        b.owner_id = $2
        OR b.visibility = 'public'
-       OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2)
+       OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
        OR $3 = 'admin'
      )`,
     [bankId, userId, role]
@@ -58,6 +66,12 @@ export async function loadBankStemFingerprints(
 export function createImportRouter(db: DbClient): Router {
   const router = Router();
   const { requireAuth } = createAuthMiddlewares(db);
+  const importUploadLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 40,
+    keyPrefix: 'import:upload',
+    message: '文档上传过于频繁，请 5 分钟后再试',
+  });
 
   router.get('/schema.json', (_req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -97,25 +111,96 @@ export function createImportRouter(db: DbClient): Router {
   });
 
   // 提取原始文本或直接结构化解析（表格 / JSON / 标准 Word 文档直接解析并校验）
-  router.post('/extract-raw', requireAuth, upload.single('file'), async (req, res) => {
+  router.post('/extract-raw', requireAuth, importUploadLimiter, upload.single('file'), async (req, res) => {
     try {
       if (!req.file) {
         res.status(400).json({ error: '请先选择需要导入的题库文件' });
         return;
       }
       const originalName = fixMulterFilename(req.file.originalname);
+      const inspection = await inspectUploadedDocument(req.file.buffer, originalName);
+      if (!inspection.safe) {
+        await recordSecurityEvent(db, {
+          eventType: inspection.code || 'malware_file_blocked',
+          severity:
+            inspection.code === 'virus_detected' || inspection.code === 'malware_file_blocked'
+              ? 'high'
+              : 'warn',
+          userId: req.user?.userId,
+          clientIp: req.ip || req.socket.remoteAddress || '',
+          path: req.originalUrl || '/api/import/extract-raw',
+          method: req.method,
+          detail: `文件 "${originalName}" (${req.file.buffer.length}B): ${inspection.reason}`,
+        });
+        res.status(400).json({ error: inspection.reason || '上传文件未通过安全检测' });
+        return;
+      }
       const lower = originalName.toLowerCase();
       const defaultChapter = String(req.body?.defaultChapter ?? '').trim();
       const bankId = String(req.body?.bankId ?? '').trim();
 
-      if (
+      if (lower.endsWith('.docx') || lower.endsWith('.pdf') || isImageFilename(originalName)) {
+        const existingFps = await loadBankStemFingerprints(
+          db,
+          bankId,
+          req.user!.userId,
+          req.user!.role
+        );
+        const triaged = await runWithAiCallContext(
+          {
+            db,
+            userId: req.user?.userId,
+            feature: 'extract',
+            targetType: 'import',
+            targetLabel: originalName,
+          },
+          () =>
+            autoTriageUploadedImport(db, {
+              buffer: req.file!.buffer,
+              filename: originalName,
+              defaultChapter,
+              userId: req.user?.userId,
+              existingFingerprints: existingFps,
+            })
+        );
+
+        if (isImageFilename(originalName) || triaged.drafts.length > 0 || triaged.extractedImages.length > 0) {
+          res.json({
+            mode: 'structured',
+            sourceFormat: triaged.sourceFormat,
+            filename: originalName,
+            count: triaged.drafts.length,
+            drafts: triaged.drafts,
+            summary: triaged.summary,
+            canonicalText: triaged.canonicalText,
+            rawText: triaged.rawTextPreview,
+            extractedImages: triaged.extractedImages,
+            imageTriage: sanitizeImageTriageForRole(triaged.imageTriage, req.user!.role),
+          });
+          return;
+        }
+      }
+
+      const structuredCandidate =
         lower.endsWith('.xlsx') ||
         lower.endsWith('.xls') ||
         lower.endsWith('.csv') ||
         lower.endsWith('.json') ||
-        lower.endsWith('.docx')
-      ) {
+        lower.endsWith('.docx') ||
+        lower.endsWith('.pdf') ||
+        lower.endsWith('.txt') ||
+        lower.endsWith('.md') ||
+        lower.endsWith('.gift');
+      const strictStructured =
+        lower.endsWith('.xlsx') ||
+        lower.endsWith('.xls') ||
+        lower.endsWith('.csv') ||
+        lower.endsWith('.json');
+
+      let fallbackRawText = '';
+      if (structuredCandidate) {
         const parsed = await parseUploadedFile(req.file.buffer, originalName, defaultChapter);
+        fallbackRawText = parsed.rawTextPreview || '';
         const existingFps = await loadBankStemFingerprints(
           db,
           bankId,
@@ -124,10 +209,17 @@ export function createImportRouter(db: DbClient): Router {
         );
         const validated = validateDraftBatch(parsed.drafts, existingFps);
 
-        if (!lower.endsWith('.docx') || validated.drafts.length > 0) {
+        if (strictStructured || validated.drafts.length > 0) {
+          const displayFormat = lower.endsWith('.pdf')
+            ? 'pdf'
+            : lower.endsWith('.md')
+              ? 'md'
+              : lower.endsWith('.txt')
+                ? 'txt'
+                : parsed.sourceFormat;
           res.json({
             mode: 'structured',
-            sourceFormat: parsed.sourceFormat,
+            sourceFormat: displayFormat,
             filename: originalName,
             count: validated.drafts.length,
             drafts: validated.drafts,
@@ -139,10 +231,11 @@ export function createImportRouter(db: DbClient): Router {
         }
       }
 
-      const rawText = await extractRawTextFromUpload(req.file.buffer, originalName);
+      const rawText =
+        fallbackRawText || (await extractRawTextFromUpload(req.file.buffer, originalName));
       res.json({
         mode: 'text',
-        sourceFormat: 'text',
+        sourceFormat: lower.endsWith('.pdf') ? 'pdf' : lower.endsWith('.md') ? 'md' : 'text',
         filename: originalName,
         rawText,
       });
@@ -176,22 +269,76 @@ export function createImportRouter(db: DbClient): Router {
     }
   });
 
-  router.post('/parse-file', requireAuth, upload.single('file'), async (req, res) => {
+  router.post('/parse-file', requireAuth, importUploadLimiter, upload.single('file'), async (req, res) => {
     try {
       if (!req.file) {
         res.status(400).json({ error: '请先选择需要导入的题库文件' });
         return;
       }
       const originalName = fixMulterFilename(req.file.originalname);
+      const inspection = await inspectUploadedDocument(req.file.buffer, originalName);
+      if (!inspection.safe) {
+        await recordSecurityEvent(db, {
+          eventType: inspection.code || 'malware_file_blocked',
+          severity:
+            inspection.code === 'virus_detected' || inspection.code === 'malware_file_blocked'
+              ? 'high'
+              : 'warn',
+          userId: req.user?.userId,
+          clientIp: req.ip || req.socket.remoteAddress || '',
+          path: req.originalUrl || '/api/import/parse-file',
+          method: req.method,
+          detail: `文件 "${originalName}" (${req.file.buffer.length}B): ${inspection.reason}`,
+        });
+        res.status(400).json({ error: inspection.reason || '上传文件未通过安全检测' });
+        return;
+      }
       const defaultChapter = String(req.body?.defaultChapter ?? '').trim();
       const bankId = String(req.body?.bankId ?? '').trim();
-      const parsed = await parseUploadedFile(req.file.buffer, originalName, defaultChapter);
       const existingFps = await loadBankStemFingerprints(
         db,
         bankId,
         req.user!.userId,
         req.user!.role
       );
+
+      if (
+        originalName.toLowerCase().endsWith('.docx') ||
+        originalName.toLowerCase().endsWith('.pdf') ||
+        isImageFilename(originalName)
+      ) {
+        const triaged = await runWithAiCallContext(
+          {
+            db,
+            userId: req.user?.userId,
+            feature: 'extract',
+            targetType: 'import',
+            targetLabel: originalName,
+          },
+          () =>
+            autoTriageUploadedImport(db, {
+              buffer: req.file!.buffer,
+              filename: originalName,
+              defaultChapter,
+              userId: req.user?.userId,
+              existingFingerprints: existingFps,
+            })
+        );
+        res.json({
+          filename: originalName,
+          sourceFormat: triaged.sourceFormat,
+          count: triaged.drafts.length,
+          drafts: triaged.drafts,
+          summary: triaged.summary,
+          canonicalText: triaged.canonicalText,
+          rawTextPreview: triaged.rawTextPreview,
+          extractedImages: triaged.extractedImages,
+          imageTriage: sanitizeImageTriageForRole(triaged.imageTriage, req.user!.role),
+        });
+        return;
+      }
+
+      const parsed = await parseUploadedFile(req.file.buffer, originalName, defaultChapter);
       const validated = validateDraftBatch(parsed.drafts, existingFps);
 
       res.json({

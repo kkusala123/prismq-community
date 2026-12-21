@@ -7,27 +7,44 @@ import { createRateLimiter } from '../src/server/middleware/security.js';
 import {
   buildDocxFromParagraphs,
   decodeBufferToText,
+  detectOptionScreenshotFromRgba,
+  encodeRgbaToPng,
+  exportQuestionsToWorkbook,
   extractAnswerKeySection,
+  htmlToStructuredTextWithImages,
+  neutralizeOptionScreenshotRgba,
+  parsePdfDocumentBuffer,
   parseSpreadsheetBuffer,
   parseStructuredText,
   parseWordTablesFromHtml,
 } from '../src/server/services/parser.js';
+import { setClamAvScannerForTesting } from '../src/server/services/uploadSecurity.js';
+import { setAdminAiOpsChatRunnerForTesting } from '../src/server/routes/admin.js';
+import { getChinaDateString } from '../src/server/routes/auth.js';
+import { pruneExpiredLogs } from '../src/server/services/logRetention.js';
+import * as XLSX from 'xlsx';
 import {
   CANONICAL_FORMAT_SAMPLE,
   STANDARD_SCHEMA_VERSION,
+  countFillBlankSlots,
   formatDraftsToCanonicalText,
   normalizeCanonicalAnswer,
   validateDraftBatch,
 } from '../src/shared/questionSchema.js';
 import {
   aiExtractQuestionsFromText,
+  aiRepairQuestions,
+  AiTelemetryCollector,
   callDeepSeekChat,
   extractJsonObject,
   normalizeAiDraftItems,
+  normalizeAiExplainOutput,
   normalizeChatUrl,
   parseRatingItemsFromRawText,
+  runWithAiTelemetry,
   setAiAnswerAuditBatchRunnerForTesting,
   setAiRatingBatchRunnerForTesting,
+  setChatCompletionRunnerForTesting,
 } from '../src/server/services/deepseek.js';
 import { getAiJobManager } from '../src/server/services/aiJobs.js';
 import { getBankAuditJobManager } from '../src/server/services/bankAuditJobs.js';
@@ -37,7 +54,35 @@ import {
   isReleaseNewer,
   syncLatestApkFromGitHub,
 } from '../src/server/services/appUpdate.js';
-import { formatCodeSnippet, normalizeCodeInText } from '../src/shared/codeFormatter.js';
+import { publishWebBundleResourcePack } from '../src/server/services/resourcePack.js';
+import { formatCodeSnippet, normalizeCodeInText, parseRichSegments } from '../src/shared/codeFormatter.js';
+import { resolveQuestionSubtype, splitFillAnswerSlots } from '../src/shared/questionSubtypes.js';
+import {
+  compareZoj,
+  detectSubmissionLanguage,
+  extractStarterTemplate,
+  setOjRemoteForTesting,
+} from '../src/server/services/ojJudge.js';
+import { createOjJudgeHttpServer } from '../src/oj-server/server.js';
+import { gradeQuestionDetailed } from '../src/server/services/grader.js';
+import {
+  getNativeCoreStatus,
+  nativeBatchCosineTopK,
+  nativeClusterVectorsGreedy,
+  nativeCosineSimilarityNormalized,
+  nativeDetectOptionScreenshotFromRgba,
+  nativeEncodeRgbaToPng,
+  nativeNeutralizeOptionScreenshotRgba,
+  nativeNormalizeVectorL2,
+} from '../src/server/services/nativeAccel.js';
+import {
+  assessDraftNeedsAiVision,
+  autoTriageUploadedImport,
+  enforceStrictQuestionFormat,
+  sanitizeImageTriageForRole,
+  setAiOptionBatchRunnerForTesting,
+  setAiVisionRunnerForTesting,
+} from '../src/server/services/imageQuestionImport.js';
 import {
   clearWechatCachesForTest,
   generateWechatUrlLink,
@@ -1420,16 +1465,12 @@ HTTP 默认端口是{=80}。`;
       .send({ shareEnabled: true });
     expect(learnerShareFail.status).toBe(403);
 
-    const cloneShared = await request(app)
+    const cloneSharedFail = await request(app)
       .post(`/api/banks/${privBankId}/clone`)
       .set('Authorization', `Bearer ${memberToken}`)
       .send({});
-    expect(cloneShared.status).toBe(201);
-    const clonedDetail = await request(app)
-      .get(`/api/banks/${cloneShared.body.id}`)
-      .set('Authorization', `Bearer ${memberToken}`);
-    expect(clonedDetail.body.bank.visibility).toBe('private');
-    expect(clonedDetail.body.bank.shareEnabled).toBe(false);
+    expect(cloneSharedFail.status).toBe(403);
+    expect(cloneSharedFail.body.error).toContain('只读分享');
 
     // 作者撤销 learner 授权后立即失去访问权
     const revokeRes = await request(app)
@@ -2253,7 +2294,7 @@ HTTP 默认端口是{=80}。`;
         .put('/api/app-update/admin/config')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({
-          githubRepo: 'prismq-community/prismq',
+          githubRepo: 'prismq-community/prismq-test',
           githubToken: 'ghp_test_token_123456',
           enabled: true,
           pollIntervalMinutes: 10,
@@ -2267,7 +2308,7 @@ HTTP 默认端口是{=80}。`;
       const mockFetch: typeof fetch = (async (input, init) => {
         const url = typeof input === 'string' ? input : input.toString();
         const hdrs = (init?.headers || {}) as Record<string, string>;
-        if (url === 'https://api.github.com/repos/prismq-community/prismq/releases/latest') {
+        if (url === 'https://api.github.com/repos/prismq-community/prismq-test/releases/latest') {
           expect(hdrs.Authorization).toBe('Bearer ghp_test_token_123456');
           return new Response(
             JSON.stringify({
@@ -2279,7 +2320,7 @@ HTTP 默认端口是{=80}。`;
                 {
                   id: 99,
                   name: 'prismq-v2.3.0.apk',
-                  url: 'https://api.github.com/repos/prismq-community/prismq/releases/assets/99',
+                  url: 'https://api.github.com/repos/prismq-community/prismq-test/releases/assets/99',
                   size: fakeApkBytes.length,
                 },
               ],
@@ -2287,7 +2328,7 @@ HTTP 默认端口是{=80}。`;
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        if (url === 'https://api.github.com/repos/prismq-community/prismq/releases/assets/99') {
+        if (url === 'https://api.github.com/repos/prismq-community/prismq-test/releases/assets/99') {
           expect(hdrs.Authorization).toBe('Bearer ghp_test_token_123456');
           return new Response(null, {
             status: 302,
@@ -3916,7 +3957,7 @@ HTTP 默认端口是{=80}。`;
         .send({
           provider: 'resend',
           fromName: 'PrismQ Test',
-          fromEmail: 'noreply@prismq.example.com',
+          fromEmail: 'noreply@example.com',
           resendApiKey: 're_secret_test_123456',
         });
       expect(saveRes.status).toBe(200);
@@ -4046,7 +4087,7 @@ HTTP 默认端口是{=80}。`;
         .send({
           provider: 'smtp',
           fromName: 'PrismQ Local Mail',
-          fromEmail: 'noreply@prismq.example.com',
+          fromEmail: 'noreply@example.com',
           smtpHost: 'kaoshibao-mail',
           smtpPort: 587,
           smtpSecure: false,
@@ -5083,5 +5124,3225 @@ HTTP 默认端口是{=80}。`;
       const realCode = extractApkVersionCode(fs.readFileSync(apkPath));
       expect(realCode).toBe(24);
     }
+  });
+
+  it('Android 整包前端离线资源包（Web Bundle）一键打包、版本校验与下载一致', async () => {
+    const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'prismq-webres-cache-'));
+    const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'prismq-webres-dist-'));
+    const prevCacheDir = process.env.APP_UPDATE_CACHE_DIR;
+    process.env.APP_UPDATE_CACHE_DIR = tmpCache;
+
+    try {
+      fs.mkdirSync(path.join(tmpDist, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDist, 'index.html'), '<!doctype html><html><body>PrismQ Hybrid</body></html>');
+      fs.writeFileSync(path.join(tmpDist, 'assets', 'app.js'), 'console.log("hybrid");');
+
+      const pubRes = await publishWebBundleResourcePack(db, {
+        clientDistDir: tmpDist,
+        versionName: '2.6.1',
+        releaseNotes: '测试整包前端离线热更新',
+        minAppVersionCode: 26,
+        silentUpdate: true,
+      });
+
+      expect(pubRes.ok).toBe(true);
+      expect(pubRes.latest.hasWebBundle).toBe(true);
+      expect(pubRes.latest.webFileCount).toBe(2);
+      expect(pubRes.latest.sha256).toMatch(/^[a-f0-9]{64}$/);
+
+      const checkV26 = await request(app).get(
+        `/api/app-update/resource-pack/latest?currentPackVersion=${pubRes.latest.versionCode - 1}&appVersionCode=26`
+      );
+      expect(checkV26.status).toBe(200);
+      expect(checkV26.body.hasUpdate).toBe(true);
+      expect(checkV26.body.latest.hasWebBundle).toBe(true);
+
+      const dlRes = await request(app)
+        .get('/api/app-update/resource-pack/download')
+        .buffer(true)
+        .parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+      expect(dlRes.status).toBe(200);
+      const zipBuf = dlRes.body as Buffer;
+      expect(zipBuf.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+      expect(crypto.createHash('sha256').update(zipBuf).digest('hex')).toBe(pubRes.latest.sha256);
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.APP_UPDATE_CACHE_DIR;
+      else process.env.APP_UPDATE_CACHE_DIR = prevCacheDir;
+      fs.rmSync(tmpCache, { recursive: true, force: true });
+      fs.rmSync(tmpDist, { recursive: true, force: true });
+    }
+  });
+
+  it('默认刷题自动按题型分类排序（单选→多选→判断→填空→简答），乱序时保持同题型分组内洗牌，传 groupByType=false 恢复原录入顺序', async () => {
+    const typeBankRes = await request(app)
+      .post('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ title: '默认题型分组测试库', category: '综合', visibility: 'private' });
+    expect(typeBankRes.status).toBe(201);
+    const typeBankId = typeBankRes.body.id as string;
+
+    // 刻意按交错顺序插入不同题型
+    const batchRes = await request(app)
+      .post(`/api/banks/${typeBankId}/questions/batch`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        questions: [
+          {
+            type: 'multiple',
+            stem: '交错多选题1',
+            options: [{ key: 'A', content: 'A' }, { key: 'B', content: 'B' }],
+            answer: 'AB',
+          },
+          {
+            type: 'boolean',
+            stem: '交错判断题1',
+            options: [{ key: 'A', content: '对' }, { key: 'B', content: '错' }],
+            answer: 'A',
+          },
+          {
+            type: 'single',
+            stem: '交错单选题1',
+            options: [{ key: 'A', content: 'A' }, { key: 'B', content: 'B' }],
+            answer: 'A',
+          },
+          {
+            type: 'short',
+            stem: '交错简答题1',
+            options: [],
+            answer: '简答参考',
+          },
+          {
+            type: 'fill',
+            stem: '交错填空题1',
+            options: [],
+            answer: '填空参考',
+          },
+          {
+            type: 'single',
+            stem: '交错单选题2',
+            options: [{ key: 'A', content: 'A' }, { key: 'B', content: 'B' }],
+            answer: 'B',
+          },
+        ],
+      });
+    expect(batchRes.status).toBe(201);
+
+    // 1. 默认 GET /api/practice/session 按 single -> multiple -> boolean -> fill -> short 归类
+    const defaultSession = await request(app)
+      .get(`/api/practice/session?bankId=${typeBankId}&mode=sequential`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(defaultSession.status).toBe(200);
+    expect(defaultSession.body.groupByType).toBe(true);
+    expect(defaultSession.body.questions.map((q: { type: string }) => q.type)).toEqual([
+      'single',
+      'single',
+      'multiple',
+      'boolean',
+      'fill',
+      'short',
+    ]);
+
+    // 2. 开启随机乱序时默认仍在各题型分组内部洗牌，不跨题型混串
+    const shuffledSession = await request(app)
+      .get(`/api/practice/session?bankId=${typeBankId}&mode=random`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(shuffledSession.status).toBe(200);
+    expect(shuffledSession.body.questions.map((q: { type: string }) => q.type)).toEqual([
+      'single',
+      'single',
+      'multiple',
+      'boolean',
+      'fill',
+      'short',
+    ]);
+
+    // 3. 显式传入 groupByType=false 时恢复原题库录入顺序
+    const rawOrderSession = await request(app)
+      .get(`/api/practice/session?bankId=${typeBankId}&mode=sequential&groupByType=false`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(rawOrderSession.status).toBe(200);
+    expect(rawOrderSession.body.groupByType).toBe(false);
+    expect(rawOrderSession.body.questions.map((q: { type: string }) => q.type)).toEqual([
+      'multiple',
+      'boolean',
+      'single',
+      'short',
+      'fill',
+      'single',
+    ]);
+  });
+
+  it('管理员精细化监控 AI 任务：捕获真实 Token 与速度遥测、逐题更改 Diff、分类筛选、强制终止与权限校验', async () => {
+    const collector = new AiTelemetryCollector({ currentPhase: 'extracting' });
+    collector.setConfigMeta({
+      model: 'deepseek-chat',
+      source: 'system',
+      baseUrl: 'https://api.deepseek.com/v1',
+    });
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: { content: '这是一段包含完整 JSON 结构的模拟响应文本' },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: {
+              prompt_tokens: 180,
+              completion_tokens: 90,
+              total_tokens: 270,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      await runWithAiTelemetry(collector, () =>
+        callDeepSeekChat(
+          { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-test-telemetry', model: 'deepseek-chat' },
+          [{ role: 'user', content: '测试题目提取' }]
+        )
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const snap = collector.snapshot();
+    expect(snap.promptTokens).toBe(180);
+    expect(snap.completionTokens).toBe(90);
+    expect(snap.totalTokens).toBe(270);
+    expect(snap.estimated).toBe(false);
+    expect(snap.callCount).toBe(1);
+    expect(snap.currentTokensPerSec).toBeGreaterThan(0);
+    expect(snap.avgTokensPerSec).toBeGreaterThan(0);
+    expect(snap.events).toHaveLength(1);
+    expect(snap.events[0].tokensPerSec).toBeGreaterThan(0);
+
+    // 创建一个题库并运行一次带 telemetry 的校题任务 + 一个可取消的导题任务
+    const auditBankRes = await request(app)
+      .post('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ title: 'AI 精细监控校题测试库', category: '计算机', visibility: 'private' });
+    expect(auditBankRes.status).toBe(201);
+    const auditBankId = auditBankRes.body.id as string;
+
+    const addQRes = await request(app)
+      .post(`/api/banks/${auditBankId}/questions`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        type: 'single',
+        stem: 'HTTP 默认端口是？',
+        options: [
+          { key: 'A', content: '80' },
+          { key: 'B', content: '443' },
+        ],
+        answer: 'B',
+        explanation: '旧错误解析',
+      });
+    expect(addQRes.status).toBe(201);
+    const qId = addQRes.body.id as string;
+
+    const auditManager = getBankAuditJobManager(db);
+    auditManager.setAuditorForTesting(async (config, items) => {
+      // 在测试替身内部通过一次 fetch 验证 AsyncLocalStorage 遥测透传
+      const orig = globalThis.fetch;
+      globalThis.fetch = vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180 },
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+      try {
+        await callDeepSeekChat(config, [{ role: 'user', content: 'audit' }]);
+      } finally {
+        globalThis.fetch = orig;
+      }
+      return items.map((it) => ({
+        id: it.id,
+        verdict: 'incorrect' as const,
+        currentAnswer: it.answer,
+        suggestedAnswer: 'A',
+        confidence: 96,
+        reason: 'HTTP 明文默认端口为 80',
+        suggestedExplanation: 'HTTP 默认端口为 80，HTTPS 为 443。',
+      }));
+    });
+
+    await request(app)
+      .put('/api/settings/ai')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-admin-monitor-test',
+        model: 'deepseek-chat',
+      });
+
+    const createAuditJobRes = await request(app)
+      .post(`/api/banks/${auditBankId}/ai-audit-jobs`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ autoApplyHighConfidence: true });
+    expect(createAuditJobRes.status).toBe(202);
+    const auditJobId = createAuditJobRes.body.job.id as string;
+    await auditManager.waitForIdle();
+    auditManager.setAuditorForTesting(null);
+
+    // 1. 管理员列表聚合接口同时返回校题任务、汇总指标、Token 与速度
+    const listRes = await request(app)
+      .get('/api/admin/ai-jobs?category=audit')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.summary).toBeTruthy();
+    expect(listRes.body.summary.totalTokens).toBeGreaterThanOrEqual(180);
+    const matchedAudit = (listRes.body.jobs as Array<Record<string, unknown>>).find(
+      (j) => j.id === auditJobId
+    ) as {
+      category: string;
+      appliedCount: number;
+      telemetry: { totalTokens: number; currentTokensPerSec: number; events: unknown[] };
+    };
+    expect(matchedAudit).toBeTruthy();
+    expect(matchedAudit.category).toBe('audit');
+    expect(matchedAudit.appliedCount).toBe(1);
+    expect(matchedAudit.telemetry.totalTokens).toBe(180);
+    expect(matchedAudit.telemetry.currentTokensPerSec).toBeGreaterThan(0);
+
+    // 2. 管理员精细详情接口应展示已做出的更改 Diff（原答案 B -> 新答案 A）与调用时间线
+    const detailRes = await request(app)
+      .get(`/api/admin/ai-jobs/audit/${auditJobId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.job.auditItems).toHaveLength(1);
+    expect(detailRes.body.job.auditItems[0].applied).toBe(true);
+    expect(detailRes.body.job.auditItems[0].originalAnswer).toBe('B');
+    expect(detailRes.body.job.auditItems[0].suggestedAnswer).toBe('A');
+    expect(detailRes.body.job.telemetry.events).toHaveLength(1);
+    expect(qId).toBeTruthy();
+
+    // 3. 验证管理员可直接终止运行中的导题任务
+    const aiManager = getAiJobManager(db);
+    let releaseSlowExtract!: () => void;
+    const slowPromise = new Promise<void>((r) => {
+      releaseSlowExtract = r;
+    });
+    aiManager.setExtractorForTesting(async (_cfg, _text, opts) => {
+      await Promise.race([
+        slowPromise,
+        new Promise<void>((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+      ]);
+      return {
+        drafts: [],
+        summary: { total: 0, validCount: 0, errorCount: 0, warningCount: 0, duplicateCount: 0 },
+        canonicalText: '',
+        chunksProcessed: 0,
+        detectedAnswerKey: false,
+      };
+    });
+
+    const slowJobRes = await request(app)
+      .post('/api/ai/jobs')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ rawText: '1. 待终止的慢任务\nA. 1\nB. 2\n答案：A', options: {} });
+    expect(slowJobRes.status).toBe(202);
+    const slowJobId = slowJobRes.body.job.id as string;
+
+    const cancelRes = await request(app)
+      .post(`/api/admin/ai-jobs/extract/${slowJobId}/cancel`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.status).toBe('cancelled');
+    releaseSlowExtract();
+    await aiManager.waitForIdle();
+    aiManager.setExtractorForTesting(null);
+
+    // 4. 非管理员访问精细监控与终止接口应严格返回 403
+    const forbiddenDetailRes = await request(app)
+      .get(`/api/admin/ai-jobs/audit/${auditJobId}`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(forbiddenDetailRes.status).toBe(403);
+    const forbiddenCancelRes = await request(app)
+      .post(`/api/admin/ai-jobs/audit/${auditJobId}/cancel`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(forbiddenCancelRes.status).toBe(403);
+
+    // 5. 清理已结束的任务记录
+    const delAuditRes = await request(app)
+      .delete(`/api/admin/ai-jobs/audit/${auditJobId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(delAuditRes.status).toBe(200);
+  });
+
+  it('AI 一键补全解析答案流式过程（/api/ai/repair-stream）与全站 AI API 调用日志/Token 监控正常', async () => {
+    // 配置系统全局 AI Key 供普通用户调用测试
+    await request(app)
+      .put('/api/settings/system-ai')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-system-call-log-test',
+        model: 'deepseek-chat',
+      });
+
+    const originalFetch = globalThis.fetch;
+    try {
+      // 1. 普通用户调用 AI 一键解析（/api/ai/explain）
+      globalThis.fetch = vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    keyPoint: 'TCP 三次握手',
+                    analysis: 'SYN -> SYN+ACK -> ACK 完成双向序列号确认。',
+                    mnemonic: '一问一答再确认',
+                  }),
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 150, completion_tokens: 80, total_tokens: 230 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const explainRes = await request(app)
+        .post('/api/ai/explain')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .send({
+          type: 'single',
+          stem: 'TCP 建立连接需要几次握手？',
+          options: [
+            { key: 'A', content: '2次' },
+            { key: 'B', content: '3次' },
+          ],
+          answer: 'B',
+          userAnswer: 'A',
+        });
+      expect(explainRes.status).toBe(200);
+      expect(explainRes.body.totalTokens).toBe(230);
+      expect(explainRes.body.latencyMs).toBeGreaterThan(0);
+
+      // 2. 流式一键补全解析与答案（POST /api/ai/repair-stream）
+      globalThis.fetch = vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    repaired: [
+                      {
+                        index: 0,
+                        type: 'single',
+                        stem: 'HTTP 默认端口是？',
+                        options: [
+                          { key: 'A', content: '80' },
+                          { key: 'B', content: '443' },
+                        ],
+                        answer: 'A',
+                        explanation: 'HTTP 默认端口为 80，HTTPS 为 443。',
+                        aiInferredAnswer: true,
+                      },
+                    ],
+                  }),
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 210, completion_tokens: 110, total_tokens: 320 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const repairStreamRes = await request(app)
+        .post('/api/ai/repair-stream')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          fillMissingExplanation: true,
+          drafts: [
+            {
+              tempId: 'draft-repair-1',
+              type: 'single',
+              stem: 'HTTP 默认端口是？',
+              options: [
+                { key: 'A', content: '80' },
+                { key: 'B', content: '443' },
+              ],
+              answer: '',
+              explanation: '',
+              chapterTitle: '网络基础',
+              difficulty: 2,
+              tags: [],
+              errors: ['缺少标准答案'],
+              warnings: ['建议补充解析'],
+            },
+          ],
+        });
+      expect(repairStreamRes.status).toBe(200);
+      expect(repairStreamRes.text).toContain('event: progress');
+      expect(repairStreamRes.text).toContain('event: done');
+      expect(repairStreamRes.text).toContain('HTTP 默认端口为 80');
+      expect(repairStreamRes.text).toContain('"repairedCount":1');
+      expect(repairStreamRes.text).toContain('"answerFilled":true');
+      expect(repairStreamRes.text).toContain('"explanationFilled":true');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // 3. 普通用户无权访问全站 AI API 调用日志（403）
+    const forbiddenLogsRes = await request(app)
+      .get('/api/admin/ai-call-logs')
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(forbiddenLogsRes.status).toBe(403);
+
+    // 4. 管理员可查看到所有 AI API 调用记录（含 AI 一键解析与 Token/速度明细）
+    const allLogsRes = await request(app)
+      .get('/api/admin/ai-call-logs?days=30')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(allLogsRes.status).toBe(200);
+    expect(allLogsRes.body.summary.totalCalls).toBeGreaterThanOrEqual(2);
+    expect(allLogsRes.body.summary.totalTokens).toBeGreaterThanOrEqual(550);
+    expect(allLogsRes.body.summary.byFeature.length).toBeGreaterThanOrEqual(2);
+    expect(allLogsRes.body.summary.byUser.length).toBeGreaterThanOrEqual(1);
+
+    const explainOnlyRes = await request(app)
+      .get('/api/admin/ai-call-logs?feature=explain')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(explainOnlyRes.status).toBe(200);
+    expect(explainOnlyRes.body.logs.length).toBeGreaterThanOrEqual(1);
+    const explainLog = explainOnlyRes.body.logs[0] as {
+      feature: string;
+      totalTokens: number;
+      promptTokens: number;
+      completionTokens: number;
+      targetLabel: string;
+      tokensPerSec: number;
+    };
+    expect(explainLog.feature).toBe('explain');
+    expect(explainLog.totalTokens).toBe(230);
+    expect(explainLog.promptTokens).toBe(150);
+    expect(explainLog.completionTokens).toBe(80);
+    expect(explainLog.targetLabel).toContain('TCP');
+    expect(explainLog.tokensPerSec).toBeGreaterThan(0);
+  });
+
+  it('全站安全防护、上传查毒/宏/Zip炸弹拦截、Excel 公式防注入及管理员安全监控应正常工作且不影响正常业务', async () => {
+    const buildFakeZipWithEntry = (entryName: string, uncompressedSize = 1024): Buffer => {
+      const nameBuf = Buffer.from(entryName, 'utf8');
+      const localHeader = Buffer.alloc(30 + nameBuf.length);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(localHeader, 30);
+
+      const cdHeader = Buffer.alloc(46 + nameBuf.length);
+      cdHeader.writeUInt32LE(0x02014b50, 0);
+      cdHeader.writeUInt32LE(uncompressedSize >>> 0, 24);
+      cdHeader.writeUInt16LE(nameBuf.length, 28);
+      nameBuf.copy(cdHeader, 46);
+
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(cdHeader.length, 12);
+      eocd.writeUInt32LE(localHeader.length, 16);
+
+      return Buffer.concat([localHeader, cdHeader, eocd]);
+    };
+
+    try {
+      // 1. 启用宏的扩展名 (.docm) 应直接拦截
+      const docmRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', Buffer.from('fake docm content'), 'evil.docm');
+      expect(docmRes.status).toBe(400);
+      expect(docmRes.body.error).toContain('宏');
+
+      // 2. .docx 内部隐藏 vbaProject.bin 宏工程应被识别并拦截
+      const hiddenMacroDocx = buildFakeZipWithEntry('word/vbaProject.bin', 2048);
+      const hiddenMacroRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', hiddenMacroDocx, 'disguised-macro.docx');
+      expect(hiddenMacroRes.status).toBe(400);
+      expect(hiddenMacroRes.body.error).toContain('宏');
+
+      // 3. 伪装为 .docx 的 PE 可执行文件 (MZ) 应被拦截
+      const mzFakeRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', Buffer.from('MZfake-pe-executable-binary'), 'payload.docx');
+      expect(mzFakeRes.status).toBe(400);
+
+      // 4. Zip 炸弹（异常解压体积 > 150MB）应被拦截
+      const zipBombBuf = buildFakeZipWithEntry('word/document.xml', 180 * 1024 * 1024);
+      const zipBombRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', zipBombBuf, 'bomb.docx');
+      expect(zipBombRes.status).toBe(400);
+      expect(zipBombRes.body.error).toContain('膨胀');
+
+      // 5. ClamAV 检出病毒时应拦截
+      setClamAvScannerForTesting(async () => ({
+        status: 'infected',
+        virusName: 'Win.Test.EICAR_HDB-1',
+      }));
+      const cleanDocx = buildDocxFromParagraphs([
+        { text: '【单选题】1. HTTP 默认端口号是多少？' },
+        { text: 'A. 21' },
+        { text: 'B. 80' },
+        { text: '答案：B' },
+      ]);
+      const virusRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', cleanDocx, 'infected.docx');
+      expect(virusRes.status).toBe(400);
+      expect(virusRes.body.error).toContain('Win.Test.EICAR_HDB-1');
+
+      // 6. ClamAV 离线/不可用时，安全文档应优雅降级放行，不影响正常业务
+      setClamAvScannerForTesting(async () => ({ status: 'unavailable' }));
+      const failOpenRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', cleanDocx, 'normal-questions.docx');
+      expect(failOpenRes.status).toBe(200);
+      expect(failOpenRes.body.count).toBe(1);
+      expect(failOpenRes.body.summary?.validCount).toBe(1);
+
+      // 7. 教务系统常见 HTML 导出伪 .xls 应正常放行，不影响旧格式导入
+      const htmlXls = Buffer.from(
+        '<html><body><table><tr><th>题干</th><th>选项A</th><th>选项B</th><th>答案</th></tr><tr><td>1+1=?</td><td>1</td><td>2</td><td>B</td></tr></table></body></html>',
+        'utf8'
+      );
+      const htmlXlsRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', htmlXls, 'school-export.xls');
+      expect(htmlXlsRes.status).toBe(200);
+    } finally {
+      setClamAvScannerForTesting(null);
+    }
+
+    // 8. Excel 导出防公式注入转义且保留纯负数
+    const wbBuf = exportQuestionsToWorkbook([
+      {
+        chapterTitle: '安全测试',
+        type: 'single',
+        stem: "=CMD|'/C calc'!A0",
+        options: [
+          { key: 'A', content: '-42.5' },
+          { key: 'B', content: '+SUM(A1:A2)' },
+        ],
+        answer: 'A',
+        explanation: '@RISK_FORMULA',
+        difficulty: 2,
+        tags: ['安全'],
+      },
+    ]);
+    const parsedWb = XLSX.read(wbBuf, { type: 'buffer' });
+    const firstSheet = parsedWb.Sheets[parsedWb.SheetNames[0]];
+    const exportedRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(firstSheet);
+    expect(String(exportedRows[0]['题干'])).toBe("'=CMD|'/C calc'!A0");
+    expect(String(exportedRows[0]['选项A'])).toBe('-42.5');
+    expect(String(exportedRows[0]['选项B'])).toBe("'+SUM(A1:A2)");
+    expect(String(exportedRows[0]['解析'])).toBe("'@RISK_FORMULA");
+
+    // 9. 全站 CSP 安全响应头 + 敏感路径扫描器拦截
+    const envProbe = await request(app).get('/.env');
+    expect(envProbe.status).toBe(404);
+    expect(String(envProbe.headers['content-security-policy'] || '')).toContain("default-src 'self'");
+
+    const wpProbe = await request(app).get('/wp-login.php');
+    expect(wpProbe.status).toBe(404);
+
+    // 10. 管理员安全监控接口权限校验与数据返回
+    const memberSecRes = await request(app)
+      .get('/api/admin/security-events')
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(memberSecRes.status).toBe(403);
+
+    const adminSecRes = await request(app)
+      .get('/api/admin/security-events?limit=50')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(adminSecRes.status).toBe(200);
+    expect(adminSecRes.body.clamav).toBeTruthy();
+    expect(adminSecRes.body.summary.totalCount).toBeGreaterThanOrEqual(5);
+    const types = (adminSecRes.body.events as Array<{ eventType: string }>).map((e) => e.eventType);
+    expect(types).toContain('macro_blocked');
+    expect(types).toContain('zip_bomb_blocked');
+    expect(types).toContain('virus_detected');
+    expect(types).toContain('scanner_probe');
+  });
+
+  it('按 userId 查询时长明细应严格隔离个人数据、用户列表返回注册时间、AI 运维走系统公共 API 且权限隔离', async () => {
+    const usersRes = await request(app)
+      .get('/api/admin/users')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(usersRes.status).toBe(200);
+    const list = usersRes.body.users as Array<{
+      id: string;
+      username: string;
+      createdAt: string;
+    }>;
+    expect(list.length).toBeGreaterThanOrEqual(2);
+    for (const u of list) {
+      expect(Date.parse(u.createdAt)).not.toBeNaN();
+    }
+
+    const adminUser = list.find((u) => u.username === 'boss')!;
+    const memberUser = list.find((u) => u.username !== 'boss')!;
+    expect(adminUser).toBeTruthy();
+    expect(memberUser).toBeTruthy();
+
+    // 插入差异化的今日使用时长记录，验证按 userId 查询时不会返回全站均值或所有人一致的汇总
+    const todayStr = getChinaDateString();
+
+    await db.query(
+      `INSERT INTO user_usage_daily (user_id, usage_date, active_seconds, practice_seconds, exam_seconds, heartbeat_count, last_path)
+       VALUES ($1, $2, 1200, 900, 300, 40, '/practice'),
+              ($3, $2, 300, 120, 180, 10, '/exams')
+       ON CONFLICT (user_id, usage_date) DO UPDATE SET
+         active_seconds = EXCLUDED.active_seconds,
+         practice_seconds = EXCLUDED.practice_seconds,
+         exam_seconds = EXCLUDED.exam_seconds`,
+      [adminUser.id, todayStr, memberUser.id]
+    );
+
+    const adminUsageRes = await request(app)
+      .get(`/api/admin/usage?days=30&userId=${adminUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(adminUsageRes.status).toBe(200);
+    expect(adminUsageRes.body.userRanking.length).toBe(1);
+    expect(adminUsageRes.body.userRanking[0].userId).toBe(adminUser.id);
+    expect(adminUsageRes.body.summary.totalSeconds).toBe(1200);
+    expect(adminUsageRes.body.summary.practiceSeconds).toBe(900);
+    expect(adminUsageRes.body.summary.examSeconds).toBe(300);
+
+    const memberUsageRes = await request(app)
+      .get(`/api/admin/usage?days=30&userId=${memberUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(memberUsageRes.status).toBe(200);
+    expect(memberUsageRes.body.userRanking.length).toBe(1);
+    expect(memberUsageRes.body.userRanking[0].userId).toBe(memberUser.id);
+    expect(memberUsageRes.body.summary.totalSeconds).toBe(300);
+    expect(memberUsageRes.body.summary.practiceSeconds).toBe(120);
+    expect(memberUsageRes.body.summary.examSeconds).toBe(180);
+
+    // 成员不可访问 AI 运维接口
+    const memberOpsSnap = await request(app)
+      .get('/api/admin/ai-ops/snapshot')
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(memberOpsSnap.status).toBe(403);
+
+    const memberOpsRun = await request(app)
+      .post('/api/admin/ai-ops')
+      .set('Authorization', `Bearer ${memberToken}`)
+      .send({ mode: 'inspect' });
+    expect(memberOpsRun.status).toBe(403);
+
+    const prevAiCfgRes = await db.query<{ value: unknown }>(
+      `SELECT value FROM system_settings WHERE key = 'ai_config'`
+    );
+    const prevAiCfg = prevAiCfgRes.rows[0]?.value ?? null;
+
+    try {
+      // 未配置系统公共 API 时，POST /api/admin/ai-ops 返回 400
+      await db.query(`DELETE FROM system_settings WHERE key = 'ai_config'`);
+
+      const unconfiguredRes = await request(app)
+        .post('/api/admin/ai-ops')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ mode: 'inspect' });
+      expect(unconfiguredRes.status).toBe(400);
+      expect(unconfiguredRes.body.error).toContain('系统公共 AI API');
+
+      // 配置系统公共 AI API 并注入运维 runner 校验真实调用链路
+      await request(app)
+        .put('/api/auth/admin/ai-config')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          baseUrl: 'https://api.deepseek.com/v1',
+          model: 'deepseek-chat',
+          apiKey: 'sk-sys-ops-secret',
+        });
+
+      let capturedSource: string | undefined;
+      let capturedContextJson = '';
+      setAdminAiOpsChatRunnerForTesting(async (cfg, messages) => {
+        capturedSource = cfg.source;
+        capturedContextJson = messages[1]?.content || '';
+        return {
+          content: '巡检完成：系统健康，所有用户与安全事件均已分析。',
+          latencyMs: 120,
+          finishReason: 'stop',
+        };
+      });
+
+      const snapRes = await request(app)
+        .get('/api/admin/ai-ops/snapshot')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(snapRes.status).toBe(200);
+      expect(snapRes.body.snapshot.systemAiConfigured).toBe(true);
+      expect(snapRes.body.snapshot.totalUsers).toBeGreaterThanOrEqual(2);
+
+      const inspectRes = await request(app)
+        .post('/api/admin/ai-ops')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ mode: 'inspect' });
+      expect(inspectRes.status).toBe(200);
+      expect(capturedSource).toBe('system');
+      expect(capturedContextJson).toContain('"usersRecent50"');
+      expect(inspectRes.body.answer).toContain('巡检完成');
+      expect(inspectRes.body.model).toBe('deepseek-chat');
+    } finally {
+      setAdminAiOpsChatRunnerForTesting(null);
+      if (prevAiCfg !== null) {
+        await db.query(
+          `INSERT INTO system_settings (key, value, updated_at)
+           VALUES ('ai_config', $1::jsonb, NOW())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+          [JSON.stringify(prevAiCfg)]
+        );
+      } else {
+        await db.query(`DELETE FROM system_settings WHERE key = 'ai_config'`);
+      }
+    }
+  });
+
+  it('AI 一键解析输出归一化应自动还原转义换行、合并多余空行并清理冗余前缀', () => {
+    const out = normalizeAiExplainOutput(
+      {
+        keyPoint: '**核心考点：HTTP 状态码语义**',
+        analysis:
+          '### 正确答案解析\\n选 B。\\n\\n\\n\\n### 干扰项逐一排错\\n- **A 选项**：错误\\r\\n- **C 选项**：超时',
+        mnemonic: '记忆口诀：2成功3跳转4客错5服挂',
+      },
+      'fallback'
+    );
+
+    expect(out.keyPoint).toBe('HTTP 状态码语义');
+    expect(out.mnemonic).toBe('2成功3跳转4客错5服挂');
+    expect(out.analysis).toContain('### 正确答案解析\n选 B。');
+    expect(out.analysis).not.toContain('\\n');
+    expect(out.analysis).not.toContain('\n\n\n');
+    expect(out.analysis).toContain('- **A 选项**：错误\n- **C 选项**：超时');
+  });
+
+  it('题库 Word/Excel 比对与覆盖补导、试卷生成日志实时答案一致性复查、以及 3 天过期日志自动清理（保留系统审计）均正常工作', async () => {
+    // 1. 创建待比对题库并导入 2 道初始题
+    const createBankRes = await request(app)
+      .post('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        title: '比对与组卷日志测试题库',
+        description: '测试文件比对与组卷一致性',
+        category: '测试',
+        visibility: 'private',
+      });
+    expect(createBankRes.status).toBe(201);
+    const bankId = (createBankRes.body.id ?? createBankRes.body.bank?.id) as string;
+    expect(bankId).toBeTruthy();
+
+    const batchRes = await request(app)
+      .post(`/api/banks/${bankId}/questions/batch`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        questions: [
+          {
+            type: 'single',
+            stem: 'HTTP 协议默认端口是多少？',
+            options: [
+              { key: 'A', content: '21' },
+              { key: 'B', content: '80' },
+              { key: 'C', content: '443' },
+            ],
+            answer: 'A', // 故意先录错为 A，等待文件比对纠偏为 B
+            explanation: '初始解析',
+            difficulty: 2,
+          },
+          {
+            type: 'single',
+            stem: 'HTTPS 协议默认端口是多少？',
+            options: [
+              { key: 'A', content: '80' },
+              { key: 'B', content: '443' },
+            ],
+            answer: 'B',
+            explanation: '443端口',
+            difficulty: 2,
+          },
+          {
+            type: 'boolean',
+            stem: 'TCP 是无连接协议。',
+            options: [
+              { key: 'A', content: '正确' },
+              { key: 'B', content: '错误' },
+            ],
+            answer: 'B',
+            difficulty: 1,
+          },
+        ],
+      });
+    expect(batchRes.status).toBe(201);
+
+    // 2. 构造比对用 Word (.docx)：第1题正确答案为 B（差异），第2题相同，第4题为新增缺失题
+    const compareDocx = buildDocxFromParagraphs([
+      { text: '【单选题】1. HTTP 协议默认端口是多少？' },
+      { text: 'A. 21' },
+      { text: 'B. 80' },
+      { text: 'C. 443' },
+      { text: '答案：B' },
+      { text: '解析：HTTP 默认端口为 80' },
+      { text: '【单选题】2. HTTPS 协议默认端口是多少？' },
+      { text: 'A. 80' },
+      { text: 'B. 443' },
+      { text: '答案：B' },
+      { text: '【单选题】3. SSH 协议默认端口是多少？' },
+      { text: 'A. 22' },
+      { text: 'B. 23' },
+      { text: '答案：A' },
+    ]);
+
+    const cmpRes = await request(app)
+      .post(`/api/banks/${bankId}/compare-file`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .attach('file', compareDocx, 'compare-bank.docx');
+    expect(cmpRes.status).toBe(200);
+    expect(cmpRes.body.sameCount).toBe(1);
+    expect(cmpRes.body.answerDiffs.length).toBe(1);
+    expect(cmpRes.body.answerDiffs[0].bankAnswer).toBe('A');
+    expect(cmpRes.body.answerDiffs[0].fileAnswer).toBe('B');
+    expect(cmpRes.body.onlyInFile.length).toBe(1);
+    expect(cmpRes.body.onlyInFile[0].stem).toContain('SSH');
+    expect(cmpRes.body.onlyInBank.length).toBe(1);
+    expect(cmpRes.body.onlyInBank[0].stem).toContain('TCP');
+
+    // 3. 一键应用覆盖差异答案 + 补导缺失题
+    const diffQid = cmpRes.body.answerDiffs[0].questionId as string;
+    const applyRes = await request(app)
+      .post(`/api/banks/${bankId}/compare-apply`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        overwriteAnswers: [
+          {
+            questionId: diffQid,
+            answer: 'B',
+            explanation: 'HTTP 默认端口为 80',
+          },
+        ],
+        importDrafts: cmpRes.body.onlyInFile,
+      });
+    expect(applyRes.status).toBe(200);
+    expect(applyRes.body.updatedCount).toBe(1);
+    expect(applyRes.body.importedCount).toBe(1);
+
+    // 4. 组卷生成考试 -> 写入 exam_generation_logs，随后修改原题答案并核查答案一致性提示
+    const examRes = await request(app)
+      .post('/api/exams')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        bankId,
+        title: '日志复查测试考卷',
+        examType: 'published',
+        totalQuestions: 4,
+        durationMinutes: 20,
+        shuffleOptions: true,
+      });
+    expect(examRes.status).toBe(201);
+
+    // 将 diffQid 题库实时答案修改回 C，模拟“组卷后题库被修改导致考卷答案与刷题不一致”
+    await db.query(`UPDATE questions SET answer = 'C' WHERE id = $1`, [diffQid]);
+
+    const genLogsRes = await request(app)
+      .get('/api/admin/exam-generation-logs?limit=20')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(genLogsRes.status).toBe(200);
+    expect(genLogsRes.body.retentionDays).toBe(3);
+    const targetLog = (
+      genLogsRes.body.logs as Array<{
+        examTitle: string;
+        mismatchCount: number;
+        shuffleOptions: boolean;
+        questions: Array<{ questionId: string; answer: string; liveAnswer: string | null; answerMismatch: boolean }>;
+      }>
+    ).find((l) => l.examTitle === '日志复查测试考卷');
+    expect(targetLog).toBeTruthy();
+    expect(targetLog!.shuffleOptions).toBe(true);
+    expect(targetLog!.mismatchCount).toBe(1);
+    const mismatchedQ = targetLog!.questions.find((q) => q.questionId === diffQid);
+    expect(mismatchedQ?.answer).toBe('B');
+    expect(mismatchedQ?.liveAnswer).toBe('C');
+    expect(mismatchedQ?.answerMismatch).toBe(true);
+
+    // 5. 测试 3 天日志保留策略：超过 3 天的运行日志被清除，系统审计日志 (admin_audit_logs) 严格保留
+    const fiveDaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+    await db.query(
+      `INSERT INTO security_events (event_type, severity, client_ip, path, method, detail, created_at)
+       VALUES ('scanner_probe', 'warn', '10.0.0.99', '/.env.old', 'GET', 'old probe log', $1)`,
+      [fiveDaysAgo]
+    );
+    await db.query(
+      `INSERT INTO exam_generation_logs (exam_title, exam_type, question_count, created_at)
+       VALUES ('五天前旧组卷日志', 'mock', 1, $1)`,
+      [fiveDaysAgo]
+    );
+    await db.query(
+      `INSERT INTO admin_audit_logs (actor_name, action, target_type, target_id, target_label, created_at)
+       VALUES ('boss', 'test_audit_keep', 'system', 'keep', '五天前系统审计应保留', $1)`,
+      [fiveDaysAgo]
+    );
+
+    const pruneSummary = await pruneExpiredLogs(db, 3);
+    expect(pruneSummary.deleted.securityEvents).toBeGreaterThanOrEqual(1);
+    expect(pruneSummary.deleted.examGenerationLogs).toBeGreaterThanOrEqual(1);
+
+    const oldGenCheck = await db.query<{ id: string }>(
+      `SELECT id FROM exam_generation_logs WHERE exam_title = '五天前旧组卷日志'`
+    );
+    expect(oldGenCheck.rows.length).toBe(0);
+
+    const oldAuditCheck = await db.query<{ id: string }>(
+      `SELECT id FROM admin_audit_logs WHERE target_label = '五天前系统审计应保留'`
+    );
+    expect(oldAuditCheck.rows.length).toBe(1);
+
+    // 手动触发接口 /api/admin/logs/prune 正常返回
+    const pruneApiRes = await request(app)
+      .post('/api/admin/logs/prune')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(pruneApiRes.status).toBe(200);
+    expect(pruneApiRes.body.retentionDays).toBe(3);
+
+    // 6. 考试考情统计返回知识点掌握度 (knowledgeMastery) 与题型掌握度 (typeMastery)
+    const examIdCreated = examRes.body.exam?.id ?? examRes.body.id;
+    const shareCodeCreated = examRes.body.exam?.shareCode ?? examRes.body.shareCode;
+    const joinCreated = await request(app)
+      .get(`/api/exams/join/${shareCodeCreated}`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(joinCreated.status).toBe(200);
+    const submitWrongRes = await request(app)
+      .post(`/api/exams/join/${shareCodeCreated}/submit`)
+      .set('Authorization', `Bearer ${memberToken}`)
+      .send({
+        participantName: '错题分析考生',
+        answers: {},
+        durationSeconds: 30,
+      });
+    expect(submitWrongRes.status).toBe(201);
+
+    const analyticsRes = await request(app)
+      .get(`/api/exams/${examIdCreated}/analytics`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(analyticsRes.status).toBe(200);
+    expect(Array.isArray(analyticsRes.body.knowledgeMastery)).toBe(true);
+    expect(analyticsRes.body.knowledgeMastery.length).toBeGreaterThanOrEqual(1);
+    expect(analyticsRes.body.knowledgeMastery[0].isWeak).toBe(true);
+    expect(Array.isArray(analyticsRes.body.typeMastery)).toBe(true);
+    expect(analyticsRes.body.typeMastery.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('260 题库八大题型解析、考试按空/多行判分、HUSTOJ/Pintia OJ 与题目图片/OCR 自动研判全链路验证', async () => {
+    // 1. 260 题库八大题型混合文本解析
+    const pythonSampleText = `
+《Python 数据采集与处理》综合题库（260 题合集）
+第一部分：单项选择题（100 题）
+1. Requests 库发送 GET 请求常用的方法是（ ）。
+A. requests.get
+B. requests.fetch
+【答案】A 【解析】requests.get 用于发起 GET 请求。
+
+第二部分：判断题（100 题）
+1. urllib.parse.urljoin 可用于将相对 URL 拼接为绝对 URL。（ ）
+【答案】对 【解析】urljoin 专用于相对路径拼接。
+
+第三部分：程序填空题（10 题）
+代码填空题 1：使用 requests 发送带超时与查询参数的请求并校验状态码
+import requests
+resp = requests.get(url, ______=query_dict, timeout=______)  # 第 1 空：参数字典；第 2 空：超时秒数
+resp.______()  # 第 3 空：非 200 抛异常方法
+【答案】params ; 6.0（或 6） ; raise_for_status 【解析】params 传查询参数，timeout 设置超时，raise_for_status 检查状态码。
+
+第四部分：代码纠错题（10 题）
+1. 指出下面代码中可能导致文件名非法的问题并说明修改方式：
+filename = url.split("/")[-1]
+【参考答案与修改】
+1. URL 结尾带斜杠或含 ?a=1 时会导致空串或非法字符；
+2. 应过滤查询参数并清洗非法字符。
+
+第五部分：场景选型题（10 题）
+1. 场景：抓取前后端分离、接口直出 JSON 数据的分页列表页，应选什么方案？
+【推荐方案】requests + json 解析接口 【选型理由】直调 API 无需无头浏览器，开销低且稳定。
+
+第六部分：看片段写结果（10 题）
+1. 阅读下面代码，写出程序执行后的输出结果：
+items = [12, 5, 1]
+print(items[0])
+print(items[-1])
+【输出结果】12 / 1 【解析】分别输出首尾两行结果。
+
+第七部分：简答题（10 题）
+1. 简述 HTTP 状态码 429 与 403 的区别及处理策略。
+【参考答案与解析】
+1. 429 表示触发频率限流，应指数退避重试；
+2. 403 表示鉴权或权限拒绝，需检查请求头、Cookie 或账号授权。
+
+第八部分：程序设计题（10 题）
+程序设计题 1：编写函数 parse_kv(raw_str)，解析分号分隔的键值对字符串。
+【参考代码实现】
+    def parse_kv(raw_str):
+        res = {}
+        for part in raw_str.split(';'):
+            if '=' in part:
+                k, v = part.split('=', 1)
+                res[k.strip()] = v.strip()
+        return res
+【设计要点解析】使用 split('=', 1) 防止值中带等号被误拆。
+`;
+
+    const parseRes = await request(app)
+      .post('/api/import/parse-text')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ text: pythonSampleText });
+    expect(parseRes.status).toBe(200);
+    expect(parseRes.body.drafts.length).toBe(8);
+
+    const parsedDrafts = parseRes.body.drafts as Array<{
+      type: string;
+      stem: string;
+      answer: string;
+      tags: string[];
+    }>;
+    expect(parsedDrafts[2].type).toBe('fill');
+    expect(resolveQuestionSubtype(parsedDrafts[2] as never)).toBe('code_fill');
+    expect(parsedDrafts[2].answer).toBe('params|6.0//6|raise_for_status');
+    expect(resolveQuestionSubtype(parsedDrafts[3] as never)).toBe('code_debug');
+    expect(resolveQuestionSubtype(parsedDrafts[4] as never)).toBe('scenario');
+    expect(resolveQuestionSubtype(parsedDrafts[5] as never)).toBe('code_output');
+    expect(resolveQuestionSubtype(parsedDrafts[6] as never)).toBe('short');
+    expect(resolveQuestionSubtype(parsedDrafts[7] as never)).toBe('program');
+    expect(parsedDrafts[7].answer).toContain('def parse_kv(raw_str):');
+
+    // 2. 入库并创建考试，验证 code_fill 部分得分与 code_output 多行比对
+    const bankCreate = await request(app)
+      .post('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ title: 'Python 综合实训校验库', category: 'Python', visibility: 'private' });
+    expect(bankCreate.status).toBe(201);
+    const pyBankId = (bankCreate.body.bank?.id ?? bankCreate.body.id) as string;
+
+    const batchPy = await request(app)
+      .post(`/api/banks/${pyBankId}/questions/batch`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ questions: parsedDrafts });
+    expect(batchPy.status).toBe(201);
+
+    const pyDetail = await request(app)
+      .get(`/api/banks/${pyBankId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(pyDetail.status).toBe(200);
+    const pyQuestions = pyDetail.body.questions as Array<{ id: string; type: string; stem: string }>;
+    const codeFillQ = pyQuestions.find((q) => resolveQuestionSubtype(q as never) === 'code_fill')!;
+    const codeOutQ = pyQuestions.find((q) => resolveQuestionSubtype(q as never) === 'code_output')!;
+
+    const examCreate = await request(app)
+      .post('/api/exams')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        bankId: pyBankId,
+        title: 'Python 按空部分得分测试卷',
+        examType: 'published',
+        totalQuestions: pyQuestions.length,
+        durationMinutes: 20,
+      });
+    expect(examCreate.status).toBe(201);
+    const pyShareCode = (examCreate.body.exam?.shareCode ?? examCreate.body.shareCode) as string;
+
+    const pySubmit = await request(app)
+      .post(`/api/exams/join/${pyShareCode}/submit`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        participantName: '部分得分测试员',
+        answers: {
+          [codeFillQ.id]: 'params|6|wrong_method',
+          [codeOutQ.id]: '12\n1',
+        },
+        durationSeconds: 45,
+      });
+    expect(pySubmit.status).toBe(201);
+    const gd = pySubmit.body.submission.gradingDetail as Record<
+      string,
+      {
+        isCorrect: boolean;
+        earnedScore: number;
+        maxScore: number;
+        blankResults?: Array<{ isCorrect: boolean }>;
+      }
+    >;
+    expect(gd[codeFillQ.id].isCorrect).toBe(false);
+    expect(gd[codeFillQ.id].earnedScore).toBeGreaterThan(0);
+    expect(gd[codeFillQ.id].earnedScore).toBeLessThan(gd[codeFillQ.id].maxScore);
+    expect(gd[codeFillQ.id].blankResults?.filter((b) => b.isCorrect).length).toBe(2);
+    expect(gd[codeOutQ.id].isCorrect).toBe(true);
+    expect(gd[codeOutQ.id].earnedScore).toBe(gd[codeOutQ.id].maxScore);
+
+    // 3. HUSTOJ compareZoj 与 /api/oj/* 接口校验
+    expect(compareZoj('12 34\n', '12 34').status).toBe('AC');
+    expect(compareZoj('12 34', '12\n34').status).toBe('PE');
+    expect(compareZoj('12 34', '99 00').status).toBe('WA');
+
+    const fpsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<fps version="1.2">
+  <item>
+    <title><![CDATA[FPS 两数之和]]></title>
+    <time_limit unit="s"><![CDATA[1]]></time_limit>
+    <memory_limit unit="mb"><![CDATA[128]]></memory_limit>
+    <description><![CDATA[输入两整数 a b，输出 a+b]]></description>
+    <sample_input><![CDATA[3 4]]></sample_input>
+    <sample_output><![CDATA[7]]></sample_output>
+    <test_input><![CDATA[10 25]]></test_input>
+    <test_output><![CDATA[35]]></test_output>
+    <solution language="Python3"><![CDATA[a, b = map(int, input().split())\nprint(a + b)]]></solution>
+  </item>
+</fps>`;
+    const fpsRes = await request(app)
+      .post('/api/oj/import-fps')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ xmlText: fpsXml, bankTitle: 'FPS 测试导题' });
+    expect(fpsRes.status).toBe(201);
+    expect(fpsRes.body.importedCount).toBe(1);
+
+    const seedRes = await request(app)
+      .post('/api/oj/seed-demo')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+    expect([200, 201]).toContain(seedRes.status);
+    const fpsList = await request(app)
+      .get(`/api/oj/problems?bankId=${fpsRes.body.bankId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(fpsList.status).toBe(200);
+    expect(fpsList.body.problems.length).toBeGreaterThanOrEqual(1);
+    const fpsQid = fpsList.body.problems[0].questionId as string;
+
+    const ojRun = await request(app)
+      .post('/api/oj/run')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        questionId: fpsQid,
+        language: 'python3',
+        code: 'a, b = map(int, input().split())\nprint(a + b)',
+        stdin: '3 4',
+      });
+    expect(ojRun.status).toBe(200);
+    expect(['AC', 'RE', 'CE']).toContain(ojRun.body.verdict);
+    if (ojRun.body.verdict === 'AC') {
+      expect(ojRun.body.stdout.trim()).toBe('7');
+    }
+
+    const ojSub = await request(app)
+      .post('/api/oj/submit')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        questionId: fpsQid,
+        language: 'python3',
+        code: 'a, b = map(int, input().split())\nprint(a + b)',
+      });
+    expect(ojSub.status).toBe(201);
+    expect(ojSub.body.submissionId).toBeTruthy();
+
+    // 4. 题目图片持久化、Markdown 解析保护与 OCR / 原图直显自动研判测试
+    const basePng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const makeTestPng = (w: number, h: number, seedByte: number): Buffer => {
+      const buf = Buffer.from(basePng);
+      buf.writeUInt32BE(w, 16);
+      buf.writeUInt32BE(h, 20);
+      buf[buf.length - 1] = seedByte;
+      return buf;
+    };
+    const diagramPng = makeTestPng(320, 200, 0x11);
+    const formulaPng = makeTestPng(180, 28, 0x22);
+
+    const mediaUp1 = await request(app)
+      .post('/api/media/upload')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .attach('file', diagramPng, 'topology.png');
+    expect(mediaUp1.status).toBe(200);
+    expect(mediaUp1.body.width).toBe(320);
+    expect(mediaUp1.body.height).toBe(200);
+    expect(mediaUp1.body.url).toMatch(/^\/api\/media\//);
+
+    const mediaUpDup = await request(app)
+      .post('/api/media/upload')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .attach('file', diagramPng, 'topology-copy.png');
+    expect(mediaUpDup.status).toBe(200);
+    expect(mediaUpDup.body.id).toBe(mediaUp1.body.id);
+
+    const mediaFetch = await request(app).get(mediaUp1.body.url as string);
+    expect(mediaFetch.status).toBe(200);
+    expect(mediaFetch.headers['content-type']).toContain('image/png');
+
+    // 验证 RichSegments 与填空占位保护不误伤图片 URL 内的下划线
+    const imgStem = '观察下图所示网络 ![网络___拓扑图](/api/media/abc___123) 后，协议名是（____）。';
+    expect(countFillBlankSlots(imgStem)).toBe(1);
+    const segs = parseRichSegments('请看下图 ![题图](/api/media/abc123)\nprint(1)');
+    expect(segs.some((s) => s.type === 'image' && s.content === '/api/media/abc123')).toBe(true);
+
+    // 验证自动研判规则：完整图题直接嵌入(false)，截图残缺题与窄行公式小图走 AI 视觉(true)
+    const mediaMap = new Map<string, { width: number; height: number }>([
+      ['/api/media/diag-1', { width: 320, height: 200 }],
+      ['/api/media/form-1', { width: 180, height: 28 }],
+    ]);
+    const completeDraft = validateDraftBatch([
+      {
+        type: 'single',
+        stem: '如图所示网络拓扑结构属于哪一种？（ ）\n![题图](/api/media/diag-1)',
+        options: [
+          { key: 'A', content: '星型拓扑' },
+          { key: 'B', content: '环型拓扑' },
+        ],
+        answer: 'A',
+      },
+    ]).drafts[0];
+    expect(assessDraftNeedsAiVision(completeDraft, mediaMap)).toBe(false);
+
+    const formulaDraft = validateDraftBatch([
+      {
+        type: 'fill',
+        stem: '计算定积分结果为（____）：![公式](/api/media/form-1)',
+        options: [],
+        answer: '2',
+      },
+    ]).drafts[0];
+    expect(assessDraftNeedsAiVision(formulaDraft, mediaMap)).toBe(true);
+
+    // 校验 enforceStrictQuestionFormat 对 单选/判断/填空 的强格式校准
+    const enforcedFill = enforceStrictQuestionFormat(
+      validateDraftBatch([
+        { type: 'fill', stem: '见图中箭头指示部分 ![题图](/api/media/x)', options: [], answer: 'a;b' },
+      ]).drafts[0]
+    );
+    expect(countFillBlankSlots(enforcedFill.stem)).toBe(2);
+    expect(enforcedFill.answer).toBe('a|b');
+
+    // 配置全局测试 AI 密钥并测试 standalone 图片上传的 AI 视觉自动研判（ocr + keep_image）
+    const cfgRes = await request(app)
+      .put('/api/auth/admin/ai-config')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        baseUrl: 'https://api.deepseek.com/v1',
+        model: 'deepseek-chat',
+        apiKey: 'sk-test-vision-mock-key-123456',
+        allowMemberUseSystemKey: true,
+      });
+    expect(cfgRes.status).toBe(200);
+
+    try {
+      setAiVisionRunnerForTesting(async () => ({
+        modelUsed: 'vision-test-v1',
+        questions: [
+          {
+            imageMode: 'ocr',
+            imageIndices: [0],
+            type: 'single',
+            stem: 'HTTP 返回 200 表示请求成功，还是 404 表示未找到？（单选）',
+            options: [
+              { key: 'A', content: '200 表示成功' },
+              { key: 'B', content: '500 表示成功' },
+            ],
+            answer: 'A',
+            explanation: '200 OK 表示成功。',
+          },
+          {
+            imageMode: 'keep_image',
+            imageIndices: [0],
+            type: 'boolean',
+            stem: '如图中二叉树所示，根节点共有 2 个叶子子节点。',
+            answer: '正确',
+            explanation: '由题图可知左右叶子共 2 个。',
+          },
+          {
+            imageMode: 'keep_image',
+            imageIndices: [0],
+            type: 'fill',
+            stem: '图中所示开关 K1 闭合后电压表读数为',
+            answer: '3.0V',
+          },
+        ],
+      }));
+
+      const visionImg = makeTestPng(400, 260, 0x33);
+      const extractImgRes = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .attach('file', visionImg, 'mixed-exam-shot.png');
+      expect(extractImgRes.status).toBe(200);
+      expect(extractImgRes.body.mode).toBe('structured');
+      expect(extractImgRes.body.imageTriage.ocrCount).toBe(1);
+      expect(extractImgRes.body.imageTriage.hybridCount).toBe(2);
+      expect(extractImgRes.body.imageTriage.modelUsed).toBe('vision-test-v1');
+
+      const outDrafts = extractImgRes.body.drafts as Array<{
+        type: string;
+        stem: string;
+        options: Array<{ key: string; content: string }>;
+        answer: string;
+        errors: string[];
+      }>;
+      expect(outDrafts.length).toBe(3);
+      expect(outDrafts[0].type).toBe('single');
+      expect(outDrafts[0].stem).not.toContain('![题图]');
+      expect(outDrafts[0].errors.length).toBe(0);
+
+      expect(outDrafts[1].type).toBe('boolean');
+      expect(outDrafts[1].stem).toContain('![题图](/api/media/');
+      expect(outDrafts[1].options.length).toBe(2);
+      expect(outDrafts[1].answer).toBe('A');
+      expect(outDrafts[1].errors.length).toBe(0);
+
+      expect(outDrafts[2].type).toBe('fill');
+      expect(outDrafts[2].stem).toContain('![题图](/api/media/');
+      expect(countFillBlankSlots(outDrafts[2].stem)).toBe(1);
+      expect(outDrafts[2].errors.length).toBe(0);
+    } finally {
+      setAiVisionRunnerForTesting(null);
+    }
+
+    // 确认窄行公式测试图 PNG 通过基础安检接口
+    const formMediaUp = await request(app)
+      .post('/api/media/upload')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .attach('file', formulaPng, 'formula.png');
+    expect(formMediaUp.status).toBe(200);
+    expect(formMediaUp.body.width).toBe(180);
+    expect(formMediaUp.body.height).toBe(28);
+  });
+
+  it('带编号填空合并、分号同义词判分、程序判断题/编程题细分及含换行代码块规范往返解析正常', async () => {
+    const wrappedFill = validateDraftBatch([
+      {
+        type: 'fill',
+        stem: '在线性回归中，_____(1)_____关系和_____(2)_____关系并称为多重共线性；mse为____MSE=(3)____，R2为____〔图片2〕=(4)____；调用 xgb.train() 与 resp.______()。',
+        answer: '精确相关;高度相关|高度相关;精确相关|MSE_val|R2_val|raise_for_status',
+      },
+    ]).drafts[0];
+    expect(countFillBlankSlots(wrappedFill.stem)).toBe(5);
+    expect(wrappedFill.warnings.some((w) => w.includes('填空位'))).toBe(false);
+
+    const slotGrade = gradeQuestionDetailed(
+      {
+        type: 'fill',
+        stem: wrappedFill.stem,
+        answer: wrappedFill.answer,
+      },
+      '高度相关|精确相关|MSE_val|R2_val|raise_for_status'
+    );
+    expect(slotGrade.isCorrect).toBe(true);
+    expect(slotGrade.scoreRatio).toBe(1);
+
+    const mixedRaw = `# 程序判断与编程专项
+
+第一部分：程序判断题（共 2 题）
+1. 在 Python 中，\`json.loads()\` 用于将字典转换为 JSON 字符串，\`json.dumps()\` 用于解析 JSON 字符串。
+【答案】错误
+【解析】两者功能相反。
+
+2. HTML 的 <script> 标签内若直接嵌入 window.__INITIAL_STATE__ JSON 数据，可通过定位该节点提取数据。
+【答案】正确
+
+第二部分：编程题（共 2 题）
+编程题 1：编写函数 \`add_nums(a, b)\` 返回两数之和。
+【参考代码实现】
+    def add_nums(a, b):
+        # 初始化结果
+        return a + b
+【设计要点解析】基础函数题。
+
+3. [简答题] 指出下面代码中的两处问题：
+# 下载验证码
+resp = requests.get("https://example.com/captcha")
+# 提交登录
+data = resp.json()
+print(data['total'])
+【参考答案与修改】
+1. requests.get() 未设置 timeout，应增加 timeout=6.0。
+2. 直接使用 data['total'] 可能抛出 KeyError：应改为 data.get('total', 0)。
+`;
+
+    const firstParse = validateDraftBatch(parseStructuredText(mixedRaw)).drafts;
+    expect(firstParse.length).toBe(4);
+    expect(firstParse[0].type).toBe('boolean');
+    expect(resolveQuestionSubtype(firstParse[0])).toBe('code_boolean');
+    expect(firstParse[1].type).toBe('boolean');
+    expect(resolveQuestionSubtype(firstParse[1])).toBe('code_boolean');
+    expect(firstParse[2].type).toBe('short');
+    expect(resolveQuestionSubtype(firstParse[2])).toBe('program');
+    expect(firstParse[2].answer).toContain('def add_nums(a, b):');
+    expect(firstParse[2].answer).toContain('# 初始化结果');
+    expect(firstParse[3].type).toBe('short');
+    expect(firstParse[3].stem).toContain('```python');
+    expect(firstParse[3].stem).toContain('# 下载验证码');
+    expect(firstParse[3].stem).toContain('# 提交登录');
+    expect(firstParse[3].answer).toContain('1. requests.get()');
+    expect(firstParse[3].answer).toContain('2. 直接使用');
+
+    // Canonical text round-trip should preserve all 4 questions without splitting multi-line numbered answers or code blocks
+    const canonical = formatDraftsToCanonicalText(firstParse);
+    const secondParse = validateDraftBatch(parseStructuredText(canonical)).drafts;
+    expect(secondParse.length).toBe(4);
+    expect(secondParse.map((d) => d.type)).toEqual(firstParse.map((d) => d.type));
+    expect(secondParse[2].answer).toBe(firstParse[2].answer);
+    expect(secondParse[3].stem).toBe(firstParse[3].stem);
+    expect(secondParse[3].answer).toBe(firstParse[3].answer);
+
+    // HTML `<br />` inside Word shaded code tables preserves newlines & indentation
+    const codeTableText = htmlToStructuredTextWithImages(
+      `<p>1. 补全代码：</p><table><tr><td><p>import requests<br />def run():<br />    return requests.get("https://example.com")</p></td></tr></table><p>【答案】ok</p>`
+    );
+    expect(codeTableText).toContain('import requests\ndef run():\n    return requests.get("https://example.com")');
+  });
+
+  it('独立判题微服务 kaoshibao-oj 鉴权、Java/TS 模板与语言识别、远程判题及本地优雅回退正常', async () => {
+    const ojServer = createOjJudgeHttpServer({ token: 'oj-secret-token-test' });
+    await new Promise<void>((resolve) => ojServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = ojServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    expect(port).toBeGreaterThan(0);
+    const ojBaseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. /health 与 401 token 鉴权
+      const healthRes = await fetch(`${ojBaseUrl}/health`);
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        status: string;
+        service: string;
+        runtimes: Record<string, { available: boolean }>;
+      };
+      expect(healthJson.status).toBe('ok');
+      expect(healthJson.service).toBe('kaoshibao-oj');
+      expect(healthJson.runtimes.javascript?.available).toBe(true);
+      expect(healthJson.runtimes.typescript?.available).toBe(true);
+
+      const unauthRes = await fetch(`${ojBaseUrl}/v1/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language: 'javascript', code: 'console.log(1)' }),
+      });
+      expect(unauthRes.status).toBe(401);
+
+      // 2. Java/TS 模板生成与 6 语言自动检测
+      const javaTpl = extractStarterTemplate('输入整数输出平方', '', 'java');
+      expect(javaTpl).toContain('public class Main');
+      expect(detectSubmissionLanguage('public class Main { public static void main(String[] args) { System.out.println(1); } }')).toBe('java');
+      expect(detectSubmissionLanguage('#include <iostream>\nusing namespace std;\nint main(){return 0;}')).toBe('cpp');
+      expect(detectSubmissionLanguage('#include <stdio.h>\nint main(){printf("hi");return 0;}')).toBe('c');
+      expect(detectSubmissionLanguage('const x: number = 42;\nconsole.log(x);')).toBe('typescript');
+      expect(detectSubmissionLanguage('console.log(42);')).toBe('javascript');
+      expect(detectSubmissionLanguage('print(42)')).toBe('python3');
+
+      // 3. 配置远程 kaoshibao-oj 后联调 /api/oj/engine-status、TS /api/oj/run 及 /api/oj/submit
+      setOjRemoteForTesting({
+        url: ojBaseUrl,
+        token: 'oj-secret-token-test',
+        fallbackLocal: false,
+      });
+
+      const statusRes = await request(app)
+        .get('/api/oj/engine-status')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(statusRes.status).toBe(200);
+      expect(statusRes.body.mode).toBe('remote');
+      expect(statusRes.body.remoteOnline).toBe(true);
+
+      const tsRunRes = await request(app)
+        .post('/api/oj/run')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          language: 'typescript',
+          code: 'const x: number = 19 + 23;\nconsole.log(x);',
+          stdin: '',
+        });
+      expect(tsRunRes.status).toBe(200);
+      expect(tsRunRes.body.verdict).toBe('AC');
+      expect(tsRunRes.body.stdout.trim()).toBe('42');
+      expect(tsRunRes.body.judgedBy).toBe('kaoshibao-oj');
+
+      const fpsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<fps version="1.2">
+  <item>
+    <title><![CDATA[TS 远程沙箱求和]]></title>
+    <time_limit unit="s"><![CDATA[2]]></time_limit>
+    <memory_limit unit="mb"><![CDATA[128]]></memory_limit>
+    <description><![CDATA[读取输入 a b 输出 a+b]]></description>
+    <sample_input><![CDATA[10 32]]></sample_input>
+    <sample_output><![CDATA[42]]></sample_output>
+    <test_input><![CDATA[10 32]]></test_input>
+    <test_output><![CDATA[42]]></test_output>
+  </item>
+</fps>`;
+      const fpsImport = await request(app)
+        .post('/api/oj/import-fps')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ xmlText: fpsXml, newBankTitle: '远程 OJ 测试库' });
+      expect(fpsImport.status).toBe(201);
+
+      const ojList = await request(app)
+        .get(`/api/oj/problems?bankId=${fpsImport.body.bankId}`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      const qid = ojList.body.problems[0].questionId as string;
+
+      const remoteSub = await request(app)
+        .post('/api/oj/submit')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          questionId: qid,
+          language: 'typescript',
+          code: 'const fs = require("node:fs");\nconst nums: number[] = fs.readFileSync(0, "utf8").trim().split(/\\s+/).map(Number);\nconsole.log(nums[0] + nums[1]);',
+        });
+      expect(remoteSub.status).toBe(201);
+      expect(remoteSub.body.verdict).toBe('AC');
+      expect(remoteSub.body.judgedBy).toBe('kaoshibao-oj');
+
+      // 4. 关闭远端服务后验证 fallbackLocal 优雅回退
+      await new Promise<void>((resolve) => ojServer.close(() => resolve()));
+      setOjRemoteForTesting({
+        url: ojBaseUrl,
+        token: 'oj-secret-token-test',
+        fallbackLocal: true,
+      });
+
+      const offlineStatus = await request(app)
+        .get('/api/oj/engine-status')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(offlineStatus.status).toBe(200);
+      expect(offlineStatus.body.remoteOnline).toBe(false);
+
+      const fallbackRun = await request(app)
+        .post('/api/oj/run')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          language: 'javascript',
+          code: 'console.log(7 * 6);',
+          stdin: '',
+        });
+      expect(fallbackRun.status).toBe(200);
+      expect(fallbackRun.body.verdict).toBe('AC');
+      expect(fallbackRun.body.stdout.trim()).toBe('42');
+      expect(fallbackRun.body.judgedBy).toBe('local');
+    } finally {
+      setOjRemoteForTesting(null);
+      try {
+        ojServer.close();
+      } catch {
+        // ignore if already closed
+      }
+    }
+  });
+
+  it('题库重导与新老同屏比对：支持图文/代码骨架配对、全字段差异识别、原地更新保留刷题记录及全量镜像清理多余旧题', async () => {
+    const createBankRes = await request(app)
+      .post('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        title: '题库重导与同屏对比专项测试',
+        category: '测试',
+        visibility: 'private',
+      });
+    expect(createBankRes.status).toBe(201);
+    const bankId = createBankRes.body.id as string;
+
+    const batchRes = await request(app)
+      .post(`/api/banks/${bankId}/questions/batch`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        questions: [
+          {
+            type: 'single',
+            stem: '下列关于混淆矩阵精确率的说法哪项正确？',
+            options: [
+              { key: 'A', content: 'TP / (TP + FN)' },
+              { key: 'B', content: 'TP / (TP + FP)' },
+              { key: 'C', content: 'FP / (TP + FP)' },
+            ],
+            answer: 'A',
+            explanation: '旧版解析有误',
+            chapterTitle: '第一章',
+            difficulty: 2,
+          },
+          {
+            type: 'boolean',
+            stem: '决策树剪枝可以降低过拟合风险。',
+            options: [
+              { key: 'A', content: '正确' },
+              { key: 'B', content: '错误' },
+            ],
+            answer: 'A',
+            explanation: '剪枝减少过拟合',
+            chapterTitle: '第一章',
+            difficulty: 1,
+          },
+          {
+            type: 'short',
+            stem: '旧题库中遗留的拆裂碎片条目',
+            options: [],
+            answer: '旧碎片',
+            explanation: '',
+            chapterTitle: '第一章',
+            difficulty: 2,
+          },
+        ],
+      });
+    expect(batchRes.status).toBe(201);
+    expect(batchRes.body.insertedCount).toBe(3);
+
+    const detailBefore = await request(app)
+      .get(`/api/banks/${bankId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(detailBefore.status).toBe(200);
+    const oldQuestions = detailBefore.body.questions as Array<{ id: string; stem: string }>;
+    const q1 = oldQuestions.find((q) => q.stem.includes('混淆矩阵精确率'))!;
+    const q3 = oldQuestions.find((q) => q.stem.includes('拆裂碎片'))!;
+
+    // 先在 Q1 上产生刷题做题与错题记录
+    const ansRes = await request(app)
+      .post('/api/practice/answer')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ questionId: q1.id, answer: 'C', currentIndex: 0 });
+    expect(ansRes.status).toBe(200);
+    expect(ansRes.body.record.inMistakeBook).toBe(true);
+
+    // 新版本草稿：Q1 新增内嵌图片 + 修正选项/答案/解析；Q2 完全一致；新增 Q4；不包含 Q3
+    const previewRes = await request(app)
+      .post(`/api/banks/${bankId}/reimport-preview`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        filename: '新版机器学习题库.docx',
+        drafts: [
+          {
+            type: 'single',
+            stem: '下列关于混淆矩阵精确率的说法哪项正确？\n![公式](/api/media/mock-img-1)',
+            options: [
+              { key: 'A', content: 'TP / (TP + FN)' },
+              { key: 'B', content: 'TP / (TP + FP) ![图](/api/media/mock-img-2)' },
+              { key: 'C', content: 'FP / (TP + FP)' },
+            ],
+            answer: 'B',
+            explanation: '精确率 Precision = TP / (TP + FP)',
+            chapterTitle: '第二章 评估指标',
+            difficulty: 3,
+          },
+          {
+            type: 'boolean',
+            stem: '决策树剪枝可以降低过拟合风险。',
+            options: [
+              { key: 'A', content: '正确' },
+              { key: 'B', content: '错误' },
+            ],
+            answer: 'A',
+            explanation: '剪枝减少过拟合',
+            chapterTitle: '第一章',
+            difficulty: 1,
+          },
+          {
+            type: 'single',
+            stem: '新增题目：ROC 曲线下的面积称为什么指标？',
+            options: [
+              { key: 'A', content: 'AUC' },
+              { key: 'B', content: 'MAE' },
+            ],
+            answer: 'A',
+            explanation: 'ROC 曲线下面积为 AUC',
+            chapterTitle: '第二章 评估指标',
+            difficulty: 2,
+          },
+        ],
+      });
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.body.modifiedCount).toBe(1);
+    expect(previewRes.body.unchangedCount).toBe(1);
+    expect(previewRes.body.addedCount).toBe(1);
+    expect(previewRes.body.removedCount).toBe(1);
+
+    const modPair = (previewRes.body.pairs as Array<any>).find((p) => p.status === 'modified');
+    expect(modPair).toBeTruthy();
+    expect(modPair.matchKind).toBe('skeleton');
+    expect(modPair.oldItem.questionId).toBe(q1.id);
+    expect(modPair.changedFields).toEqual(
+      expect.arrayContaining(['stem', 'options', 'answer', 'explanation', 'chapter'])
+    );
+
+    const addedPair = (previewRes.body.pairs as Array<any>).find((p) => p.status === 'added');
+    const removedPair = (previewRes.body.pairs as Array<any>).find((p) => p.status === 'removed');
+    expect(removedPair.oldItem.questionId).toBe(q3.id);
+
+    // 执行全量重导同步：原地全字段更新 Q1 + 新增 Q4 + 清理旧碎片 Q3
+    const applyRes = await request(app)
+      .post(`/api/banks/${bankId}/compare-apply`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        updateQuestions: [
+          {
+            questionId: q1.id,
+            ...modPair.newItem,
+          },
+        ],
+        importDrafts: [addedPair.newItem],
+        deleteQuestionIds: [q3.id],
+      });
+    expect(applyRes.status).toBe(200);
+    expect(applyRes.body.updatedCount).toBe(1);
+    expect(applyRes.body.importedCount).toBe(1);
+    expect(applyRes.body.deletedCount).toBe(1);
+
+    const detailAfter = await request(app)
+      .get(`/api/banks/${bankId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    const newQuestions = detailAfter.body.questions as Array<{
+      id: string;
+      stem: string;
+      answer: string;
+      explanation: string;
+    }>;
+    expect(newQuestions.length).toBe(3);
+    expect(newQuestions.some((q) => q.id === q3.id)).toBe(false);
+    const q1After = newQuestions.find((q) => q.id === q1.id)!;
+    expect(q1After.stem).toContain('![公式](/api/media/mock-img-1)');
+    expect(q1After.answer).toBe('B');
+    expect(q1After.explanation).toContain('Precision');
+
+    // 验证原地更新后，原题上的用户作答/错题记录完整保留
+    const { rows: recRows } = await db.query<{ answered_count: number; in_mistake_book: boolean }>(
+      `SELECT answered_count, in_mistake_book FROM user_question_records WHERE question_id = $1`,
+      [q1.id]
+    );
+    expect(recRows.length).toBe(1);
+    expect(recRows[0].answered_count).toBe(1);
+    expect(recRows[0].in_mistake_book).toBe(true);
+  });
+
+  it('只读分享禁止导出、反爬虫拦截与导题去重/章名归一化/UTF-16 解码逻辑正常', async () => {
+    // 1. 只读分享题库：viewer 角色 canExport === false 且访问 /export 与 /export-word 返回 403；editor 角色与作者仍可正常导出
+    const createRes = await request(app)
+      .post('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        title: '只读导出管控测试题库',
+        category: '安全验证',
+        visibility: 'private',
+      });
+    expect(createRes.status).toBe(201);
+    const bankId = createRes.body.id as string;
+
+    // 2. 导题优化：第一次批量导入含重复题与空格差异章节
+    const batch1 = await request(app)
+      .post(`/api/banks/${bankId}/questions/batch`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        skipDuplicates: true,
+        questions: [
+          {
+            type: 'single',
+            stem: 'HTTP 状态码 403 的含义是？',
+            options: [
+              { key: 'A', content: '禁止访问 (Forbidden)' },
+              { key: 'B', content: '未找到 (Not Found)' },
+            ],
+            answer: 'A',
+            explanation: '403 表示服务器拒绝执行请求',
+            chapterTitle: '第一章   网络安全',
+            difficulty: 2,
+          },
+          {
+            type: 'single',
+            stem: 'HTTP 状态码 403 的含义是？',
+            options: [
+              { key: 'A', content: '禁止访问 (Forbidden)' },
+              { key: 'B', content: '未找到 (Not Found)' },
+            ],
+            answer: 'A',
+            chapterTitle: '第一章 网络安全',
+            difficulty: 2,
+          },
+        ],
+      });
+    expect(batch1.status).toBe(201);
+    expect(batch1.body.insertedCount).toBe(1);
+    expect(batch1.body.duplicateSkippedCount).toBe(1);
+
+    // 再次导入同题干新题但章节标题仅空格不同，应跳过已存在题干；导入新题则复用同一章节不分裂
+    const batch2 = await request(app)
+      .post(`/api/banks/${bankId}/questions/batch`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        skipDuplicates: true,
+        questions: [
+          {
+            type: 'single',
+            stem: 'HTTP 状态码 403 的含义是？',
+            options: [
+              { key: 'A', content: '禁止访问 (Forbidden)' },
+              { key: 'B', content: '未找到 (Not Found)' },
+            ],
+            answer: 'A',
+            chapterTitle: '第一章 网络安全',
+            difficulty: 2,
+          },
+          {
+            type: 'boolean',
+            stem: 'HTTPS 默认端口号是 443。',
+            answer: 'A',
+            chapterTitle: '第 一 章 网络安全',
+            difficulty: 1,
+          },
+        ],
+      });
+    expect(batch2.status).toBe(201);
+    expect(batch2.body.insertedCount).toBe(1);
+    expect(batch2.body.duplicateSkippedCount).toBe(1);
+
+    const bankCheckAfterImport = await request(app)
+      .get(`/api/banks/${bankId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(bankCheckAfterImport.body.chapters).toHaveLength(1);
+    expect(bankCheckAfterImport.body.questions).toHaveLength(2);
+
+    // 3. UTF-16 LE BOM 文本解码测试
+    const { decodeBufferToText } = await import('../src/server/services/parser.js');
+    const sampleTxt = '1. 测试题干\u200B\u00A0OK';
+    const utf16LeBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(sampleTxt, 'utf16le')]);
+    expect(decodeBufferToText(utf16LeBuf)).toBe('1. 测试题干 OK');
+
+    // 4. 开启只读分享并让 memberToken 作为 viewer 加入
+    const shareCfgRes = await request(app)
+      .put(`/api/banks/${bankId}/share-settings`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ shareEnabled: true });
+    expect(shareCfgRes.status).toBe(200);
+    const shareCode = shareCfgRes.body.shareCode as string;
+
+    const joinViewerRes = await request(app)
+      .post('/api/banks/share/join')
+      .set('Authorization', `Bearer ${memberToken}`)
+      .send({ shareCode });
+    expect(joinViewerRes.status).toBe(200);
+    expect(joinViewerRes.body.shareRole).toBe('viewer');
+
+    const viewerDetail = await request(app)
+      .get(`/api/banks/${bankId}`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(viewerDetail.status).toBe(200);
+    expect(viewerDetail.body.bank.canExport).toBe(false);
+    expect(viewerDetail.body.bank.canClone).toBe(false);
+
+    const viewerCloneFail = await request(app)
+      .post(`/api/banks/${bankId}/clone`)
+      .set('Authorization', `Bearer ${memberToken}`)
+      .send({});
+    expect(viewerCloneFail.status).toBe(403);
+    expect(viewerCloneFail.body.error).toContain('只读分享');
+
+    const viewerExportXlsx = await request(app)
+      .get(`/api/banks/${bankId}/export`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(viewerExportXlsx.status).toBe(403);
+    expect(viewerExportXlsx.body.error).toContain('只读分享');
+
+    const viewerExportWord = await request(app)
+      .get(`/api/banks/${bankId}/export-word`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(viewerExportWord.status).toBe(403);
+
+    // 作者本人可正常导出
+    const ownerExportXlsx = await request(app)
+      .get(`/api/banks/${bankId}/export`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(ownerExportXlsx.status).toBe(200);
+
+    // 5. 反爬虫：robots.txt、API X-Robots-Tag、爬虫 UA 拦截与官方客户端放行
+    const robotsRes = await request(app).get('/robots.txt');
+    expect(robotsRes.status).toBe(200);
+    expect(robotsRes.text).toContain('Disallow: /api/');
+    expect(robotsRes.text).toContain('Disallow: /practice/');
+
+    const healthHeadersRes = await request(app).get('/api/health');
+    expect(healthHeadersRes.status).toBe(200);
+    expect(healthHeadersRes.headers['x-robots-tag']).toContain('noindex');
+
+    const crawlerBlocked = await request(app)
+      .get('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('User-Agent', 'python-requests/2.31.0')
+      .set('x-test-anticrawler', '1');
+    expect(crawlerBlocked.status).toBe(403);
+    expect(crawlerBlocked.body.error).toContain('爬虫');
+
+    const androidAllowed = await request(app)
+      .get('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('User-Agent', 'okhttp/4.12.0 PrismQAndroid/2.7.5')
+      .set('x-test-anticrawler', '1');
+    expect(androidAllowed.status).toBe(200);
+
+    // 6. XHR 负载加密信封与浏览器地址栏直接导航 JSON 接口拦截
+    const { decodePayloadEnvelope, isEncryptedPayloadEnvelope } = await import(
+      '../src/shared/payloadCodec.js'
+    );
+    const encTs = '1797600000123';
+    const encBankRes = await request(app)
+      .get(`/api/banks/${bankId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('X-PrismQ-Client', 'web')
+      .set('X-PrismQ-Ts', encTs)
+      .set('X-PrismQ-Enc', '1');
+    expect(encBankRes.status).toBe(200);
+    expect(encBankRes.headers['x-prismq-enc']).toBe('1');
+    expect(isEncryptedPayloadEnvelope(encBankRes.body)).toBe(true);
+    expect(encBankRes.text).not.toContain('HTTP 状态码 403');
+    expect(encBankRes.text).not.toContain('Forbidden');
+
+    const decodedBank = decodePayloadEnvelope<{ bank: { id: string }; questions: Array<{ stem: string }> }>(
+      encBankRes.body,
+      encTs
+    );
+    expect(decodedBank.bank.id).toBe(bankId);
+    expect(decodedBank.questions).toHaveLength(2);
+    expect(decodedBank.questions[0].stem).toContain('HTTP 状态码 403');
+
+    const plainBankRes = await request(app)
+      .get(`/api/banks/${bankId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(plainBankRes.status).toBe(200);
+    expect(isEncryptedPayloadEnvelope(plainBankRes.body)).toBe(false);
+    expect(plainBankRes.body.questions).toHaveLength(2);
+
+    const directNavBlocked = await request(app)
+      .get(`/api/banks/${bankId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('User-Agent', 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36')
+      .set('Sec-Fetch-Mode', 'navigate')
+      .set('x-test-anticrawler', '1');
+    expect(directNavBlocked.status).toBe(403);
+  });
+
+  it('公开题库转为私有后，原通过公开广场加入学习的用户应立即失去访问与刷题权限，不影响定向私有授权用户', async () => {
+    const pubBankRes = await request(app)
+      .post('/api/banks')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        title: '公开转私有权限收回测试库',
+        category: '安全验证',
+        visibility: 'public',
+      });
+    expect(pubBankRes.status).toBe(201);
+    const pubBankId = pubBankRes.body.id as string;
+
+    const addQ = await request(app)
+      .post(`/api/banks/${pubBankId}/questions/batch`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        questions: [
+          {
+            type: 'boolean',
+            stem: '公开转私有权限校验题',
+            answer: 'A',
+            difficulty: 1,
+          },
+        ],
+      });
+    expect(addQ.status).toBe(201);
+
+    // 1. memberToken 通过公开广场「加入共享学习」(via = 'subscribe')
+    const subRes = await request(app)
+      .post(`/api/banks/${pubBankId}/subscribe`)
+      .set('Authorization', `Bearer ${memberToken}`)
+      .send({});
+    expect(subRes.status).toBe(200);
+    expect(subRes.body.subscribed).toBe(true);
+
+    // 2. 创建一个额外被作者定向私密授权的用户，验证其不受公开转私有影响
+    const invitedReg = await request(app).post('/api/auth/register').send({
+      username: 'priv_invited_user',
+      email: 'priv_invited@example.com',
+      password: 'Password123',
+      nickname: '受邀成员',
+    });
+    expect(invitedReg.status).toBe(201);
+    const invitedToken = invitedReg.body.token as string;
+    const invitedId = invitedReg.body.user.id as string;
+
+    const directShareRes = await request(app)
+      .post(`/api/banks/${pubBankId}/shares`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ account: 'priv_invited_user', role: 'viewer' });
+    expect(directShareRes.status).toBe(201);
+
+    // 公开时双方均可打开详情与获取练习题
+    const memberBefore = await request(app)
+      .get(`/api/banks/${pubBankId}`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(memberBefore.status).toBe(200);
+    const qId = memberBefore.body.questions[0].id as string;
+
+    const pracBefore = await request(app)
+      .get(`/api/practice/session?bankId=${pubBankId}`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(pracBefore.status).toBe(200);
+    expect(pracBefore.body.questions).toHaveLength(1);
+
+    // 3. 作者将题库转为私有
+    const toPrivRes = await request(app)
+      .put(`/api/banks/${pubBankId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ visibility: 'private' });
+    expect(toPrivRes.status).toBe(200);
+
+    // 4. 此前通过「加入共享学习」加入的 memberToken 立即无法打开、无法从共享列表看到、无法刷题/答题
+    const memberAfterDetail = await request(app)
+      .get(`/api/banks/${pubBankId}`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(memberAfterDetail.status).toBe(404);
+
+    const memberSharedList = await request(app)
+      .get('/api/banks?scope=shared')
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(memberSharedList.status).toBe(200);
+    expect(
+      (memberSharedList.body.banks as Array<{ id: string }>).some((b) => b.id === pubBankId)
+    ).toBe(false);
+
+    const memberAfterSession = await request(app)
+      .get(`/api/practice/session?bankId=${pubBankId}`)
+      .set('Authorization', `Bearer ${memberToken}`);
+    expect(memberAfterSession.status).toBe(200);
+    expect(memberAfterSession.body.questions).toHaveLength(0);
+
+    const memberAfterPrac = await request(app)
+      .post('/api/practice/answer')
+      .set('Authorization', `Bearer ${memberToken}`)
+      .send({ questionId: qId, answer: 'A' });
+    expect(memberAfterPrac.status).toBe(404);
+
+    // 5. 定向私密授权的 invitedUser 仍可正常访问与查看题库，但只读禁止导出与克隆
+    const invitedAfter = await request(app)
+      .get(`/api/banks/${pubBankId}`)
+      .set('Authorization', `Bearer ${invitedToken}`);
+    expect(invitedAfter.status).toBe(200);
+    expect(invitedAfter.body.bank.canClone).toBe(false);
+    expect(invitedAfter.body.bank.canExport).toBe(false);
+
+    // 清理测试账号授权（可选）
+    await db.query('DELETE FROM bank_shares WHERE bank_id = $1 AND user_id = $2', [
+      pubBankId,
+      invitedId,
+    ]);
+  });
+
+  it('BGE-M3 语义向量配置、全站索引、语义搜题、相似真题举一反三、薄弱知识点聚类与 AI RAG 解析增强全链路正常', async () => {
+    const {
+      rebuildAllEmbeddings,
+      setEmbeddingRunnerForTesting,
+    } = await import('../src/server/services/embeddings.js');
+    const { setChatCompletionRunnerForTesting } = await import(
+      '../src/server/services/deepseek.js'
+    );
+
+    // 确定性主题语义向量生成器：第0维=TCP网络主题，第1维=SQL数据库主题，第2维=未授权私有库主题
+    const makeVec = (text: string): number[] => {
+      const lower = text.toLowerCase();
+      if (lower.includes('syn') || lower.includes('握手') || lower.includes('传输控制') || lower.includes('tcp')) {
+        return [0.96, 0.08, 0.02, 0.26];
+      }
+      if (lower.includes('mvcc') || lower.includes('postgres') || lower.includes('事务') || lower.includes('数据库')) {
+        return [0.08, 0.96, 0.04, 0.26];
+      }
+      return [0.1, 0.1, 0.95, 0.28];
+    };
+
+    setEmbeddingRunnerForTesting(async ({ inputs }) => inputs.map(makeVec));
+
+    try {
+      // 1. 管理员配置并启用 BGE-M3（普通成员禁止访问）
+      const memberDenyCfg = await request(app)
+        .get('/api/admin/embedding-config')
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(memberDenyCfg.status).toBe(403);
+
+      const saveCfg = await request(app)
+        .put('/api/admin/embedding-config')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          enabled: true,
+          baseUrl: 'http://127.0.0.1:8788/v1',
+          model: 'bge-m3',
+          apiKey: 'test-bge-secret-key',
+        });
+      expect(saveCfg.status).toBe(200);
+      expect(saveCfg.body.config.enabled).toBe(true);
+      expect(saveCfg.body.config.hasApiKey).toBe(true);
+
+      const testCfg = await request(app)
+        .post('/api/admin/embedding-config/test')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({});
+      expect(testCfg.status).toBe(200);
+      expect(testCfg.body.ok).toBe(true);
+      expect(testCfg.body.dim).toBe(4);
+
+      // 2. 创建公共题库与私有隔离题库
+      const pubRes = await request(app)
+        .post('/api/banks')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'BGE-M3 语义测试公开库', category: '计算机', visibility: 'public' });
+      expect(pubRes.status).toBe(201);
+      const pubBankId = pubRes.body.id as string;
+
+      const privRes = await request(app)
+        .post('/api/banks')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ title: 'BGE-M3 私有隔离题库', category: '机密', visibility: 'private' });
+      expect(privRes.status).toBe(201);
+      const privBankId = privRes.body.id as string;
+
+      const pubBatch = await request(app)
+        .post(`/api/banks/${pubBankId}/questions/batch`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          questions: [
+            {
+              type: 'single',
+              stem: '传输控制协议建立连接时为何采用三次交换报文（SYN/ACK）机制？',
+              options: [
+                { key: 'A', content: '确认双方收发能力正常' },
+                { key: 'B', content: '加快磁盘顺序写入' },
+              ],
+              answer: 'A',
+              explanation: 'SYN 报文与 ACK 确认保证双向序列号同步，避免失效连接请求引起资源浪费。',
+              chapterTitle: '网络协议精讲',
+              difficulty: 3,
+            },
+            {
+              type: 'boolean',
+              stem: '建立可靠流式传输连接时，SYN 标志位在首次报文中置为 1。',
+              answer: 'A',
+              explanation: '传输控制协议首包 SYN=1。',
+              chapterTitle: '网络协议精讲',
+              difficulty: 2,
+            },
+            {
+              type: 'single',
+              stem: '待解析新题：为何建立网络传输连接不能只握手两次？',
+              options: [
+                { key: 'A', content: '无法防止历史失效 SYN 报文导致服务端单方面分配资源' },
+                { key: 'B', content: '与网络层无关' },
+              ],
+              answer: 'A',
+              explanation: '',
+              chapterTitle: '网络协议精讲',
+              difficulty: 3,
+            },
+            {
+              type: 'boolean',
+              stem: 'PostgreSQL MVCC 多版本并发控制允许读写互不阻塞。',
+              answer: 'A',
+              explanation: '数据库快照隔离通过版本链实现读写分离。',
+              chapterTitle: '数据库内核',
+              difficulty: 3,
+            },
+          ],
+        });
+      expect(pubBatch.status).toBe(201);
+
+      const privBatch = await request(app)
+        .post(`/api/banks/${privBankId}/questions/batch`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          questions: [
+            {
+              type: 'boolean',
+              stem: '私有隔离题：TCP 拥塞窗口初始化参数规范。',
+              answer: 'A',
+              chapterTitle: '私有网络',
+              difficulty: 2,
+            },
+          ],
+        });
+      expect(privBatch.status).toBe(201);
+
+      // 重建向量索引（同步等待完成以保证后续测试确定性）
+      const rebuilt = await rebuildAllEmbeddings(db, { force: true });
+      expect(rebuilt.indexed).toBeGreaterThanOrEqual(5);
+
+      const idxStatusRes = await request(app)
+        .get('/api/admin/embedding-index/status')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(idxStatusRes.status).toBe(200);
+      expect(idxStatusRes.body.status.indexedQuestions).toBeGreaterThanOrEqual(5);
+
+      // 3. 语义搜题：搜 “TCP三次握手” 能召回不含该字面串的 “传输控制协议建立连接...”，且绝不泄露私有隔离题给 memberToken
+      const semSearchRes = await request(app)
+        .get(`/api/practice/search?q=${encodeURIComponent('TCP三次握手')}&mode=hybrid`)
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(semSearchRes.status).toBe(200);
+      expect(semSearchRes.body.semanticAvailable).toBe(true);
+      const searchItems = semSearchRes.body.items as Array<{
+        id: string;
+        stem: string;
+        bankId: string;
+        similarityScore?: number;
+      }>;
+      expect(searchItems.some((x) => x.stem.includes('三次交换报文'))).toBe(true);
+      expect(searchItems.some((x) => x.bankId === privBankId)).toBe(false);
+
+      const detailRes = await request(app)
+        .get(`/api/banks/${pubBankId}`)
+        .set('Authorization', `Bearer ${memberToken}`);
+      const qs = detailRes.body.questions as Array<{ id: string; stem: string }>;
+      const targetTcpQ = qs.find((x) => x.stem.includes('为何建立网络传输连接不能只握手两次'))!;
+      const mvccQ = qs.find((x) => x.stem.includes('MVCC'))!;
+
+      // 4. 举一反三库内相似真题推荐
+      const simRes = await request(app)
+        .get(`/api/practice/similar/${targetTcpQ.id}?limit=3`)
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(simRes.status).toBe(200);
+      expect(simRes.body.modeUsed).toBe('semantic');
+      expect((simRes.body.items as Array<{ stem: string }>).length).toBeGreaterThanOrEqual(1);
+      expect(simRes.body.items[0].stem).not.toContain('MVCC');
+
+      // 5. 错题语义薄弱知识点聚类 & 按 questionIds 专攻练习
+      await request(app)
+        .post('/api/practice/answer')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .send({ questionId: targetTcpQ.id, answer: 'B' });
+      await request(app)
+        .post('/api/practice/answer')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .send({ questionId: mvccQ.id, answer: 'B' });
+
+      const clusterRes = await request(app)
+        .get('/api/practice/weakness-clusters')
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(clusterRes.status).toBe(200);
+      expect(clusterRes.body.semanticAvailable).toBe(true);
+      const clusters = clusterRes.body.clusters as Array<{
+        label: string;
+        questionIds: string[];
+      }>;
+      expect(clusters.length).toBeGreaterThanOrEqual(2);
+
+      const focusedSession = await request(app)
+        .get(`/api/practice/session?bankId=all&mode=sequential&questionIds=${targetTcpQ.id}`)
+        .set('Authorization', `Bearer ${memberToken}`);
+      expect(focusedSession.status).toBe(200);
+      expect(focusedSession.body.questions).toHaveLength(1);
+      expect(focusedSession.body.questions[0].id).toBe(targetTcpQ.id);
+
+      // 6. AI 深度讲题 RAG：确认带参考解析注入到 Prompt 并返回 ragUsed: true
+      await request(app)
+        .put('/api/auth/admin/ai-config')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: 'sk-test-rag-key',
+          model: 'deepseek-chat',
+        });
+
+      let capturedPrompt = '';
+      setChatCompletionRunnerForTesting(async (_cfg, messages) => {
+        capturedPrompt = messages.map((m) => m.content).join('\n');
+        return {
+          content: JSON.stringify({
+            keyPoint: 'TCP 三次握手防历史失效连接',
+            analysis: '### 正确答案解析\n确认双向初始序列号。',
+            mnemonic: '三握定双向，防旧SYN',
+          }),
+          usage: { promptTokens: 120, completionTokens: 45, totalTokens: 165 },
+        };
+      });
+
+      const ragExplainRes = await request(app)
+        .post('/api/ai/explain')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .send({ questionId: targetTcpQ.id });
+      expect(ragExplainRes.status).toBe(200);
+      expect(ragExplainRes.body.ragUsed).toBe(true);
+      expect(ragExplainRes.body.ragReferencesCount).toBeGreaterThanOrEqual(1);
+      expect(capturedPrompt).toContain('BGE-M3 语义检索');
+      expect(capturedPrompt).toContain('双向序列号同步');
+    } finally {
+      setChatCompletionRunnerForTesting(null);
+      setEmbeddingRunnerForTesting(null);
+    }
+  });
+
+  it('适配含图/非标准排版 PDF：无冒号答案、括号选项、多空编号、讲义过滤与真实 34 页 PDF 冒烟', async () => {
+    const sampleText = [
+      '第一章 机器学习概述',
+      '1. 预测明天的气温属于？',
+      'A. 分类问题 B. 回归问题',
+      '答案 B',
+      '2. 预测是否胜诉属于？',
+      'A. 分类问题 B. 回归问题',
+      '答 案 A',
+      '3. 下列哪些属于监督学习？',
+      'A. 聚类',
+      'B. 回归',
+      'C. 分类',
+      '答案 C D',
+      '4. 概率题：',
+      'A P(y=1|x;θ)=0.6；B P(y=0|x;θ)=0.4',
+      'C. P(y=1|x;θ)=0.4；D. P(y=0|x;θ)=0.6',
+      '答案 C D',
+      '5. （多选）下列说法正确的是？',
+      '(A) 选项一 (B) 选项二',
+      '（C）选项三 （D）选项四',
+      '答案：A,C',
+      '6. 以下哪张图描述了决策边界？',
+      '![题图](/api/media/img-a)',
+      '![题图](/api/media/img-b)',
+      '![题图](/api/media/img-c)',
+      '![题图](/api/media/img-d)',
+      'A B C D',
+      '答案 B',
+      '7. 写出正则化逻辑回归代价函数',
+      'J(θ)=____(1)____',
+      '答案：',
+      '![题图](/api/media/ans-eq)',
+      '8. 交叉检验',
+      '![题图](/api/media/cross-val)',
+      '9.',
+      '![题图](/api/media/sklearn-note)',
+      '重要参数：criterion 决定不纯度的计算方法',
+      '1) entropy',
+      '2) gini',
+      '10. 逻辑回归模型',
+      '当正则化强度增大（即 C 逐渐变____(1)____），____(2)____压缩为 0，____(3)____不会取到 0，默认____(4)____',
+      '答案：小L1，L2，L2',
+    ].join('\n');
+
+    const drafts = parseStructuredText(sampleText);
+    // Q9 pure lecture note must be filtered, Q10 (with blanks + answer) must remain
+    expect(drafts.length).toBe(9);
+    expect(drafts.find((d) => d.stem.includes('criterion 决定不纯度'))).toBeUndefined();
+
+    // Q1..Q3 colon-less answers
+    expect(drafts[0].type).toBe('single');
+    expect(drafts[0].answer).toBe('B');
+    expect(drafts[1].answer).toBe('A');
+    expect(drafts[2].type).toBe('multiple');
+    expect(drafts[2].answer).toBe('CD');
+
+    // Q4 `A ...；B ...` inline options
+    expect(drafts[3].options.length).toBe(4);
+    expect(drafts[3].answer).toBe('CD');
+
+    // Q5 parenthesized `(A)` & `（C）` options + multiple
+    expect(drafts[4].type).toBe('multiple');
+    expect(drafts[4].options.map((o) => o.key)).toEqual(['A', 'B', 'C', 'D']);
+    expect(drafts[4].answer).toBe('AC');
+
+    // Q6 image-grid `A B C D` binding
+    expect(drafts[5].type).toBe('single');
+    expect(drafts[5].options.map((o) => o.content)).toEqual([
+      '![题图](/api/media/img-a)',
+      '![题图](/api/media/img-b)',
+      '![题图](/api/media/img-c)',
+      '![题图](/api/media/img-d)',
+    ]);
+    expect(drafts[5].answer).toBe('B');
+
+    // Q7 image-only answer -> short
+    expect(drafts[6].type).toBe('short');
+    expect(drafts[6].answer).toContain('/api/media/ans-eq');
+
+    // Q8 trailing solution screenshot separation
+    expect(drafts[7].type).toBe('short');
+    expect(drafts[7].stem).toBe('交叉检验');
+    expect(drafts[7].answer).toContain('/api/media/cross-val');
+
+    // Q10 kept with 4 normalized blanks
+    expect(drafts[8].type).toBe('fill');
+    expect(drafts[8].answer).toBe('小|L1|L2|L2');
+
+    // Multi-blank slot splitter edge cases
+    expect(splitFillAnswerSlots('小 L1，L2，L2', 4)).toEqual(['小', 'L1', 'L2', 'L2']);
+    expect(splitFillAnswerSlots('小L1，L2，L2', 4)).toEqual(['小', 'L1', 'L2', 'L2']);
+    expect(splitFillAnswerSlots('(1) a ; (2) b\nc ; (3) d', 3)).toEqual(['a', 'b c', 'd']);
+    expect(splitFillAnswerSlots('（5，（16，31），（54，199））', 1)).toEqual([
+      '（5，（16，31），（54，199））',
+    ]);
+
+    // Real PDF smoke test (runs when PRISMQ_SAMPLE_PDF_PATH is provided and exists)
+    const realPdfPath = (process.env.PRISMQ_SAMPLE_PDF_PATH || '').trim();
+    if (realPdfPath && fs.existsSync(realPdfPath)) {
+      const pdfBuf = fs.readFileSync(realPdfPath);
+      const shaMap = new Map<string, string>();
+      let seq = 0;
+      const parsed = await parsePdfDocumentBuffer(pdfBuf, '', {
+        imageStore: async ({ buffer, contentType, altText }) => {
+          const sha = crypto.createHash('sha256').update(buffer).digest('hex');
+          let url = shaMap.get(sha);
+          if (!url) {
+            seq += 1;
+            url = `/api/media/test-pdf-${seq}`;
+            shaMap.set(sha, url);
+          }
+          return {
+            id: `test-pdf-${seq}`,
+            url,
+            mimeType: contentType || 'image/png',
+            width: buffer.readUInt32BE(16),
+            height: buffer.readUInt32BE(20),
+            altText: altText || '题图',
+          };
+        },
+      });
+      const chapters = new Set(parsed.drafts.map((d) => d.chapterTitle).filter(Boolean));
+      const validDrafts = parsed.drafts.filter((d) => d.errors.length === 0);
+      const screenshotOptionDrafts = parsed.drafts.filter((d) => d.tags.includes('截图选项'));
+      expect(chapters.size).toBe(8);
+      expect(parsed.drafts.length).toBeGreaterThanOrEqual(55);
+      expect(parsed.extractedImages.length).toBeGreaterThanOrEqual(60);
+      expect(validDrafts.length).toBeGreaterThanOrEqual(50);
+      expect(screenshotOptionDrafts.length).toBe(14);
+    }
+  }, 30000);
+
+  it('导题决策者-执行者双模型架构：配置脱敏、权限隔离、三阶段规划/抽取/终审、降级容错与修题分流', async () => {
+    // 1. 管理员配置系统双模型（决策者强模型 + 执行者实惠模型），验证保存与脱敏
+    const putSys = await request(app)
+      .put('/api/auth/admin/ai-config')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-main-secret-1111',
+        model: 'deepseek-chat',
+        allowMemberUseSystemKey: true,
+        enableImportPlannerExecutor: true,
+        importPlanner: {
+          model: 'deepseek-reasoner',
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: 'sk-planner-secret-2222',
+        },
+        importExecutor: {
+          model: 'deepseek-v4.1-flash',
+        },
+      });
+    expect(putSys.status).toBe(200);
+    expect(putSys.body.aiConfig.enableImportPlannerExecutor).toBe(true);
+    expect(putSys.body.aiConfig.dualModelConfigured).toBe(true);
+    expect(putSys.body.aiConfig.importPlanner.apiKey).toContain('****');
+    expect(putSys.body.aiConfig.importPlanner.apiKey).not.toContain('planner-secret');
+
+    // 重新提交脱敏 Key 时应保留既有真实 Key
+    const putKeep = await request(app)
+      .put('/api/auth/admin/ai-config')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: putSys.body.aiConfig.apiKey,
+        model: 'deepseek-chat',
+        enableImportPlannerExecutor: true,
+        importPlanner: {
+          model: 'deepseek-reasoner',
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKey: putSys.body.aiConfig.importPlanner.apiKey,
+        },
+        importExecutor: {
+          model: 'deepseek-v4.1-flash',
+        },
+      });
+    expect(putKeep.status).toBe(200);
+    expect(putKeep.body.aiConfig.importPlanner.apiKey).toContain('****');
+
+    // 2. 普通成员（未配个人 Key）只可见 dualModelImportAvailable: true，严禁泄露上游模型名或 Key
+    const clearMemberAi = await request(app)
+      .put('/api/auth/settings')
+      .set('Authorization', `Bearer ${memberToken}`)
+      .send({ clearPersonalAiKey: true });
+    expect(clearMemberAi.status).toBe(200);
+    const sysMemberToken = memberToken;
+    const memberMe = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${sysMemberToken}`);
+    expect(memberMe.status).toBe(200);
+    expect(memberMe.body.user.hasPersonalAiKey).toBe(false);
+    expect(memberMe.body.user.dualModelImportAvailable).toBe(true);
+    expect(JSON.stringify(memberMe.body.user)).not.toContain('deepseek-reasoner');
+    expect(JSON.stringify(memberMe.body.user)).not.toContain('deepseek-v4.1-flash');
+
+    const callTrace: Array<{ model: string; prompt: string }> = [];
+    try {
+      // 3. 验证三阶段：有错题时触发 Phase 1 (Planner) -> Phase 2 (Executor) -> Phase 3 (Planner 仅修错题)
+      setChatCompletionRunnerForTesting(async (cfg, messages) => {
+        const joined = messages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('\n');
+        callTrace.push({ model: cfg.model, prompt: joined });
+
+        if (joined.includes('总规划师')) {
+          return {
+            content: JSON.stringify({
+              documentProfile: '机器学习混合试卷（含讲义干扰与缺答案题）',
+              recommendedChunkSize: 1600,
+              chapterStructure: ['第一章 概论'],
+              skipPatterns: ['跳过重要参数讲义说明'],
+              questionBoundaryRule: '按 1./2. 切题',
+              answerMappingRule: '提取行尾答案',
+              typeInferenceRule: '多选项为 single',
+              specialDirectives: ['保留所有 ![题图] 标记'],
+              needPlannerReview: true,
+            }),
+            usage: { promptTokens: 200, completionTokens: 90, totalTokens: 290 },
+          };
+        }
+
+        if (joined.includes('待清洗转换的文本块')) {
+          return {
+            content: JSON.stringify({
+              schemaVersion: 'kaoshibao.qbank.v1',
+              questions: [
+                {
+                  sourceNumber: 1,
+                  type: 'single',
+                  stem: 'HTTP 默认端口是？',
+                  options: [
+                    { key: 'A', content: '80' },
+                    { key: 'B', content: '443' },
+                  ],
+                  answer: 'A',
+                  explanation: 'HTTP 使用 80 端口',
+                  chapterTitle: '第一章 概论',
+                },
+                {
+                  sourceNumber: 2,
+                  type: 'single',
+                  stem: 'HTTPS 默认端口是？',
+                  options: [
+                    { key: 'A', content: '80' },
+                    { key: 'B', content: '443' },
+                  ],
+                  answer: '', // 故意留空，验证仅这道错题触发 Phase 3 决策者终审
+                  explanation: '',
+                  chapterTitle: '第一章 概论',
+                },
+              ],
+            }),
+            usage: { promptTokens: 500, completionTokens: 220, totalTokens: 720 },
+          };
+        }
+
+        // Phase 3: 决策者终审修复
+        return {
+          content: JSON.stringify({
+            repaired: [
+              {
+                index: 1,
+                type: 'single',
+                stem: 'HTTPS 默认端口是？',
+                options: [
+                  { key: 'A', content: '80' },
+                  { key: 'B', content: '443' },
+                ],
+                answer: 'B',
+                explanation: 'HTTPS 默认使用 443 端口',
+              },
+            ],
+          }),
+          usage: { promptTokens: 180, completionTokens: 80, totalTokens: 260 },
+        };
+      });
+
+      const extractRes = await request(app)
+        .post('/api/ai/extract')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          rawText: '第一章 概论\n1. HTTP 默认端口是？\nA. 80 B. 443 答案：A\n2. HTTPS 默认端口是？\nA. 80 B. 443',
+          autoGenerateExplanation: true,
+        });
+
+      expect(extractRes.status).toBe(200);
+      expect(extractRes.body.modelUsed).toContain('deepseek-reasoner');
+      expect(extractRes.body.modelUsed).toContain('deepseek-v4.1-flash');
+      expect(extractRes.body.dualModel.enabled).toBe(true);
+      expect(extractRes.body.dualModel.plannerCalls).toBe(2); // 规划 1 次 + 终审 1 次
+      expect(extractRes.body.dualModel.executorCalls).toBe(1);
+      expect(extractRes.body.dualModel.reviewedCount).toBe(1);
+      expect(extractRes.body.dualModel.plannerTokens).toBe(550);
+      expect(extractRes.body.dualModel.executorTokens).toBe(720);
+      expect(extractRes.body.summary.validCount).toBe(2);
+      expect(extractRes.body.drafts[1].answer).toBe('B');
+
+      // 确认执行者 Prompt 注入了决策者规划方案
+      const executorCall = callTrace.find((c) => c.prompt.includes('待清洗转换的文本块'));
+      expect(executorCall?.model).toBe('deepseek-v4.1-flash');
+      expect(executorCall?.prompt).toContain('决策者制定的本文档抽取方案');
+      expect(executorCall?.prompt).toContain('跳过重要参数讲义说明');
+      // 确认终审仅送了报错题 Q2 给决策者
+      const reviewCall = callTrace.find((c) => c.prompt.includes('待修复试题列表'));
+      expect(reviewCall?.model).toBe('deepseek-reasoner');
+      expect(reviewCall?.prompt).toContain('HTTPS 默认端口是');
+      expect(reviewCall?.prompt).not.toContain('HTTP 默认端口是');
+
+      // 普通成员调用接口：模型名应脱敏
+      const memberExtract = await request(app)
+        .post('/api/ai/extract')
+        .set('Authorization', `Bearer ${sysMemberToken}`)
+        .send({ rawText: '1. HTTP 默认端口是？\nA. 80 B. 443 答案：A' });
+      expect(memberExtract.status).toBe(200);
+      expect(memberExtract.body.modelUsed).toBe('系统双模型协作');
+      expect(memberExtract.body.dualModel.plannerModel).toBe('系统决策者模型');
+      expect(memberExtract.body.dualModel.executorModel).toBe('系统执行者模型');
+
+      // 4. 验证无错题时跳过 Phase 3（Planner 仅调用 1 次）
+      callTrace.length = 0;
+      setChatCompletionRunnerForTesting(async (cfg, messages) => {
+        const joined = messages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('\n');
+        callTrace.push({ model: cfg.model, prompt: joined });
+        if (joined.includes('总规划师')) {
+          return {
+            content: JSON.stringify({
+              documentProfile: '规范单选试卷',
+              recommendedChunkSize: 2400,
+              chapterStructure: [],
+              skipPatterns: [],
+              questionBoundaryRule: '按题号',
+              answerMappingRule: '内联答案',
+              typeInferenceRule: 'single',
+              specialDirectives: [],
+              needPlannerReview: true,
+            }),
+          };
+        }
+        return {
+          content: JSON.stringify({
+            schemaVersion: 'kaoshibao.qbank.v1',
+            questions: [
+              {
+                sourceNumber: 1,
+                type: 'single',
+                stem: 'SSH 默认端口是？',
+                options: [
+                  { key: 'A', content: '22' },
+                  { key: 'B', content: '21' },
+                ],
+                answer: 'A',
+                explanation: 'SSH 默认 22',
+              },
+            ],
+          }),
+        };
+      });
+      const cleanRes = await aiExtractQuestionsFromText(
+        { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'deepseek-chat', source: 'system' },
+        '1. SSH 默认端口是？ A. 22 B. 21 答案：A',
+        {
+          usePlannerExecutor: true,
+          plannerConfig: { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'planner-pro', source: 'system' },
+          executorConfig: { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'executor-lite', source: 'system' },
+        }
+      );
+      expect(cleanRes.dualModel?.plannerCalls).toBe(1);
+      expect(cleanRes.dualModel?.executorCalls).toBe(1);
+      expect(cleanRes.dualModel?.reviewedCount).toBe(0);
+
+      // 5. 验证决策者规划异常时安全降级回执行者，不中断导题
+      setChatCompletionRunnerForTesting(async (cfg, messages) => {
+        const joined = messages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('\n');
+        if (joined.includes('总规划师')) {
+          throw new Error('planner timeout');
+        }
+        return {
+          content: JSON.stringify({
+            schemaVersion: 'kaoshibao.qbank.v1',
+            questions: [
+              {
+                sourceNumber: 1,
+                type: 'boolean',
+                stem: 'TCP 是面向连接的协议。',
+                options: [
+                  { key: 'A', content: '正确' },
+                  { key: 'B', content: '错误' },
+                ],
+                answer: 'A',
+                explanation: 'TCP 需三次握手',
+              },
+            ],
+          }),
+        };
+      });
+      const fallbackRes = await aiExtractQuestionsFromText(
+        { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'deepseek-chat', source: 'system' },
+        '1. TCP 是面向连接的协议。 答案：正确',
+        {
+          usePlannerExecutor: true,
+          plannerConfig: { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'planner-pro', source: 'system' },
+          executorConfig: { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'executor-lite', source: 'system' },
+        }
+      );
+      expect(fallbackRes.drafts.length).toBe(1);
+      expect(fallbackRes.dualModel?.plan?.fallbackReason).toContain('planner timeout');
+      expect(fallbackRes.dualModel?.plannerCalls).toBe(0);
+      expect(fallbackRes.dualModel?.executorCalls).toBe(1);
+
+      // 6. 验证 aiRepairQuestions 双模型分流（报错题 -> Planner，仅缺解析合格题 -> Executor）
+      const repairCalls: Array<{ model: string; prompt: string }> = [];
+      setChatCompletionRunnerForTesting(async (cfg, messages) => {
+        const joined = messages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('\n');
+        repairCalls.push({ model: cfg.model, prompt: joined });
+        if (cfg.model === 'planner-pro') {
+          return {
+            content: JSON.stringify({
+              repaired: [
+                {
+                  index: 0,
+                  type: 'single',
+                  stem: '缺答案的题',
+                  options: [{ key: 'A', content: '对' }, { key: 'B', content: '错' }],
+                  answer: 'A',
+                  explanation: '强模型推导解析',
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          content: JSON.stringify({
+            repaired: [
+              {
+                index: 1,
+                type: 'single',
+                stem: '仅缺解析的题',
+                options: [{ key: 'A', content: '对' }, { key: 'B', content: '错' }],
+                answer: 'B',
+                explanation: '实惠模型补解析',
+              },
+            ],
+          }),
+        };
+      });
+      const mixedDrafts = validateDraftBatch([
+        {
+          type: 'single',
+          stem: '缺答案的题',
+          options: [{ key: 'A', content: '对' }, { key: 'B', content: '错' }],
+          answer: '',
+          explanation: '',
+        },
+        {
+          type: 'single',
+          stem: '仅缺解析的题',
+          options: [{ key: 'A', content: '对' }, { key: 'B', content: '错' }],
+          answer: 'B',
+          explanation: '',
+        },
+      ]).drafts;
+      const repairedRes = await aiRepairQuestions(
+        { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'deepseek-chat', source: 'system' },
+        mixedDrafts,
+        {
+          plannerConfig: { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'planner-pro', source: 'system' },
+          executorConfig: { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'k', model: 'executor-lite', source: 'system' },
+        }
+      );
+      expect(repairedRes.plannerCalls).toBe(1);
+      expect(repairedRes.executorCalls).toBe(1);
+      expect(repairCalls.find((c) => c.model === 'planner-pro')?.prompt).toContain('缺答案的题');
+      expect(repairCalls.find((c) => c.model === 'executor-lite')?.prompt).toContain('仅缺解析的题');
+      expect(repairedRes.summary.validCount).toBe(2);
+    } finally {
+      setChatCompletionRunnerForTesting(null);
+    }
+  });
+
+  it('文档泛化加固与面向用户脱敏：非标表头、英文 Answer Key、区间答案、超星脏复制、Markdown/代码隔离、纯讲义防误提与视觉分流脱敏', async () => {
+    // 1. 公考年份前缀
+    const civil = parseStructuredText(
+      `第 1 页 共 3 页\n内部资料严禁外传\n（2024年国考）1、下列不属于物权的是？（  B  ）\nA. 所有权\nB. 债权\nC. 用益物权\nD. 担保物权\n【解析】债权属于请求权。`
+    );
+    expect(civil.length).toBe(1);
+    expect(civil[0].answer).toBe('B');
+
+    // 2. 共用题干 + 区间紧凑答案
+    const shared = parseStructuredText(
+      `综合测验\n（1~2题共用题干）患者男，62岁，突发胸痛。\n1. 最可能诊断？\nA、心梗 B、心包炎\n2. 首选治疗？\nA、PCI B、观察\n参考答案：\n1-2: AA`
+    );
+    expect(shared.length).toBe(2);
+    expect(shared[0].stem).toContain('62岁');
+    expect(shared[1].stem).toContain('62岁');
+    expect(shared[0].answer).toBe('A');
+    expect(shared[1].answer).toBe('A');
+
+    // 3. 英文试卷小写选项 + True/False + Answer Key
+    const eng = parseStructuredText(
+      `Part I Multiple Choice\n1. Default HTTPS port?\na) 80\nb) 443\nc) 22\nPart II True or False\n2. TCP is connection-oriented.\nAnswer Key\n1. B\n2. True`
+    );
+    expect(eng.length).toBe(2);
+    expect(eng[0].type).toBe('single');
+    expect(eng[0].options.length).toBe(3);
+    expect(eng[0].answer).toBe('B');
+    expect(eng[1].type).toBe('boolean');
+    expect(eng[1].answer).toBe('A');
+
+    // 4. 超星学习通脏复制（我的答案 vs 正确答案 + 第一空/第二空 + 得分）
+    const cx = parseStructuredText(
+      `1. (单选题, 2.0分) OSI 负责端到端传输的是？\nA. 网络层\nB. 传输层\n我的答案: A  正确答案: B  得分: 0.0分\nAI解析：传输层提供端到端服务。\n2. (填空题, 4.0分) 可靠协议是____，轻量协议是____。\n我的答案: 第一空: IP 第二空: UDP\n正确答案: 第一空: TCP 第二空: UDP\n得分: 2.0分`
+    );
+    expect(cx.length).toBe(2);
+    expect(cx[0].type).toBe('single');
+    expect(cx[0].answer).toBe('B');
+    expect(cx[0].explanation).toContain('传输层');
+    expect(cx[1].type).toBe('fill');
+    expect(cx[1].answer).toBe('TCP|UDP');
+
+    // 5. Markdown 面试题库（### 1. + - [x] + <details> + 代码围栏隔离）
+    const md = parseStructuredText(
+      `# 面试题\n### 1. 以下代码输出？\n\`\`\`js\n// 1. 假题干\nconsole.log("A. 假选项");\n\`\`\`\n- [x] A. 假选项\n- [ ] B. 无\n### 2. MySQL 默认隔离级别？\nA. RU\nB. RC\nC. RR\n<details><summary>查看答案</summary>答案：C</details>\n### 3. 容器优势？\n- [x] A. 轻量\n- [ ] B. 笨重\n- [x] C. 可移植`
+    );
+    expect(md.length).toBe(3);
+    expect(md[0].type).toBe('single');
+    expect(md[0].answer).toBe('A');
+    expect(md[0].options.length).toBe(2);
+    expect(md[1].answer).toBe('C');
+    expect(md[2].type).toBe('multiple');
+    expect(md[2].answer).toBe('AC');
+
+    // 6. 非标列名 Word 表格 & Excel（题面 / 题目内容 / 标答）
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['试题类型', '题面', '选项1', '选项2', '标答'],
+        ['单选', 'Linux 根目录？', '~', '/', 'B'],
+      ]),
+      '基础'
+    );
+    const xlsxBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    const excelDrafts = parseSpreadsheetBuffer(xlsxBuf, '.xlsx');
+    expect(excelDrafts.length).toBe(1);
+    expect(excelDrafts[0].answer).toBe('B');
+
+    const tblDrafts = parseWordTablesFromHtml(
+      `<table><tr><th>题目内容</th><th>A</th><th>B</th><th>标答</th></tr><tr><td>Python 定义函数？</td><td>fn</td><td>def</td><td>B</td></tr></table>`
+    );
+    expect(tblDrafts.length).toBe(1);
+    expect(tblDrafts[0].answer).toBe('B');
+
+    // 7. 纯讲义大纲防误提 & 数学表格不误包 python
+    const lecture = parseStructuredText(
+      `# 第三章 概述\n## 3.1 监督学习\n监督学习是指从有标签数据中学习映射函数的过程。\n## 3.2 无监督学习\n无监督学习处理无标签数据，典型算法有 PCA。`
+    );
+    expect(lecture.length).toBe(0);
+
+    const mathTable = parseStructuredText(
+      `1. 神经网络常用激活函数及其导数\nSigmoid h(z)=1/(1+exp(-z)) h'(z)=h(z)(1-h(z))\n答案：详见上表`
+    );
+    expect(mathTable.length).toBe(1);
+    expect(mathTable[0].stem).not.toContain('```python');
+
+    // 8. 视觉结果脱敏：普通用户不泄露模型名与上游错误细节；管理员保留
+    const rawTriage = {
+      totalImages: 3,
+      embeddedCount: 1,
+      ocrCount: 2,
+      hybridCount: 0,
+      modelUsed: 'kimi-k3.1-pro',
+      fallbackNotice: 'upstream http://192.168.2.1:8788 failed with sk-secret',
+    };
+    const memberSafe = sanitizeImageTriageForRole(rawTriage, 'member');
+    expect(memberSafe.modelUsed).toBeUndefined();
+    expect(JSON.stringify(memberSafe)).not.toContain('kimi-k3.1-pro');
+    expect(JSON.stringify(memberSafe)).not.toContain('192.168.2.1');
+    expect(JSON.stringify(memberSafe)).not.toContain('sk-secret');
+    expect(sanitizeImageTriageForRole(rawTriage, 'admin').modelUsed).toBe('kimi-k3.1-pro');
+
+    // 9. 验证非管理员上传单图走 /api/import/extract-raw 时 modelUsed 脱敏
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    setAiVisionRunnerForTesting(async () => ({
+      modelUsed: 'kimi-k3.1-pro',
+      questions: [
+        {
+          imageMode: 'ocr',
+          imageIndices: [],
+          type: 'single',
+          stem: '测试图片题？',
+          options: [
+            { key: 'A', content: '对的' },
+            { key: 'B', content: '错的' },
+          ],
+          answer: 'A',
+          explanation: '解析',
+        },
+      ],
+    }));
+    try {
+      const memUpload = await request(app)
+        .post('/api/import/extract-raw')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', tinyPng, { filename: 'q_test.png', contentType: 'image/png' });
+      expect(memUpload.status).toBe(200);
+      expect(memUpload.body.imageTriage.ocrCount).toBe(1);
+      expect(memUpload.body.imageTriage.modelUsed).toBeUndefined();
+      expect(JSON.stringify(memUpload.body.imageTriage)).not.toContain('kimi-k3.1-pro');
+
+      const adminTriage = await autoTriageUploadedImport(db, {
+        buffer: tinyPng,
+        filename: 'q_test2.png',
+        userId: undefined,
+      });
+      expect(adminTriage.imageTriage.modelUsed).toBe('kimi-k3.1-pro');
+    } finally {
+      setAiVisionRunnerForTesting(null);
+    }
+  });
+
+  it('65. universal table parsing, word inner table conversion, green-dot neutralization, option batch vision, and parse-file sanitization', async () => {
+    // 1. Markdown 管道表格（含对齐符与转义竖线）
+    const mdSegs = parseRichSegments(
+      `请看下表：\n| 激活函数 | 表达式 | 导数 |\n| :--- | :---: | ---: |\n| Sigmoid | 1/(1+e^-z) | s(1-s) |\n| ReLU | max(0, x) | x>0?1:0 |`
+    );
+    const mdTable = mdSegs.find((s) => s.type === 'table');
+    expect(mdTable?.table?.headers).toEqual(['激活函数', '表达式', '导数']);
+    expect(mdTable?.table?.alignments).toEqual(['left', 'center', 'right']);
+    expect(mdTable?.table?.rows.length).toBe(2);
+
+    // 2. TSV 制表符表格 & 不误判为代码块
+    const tsvSegs = parseRichSegments(
+      `ID\t年龄\t有工作\t有自己的房子\t类别\n1\t青年\t否\t否\t否\n2\t青年\t否\t否\t否\n3\t中年\t是\t是\t是`
+    );
+    expect(tsvSegs.some((s) => s.type === 'code')).toBe(false);
+    const tsvTable = tsvSegs.find((s) => s.type === 'table');
+    expect(tsvTable?.table?.headers.length).toBe(5);
+    expect(tsvTable?.table?.rows.length).toBe(3);
+
+    // 3. 空格对齐数据表格
+    const spaceSegs = parseRichSegments(
+      `根据下列贷款数据集计算信息增益：\nID 年龄 有工作 有自己的房子 类别\n1 青年 否 否 否\n2 青年 是 否 是\n3 中年 否 是 是`
+    );
+    const spaceTable = spaceSegs.find((s) => s.type === 'table');
+    expect(spaceTable?.table?.headers).toEqual(['ID', '年龄', '有工作', '有自己的房子', '类别']);
+    expect(spaceTable?.table?.rows.length).toBe(3);
+
+    // 4. 防误判：普通选项行与英文散文不应被识别为表格
+    const choiceSegs = parseRichSegments(
+      `1. 请选择正确说法\nA. 第一项 正确 选项\nB. 第二项 错误 选项\nC. 第三项 未知 选项`
+    );
+    expect(choiceSegs.some((s) => s.type === 'table')).toBe(false);
+
+    const proseSegs = parseRichSegments(
+      `the quick brown fox jumps\nover every lazy sleeping dog\nwhile bright warm sunlight falls`
+    );
+    expect(proseSegs.some((s) => s.type === 'table')).toBe(false);
+
+    // 5. Word 内嵌 HTML 表格转为标准 Markdown 管道表格（保留 < 比较符）
+    const wordText = htmlToStructuredTextWithImages(
+      `<p>1. 根据下表作答：</p><table><tr><th>算法</th><th>复杂度</th></tr><tr><td>二分</td><td>O(log n)</td></tr><tr><td>阈值</td><td>x &lt; 5</td></tr></table><p>答案：A</p>`
+    );
+    expect(wordText).toContain('| 算法 | 复杂度 |');
+    expect(wordText).toContain('| --- | --- |');
+    expect(wordText).toContain('x < 5');
+
+    // 6. 绿点防剧透像素脱敏：脱敏后 detectOptionScreenshotFromRgba 必须返回 null
+    const width = 160;
+    const height = 80;
+    const rgba = new Uint8Array(width * height * 4);
+    rgba.fill(255); // 白色背景
+    const drawBand = (y0: number, y1: number, isGreen: boolean) => {
+      for (let y = y0; y <= y1; y += 1) {
+        for (let x = 14; x <= 28; x += 1) {
+          const o = (y * width + x) * 4;
+          if (isGreen) {
+            rgba[o] = 34;
+            rgba[o + 1] = 197;
+            rgba[o + 2] = 94;
+          } else {
+            rgba[o] = 120;
+            rgba[o + 1] = 120;
+            rgba[o + 2] = 120;
+          }
+          rgba[o + 3] = 255;
+        }
+      }
+    };
+    drawBand(10, 24, true);
+    drawBand(42, 56, false);
+    const beforeDet = detectOptionScreenshotFromRgba({ data: rgba, width, height });
+    expect(beforeDet).toEqual({ optionCount: 2, answer: 'A' });
+    const neutralized = neutralizeOptionScreenshotRgba({ data: rgba, width, height });
+    const afterDet = detectOptionScreenshotFromRgba({ data: neutralized, width, height });
+    expect(afterDet).toBeNull();
+    // 原缓冲未遭修改
+    expect(detectOptionScreenshotFromRgba({ data: rgba, width, height })).toEqual({
+      optionCount: 2,
+      answer: 'A',
+    });
+
+    // 7. 批量选项识别：/api/import/parse-file 成员响应必须脱敏 modelUsed
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    setAiVisionRunnerForTesting(async () => ({
+      modelUsed: 'kimi-k3.1-pro',
+      questions: [
+        {
+          imageMode: 'ocr',
+          imageIndices: [],
+          type: 'boolean',
+          stem: 'Sigmoid激活函数可能会导致梯度消失；然而Tanh激活函数不会导致这个问题',
+          options: [
+            { key: 'A', content: '正确' },
+            { key: 'B', content: '错误' },
+          ],
+          answer: 'B',
+          explanation: 'Tanh 同样存在梯度消失问题。',
+        },
+      ],
+    }));
+    setAiOptionBatchRunnerForTesting(async ({ items }) => ({
+      modelUsed: 'kimi-k3.1-pro',
+      items: items.map((it) => ({
+        itemIndex: it.itemIndex,
+        imageMode: 'ocr',
+        type: 'boolean',
+        options: [
+          { key: 'A', content: '正确' },
+          { key: 'B', content: '错误' },
+        ],
+        answer: 'B',
+      })),
+    }));
+    try {
+      const memParseRes = await request(app)
+        .post('/api/import/parse-file')
+        .set('Authorization', `Bearer ${memberToken}`)
+        .attach('file', tinyPng, { filename: 'q_batch_test.png', contentType: 'image/png' });
+      expect(memParseRes.status).toBe(200);
+      expect(memParseRes.body.imageTriage.modelUsed).toBeUndefined();
+      expect(JSON.stringify(memParseRes.body.imageTriage)).not.toContain('kimi-k3.1-pro');
+      expect(memParseRes.body.drafts[0].type).toBe('boolean');
+      expect(memParseRes.body.drafts[0].answer).toBe('B');
+    } finally {
+      setAiVisionRunnerForTesting(null);
+      setAiOptionBatchRunnerForTesting(null);
+    }
+  });
+
+  it('66. nativeAccel C++17 / TS fallback parity and /api/health nativeAccel metadata', async () => {
+    const status = getNativeCoreStatus();
+    expect(typeof status.loaded).toBe('boolean');
+    expect(typeof status.version).toBe('string');
+
+    // 1. L2 normalization & cosine similarity
+    const n1 = nativeNormalizeVectorL2([3, 4]);
+    expect(Math.abs(n1[0] - 0.6)).toBeLessThan(1e-5);
+    expect(Math.abs(n1[1] - 0.8)).toBeLessThan(1e-5);
+    expect(Math.abs(nativeCosineSimilarityNormalized(n1, n1) - 1)).toBeLessThan(1e-5);
+    expect(nativeCosineSimilarityNormalized(n1, new Float32Array([1]))).toBe(0);
+
+    // 2. Batch cosine Top-K
+    const toB64 = (arr: number[]) => {
+      const f = nativeNormalizeVectorL2(arr);
+      return Buffer.from(f.buffer, f.byteOffset, f.byteLength).toString('base64');
+    };
+    const cands = [toB64([1, 0]), toB64([0.6, 0.8]), toB64([0, 1]), ''];
+    const topK = nativeBatchCosineTopK(nativeNormalizeVectorL2([1, 0]), cands, 0.5, 2);
+    expect(topK.length).toBe(2);
+    expect(topK[0].index).toBe(0);
+    expect(Math.abs(topK[0].score - 1)).toBeLessThan(1e-5);
+    expect(topK[1].index).toBe(1);
+    expect(Math.abs(topK[1].score - 0.6)).toBeLessThan(1e-5);
+
+    // 3. Greedy vector clustering
+    const clusters = nativeClusterVectorsGreedy(
+      [toB64([1, 0]), toB64([0.99, 0.14]), '', toB64([0, 1])],
+      0.85
+    );
+    expect(clusters).toEqual([[0, 1], [3]]);
+
+    // 4. RGBA screenshot detect / neutralize / PNG encode
+    const width = 160;
+    const height = 80;
+    const rgba = new Uint8Array(width * height * 4);
+    rgba.fill(255);
+    const paint = (y0: number, y1: number, isGreen: boolean) => {
+      for (let y = y0; y <= y1; y += 1) {
+        for (let x = 14; x <= 28; x += 1) {
+          const o = (y * width + x) * 4;
+          rgba[o] = isGreen ? 34 : 120;
+          rgba[o + 1] = isGreen ? 197 : 120;
+          rgba[o + 2] = isGreen ? 94 : 120;
+          rgba[o + 3] = 255;
+        }
+      }
+    };
+    paint(10, 24, true);
+    paint(42, 56, false);
+
+    const detBefore = nativeDetectOptionScreenshotFromRgba(rgba, width, height, () =>
+      detectOptionScreenshotFromRgba({ data: rgba, width, height })
+    );
+    expect(detBefore).toEqual({ optionCount: 2, answer: 'A' });
+    const safeRgba = nativeNeutralizeOptionScreenshotRgba(rgba, width, height, () =>
+      neutralizeOptionScreenshotRgba({ data: rgba, width, height })
+    );
+    const detAfter = detectOptionScreenshotFromRgba({ data: safeRgba, width, height });
+    expect(detAfter).toBeNull();
+    // Original buffer untouched
+    expect(detectOptionScreenshotFromRgba({ data: rgba, width, height })).toEqual({
+      optionCount: 2,
+      answer: 'A',
+    });
+
+    const pngBuf = nativeEncodeRgbaToPng(rgba, width, height, () =>
+      encodeRgbaToPng(rgba, width, height)
+    );
+    expect(pngBuf[0]).toBe(0x89);
+    expect(pngBuf[1]).toBe(0x50);
+    expect(pngBuf[2]).toBe(0x4e);
+    expect(pngBuf[3]).toBe(0x47);
+
+    // 5. compareZoj parity (internally dispatches through nativeCompareZoj)
+    expect(compareZoj('hello  \nworld\n', 'hello\r\nworld').status).toBe('AC');
+    expect(compareZoj('1 2', '12').status).toBe('PE');
+    expect(compareZoj('a\nb', 'a\nc').detail).toContain('第 2 行');
+
+    // 6. /api/health exposes nativeAccel without breaking existing contract
+    const healthRes = await request(app).get('/api/health');
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.body.status).toBe('ok');
+    expect(healthRes.body.dbEngine).toBeDefined();
+    expect(healthRes.body.nativeAccel).toBeDefined();
+    expect(typeof healthRes.body.nativeAccel.loaded).toBe('boolean');
   });
 });

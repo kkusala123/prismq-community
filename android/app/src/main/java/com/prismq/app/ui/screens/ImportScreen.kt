@@ -483,10 +483,10 @@ fun ImportScreen(
                     KsbCard {
                         Text("规则直导（免 AI · 秒级解析）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text("支持 .xlsx / .xls / .csv / .docx / .json 或规则文本。", fontSize = 12.sp, color = palette.textSecondary)
+                        Text("支持 .docx（含图/编程/程序判断）/ .xlsx / .csv / 图片(.png/.jpg) 或规则文本。", fontSize = 12.sp, color = palette.textSecondary)
                         Spacer(modifier = Modifier.height(10.dp))
                         KsbPrimaryButton(
-                            text = if (pickedFilename.isNotBlank()) "换选文件 ($pickedFilename)" else "选择手机文件 (.xlsx / .docx / .csv)",
+                            text = if (pickedFilename.isNotBlank()) "换选文件 ($pickedFilename)" else "选择手机文件 (.docx / .xlsx / 图片)",
                             loading = busy,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = { directFilePicker.launch(arrayOf("*/*")) }
@@ -683,16 +683,40 @@ fun ImportScreen(
                             if (d.options.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 d.options.forEach { opt ->
-                                    Text("${opt.key}. ${opt.content}", fontSize = 12.sp, color = palette.textSecondary)
+                                    if (opt.content.contains("![") || opt.content.contains("```")) {
+                                        FormattedContentText(
+                                            text = "${opt.key}. ${opt.content}",
+                                            fontSize = 12.sp,
+                                            lineHeight = 18.sp,
+                                            color = palette.textSecondary
+                                        )
+                                    } else {
+                                        Text("${opt.key}. ${opt.content}", fontSize = 12.sp, color = palette.textSecondary)
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "答案：${d.answer.ifBlank { "未设置（点击修复）" }}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (d.answer.isBlank()) palette.error else palette.success
-                            )
+                            if (d.answer.contains("![") || d.answer.contains("```") || d.answer.contains('\n')) {
+                                Text(
+                                    text = "答案：",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.success
+                                )
+                                FormattedContentText(
+                                    text = d.answer,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
+                                    color = palette.success
+                                )
+                            } else {
+                                Text(
+                                    text = "答案：${d.answer.ifBlank { "未设置（点击修复）" }}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (d.answer.isBlank()) palette.error else palette.success
+                                )
+                            }
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 package com.prismq.app.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -108,6 +109,11 @@ fun SettingsScreen(
 
     var oldPwd by remember { mutableStateOf("") }
     var newPwd by remember { mutableStateOf("") }
+
+    var expandPersonalAi by remember { mutableStateOf(false) }
+    var expandSystemAi by remember { mutableStateOf(false) }
+    var expandPassword by remember { mutableStateOf(false) }
+    var expandMultiPlatform by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var snackbarIsError by remember { mutableStateOf(false) }
@@ -220,6 +226,22 @@ fun SettingsScreen(
                     ) {
                         Text("黑夜模式（Obsidian）", fontSize = 13.sp, color = palette.textPrimary)
                         Switch(checked = viewModel.darkMode, onCheckedChange = { viewModel.setDarkModeEnabled(it) })
+                    }
+                    if (viewModel.currentUser?.role == "admin") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("PTA 风味主题（管理员测试版）", fontSize = 13.sp, color = palette.textPrimary)
+                                Text("学术评测蓝配色，仅管理员可见试用", fontSize = 11.sp, color = palette.textMuted)
+                            }
+                            Switch(
+                                checked = viewModel.effectivePtaTheme,
+                                onCheckedChange = { viewModel.setPtaThemeEnabled(it) }
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -349,150 +371,77 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. 个人 AI 接口配置
+            // 4. 个人 AI 接口配置（默认折叠精简显示）
             item(key = "personal_ai") {
+                val personalConfigured = user?.hasPersonalAiKey == true || personalKey.isNotBlank()
                 KsbCard {
-                    Text("个人 AI API 配置（可选）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text("仅用于您个人账号的 AI 功能，与其他用户隔离。", fontSize = 12.sp, color = palette.textSecondary)
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = personalBaseUrl,
-                        onValueChange = { personalBaseUrl = it },
-                        label = { Text("Base URL") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = personalModel,
-                        onValueChange = { personalModel = it },
-                        label = { Text("模型名称") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = personalKey,
-                        onValueChange = { personalKey = it },
-                        label = { Text("个人 API Key") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        KsbOutlineButton(
-                            text = "测试连接",
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                scope.launch {
-                                    try {
-                                        val res = viewModel.api().testAiConnection(
-                                            AiTestRequest(
-                                                scope = "personal",
-                                                baseUrl = personalBaseUrl.trim(),
-                                                apiKey = personalKey.trim(),
-                                                model = personalModel.trim()
-                                            )
-                                        )
-                                        if (res.ok) showFeedback("个人 AI 连通成功 (${res.latencyMs}ms)")
-                                        else showFeedback(res.error.ifBlank { "测试失败" }, isError = true)
-                                    } catch (e: Exception) {
-                                        showFeedback(ApiClient.parseError(e), isError = true)
-                                    }
-                                }
-                            }
-                        )
-                        KsbPrimaryButton(
-                            text = "保存个人 AI",
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                scope.launch {
-                                    try {
-                                        val res = viewModel.api().updateSettings(
-                                            UpdateSettingsRequest(
-                                                aiConfig = PersonalAiConfigDto(
-                                                    baseUrl = personalBaseUrl.trim(),
-                                                    apiKey = personalKey.trim(),
-                                                    model = personalModel.trim()
-                                                )
-                                            )
-                                        )
-                                        viewModel.replaceUser(res.user)
-                                        showFeedback("个人 AI 配置已保存")
-                                    } catch (e: Exception) {
-                                        showFeedback(ApiClient.parseError(e), isError = true)
-                                    }
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-
-            if (isAdmin) {
-                item(key = "system_ai") {
-                    KsbCard(borderColor = palette.brandBorder) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("全局共享 AI 配置 (Admin)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.brand)
-                            KsbBadge(text = if (sysHasKey) "已配置" else "未配置")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expandPersonalAi = !expandPersonalAi },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("个人自定义 AI 接口（可选）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Text("覆盖全局模型与个人 API Key", fontSize = 11.sp, color = palette.textSecondary)
                         }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            KsbBadge(text = if (personalConfigured) "已配置" else "未配置")
+                            Text(
+                                text = if (expandPersonalAi) "收起 ▲" else "展开 ▼",
+                                fontSize = 11.sp,
+                                color = palette.brand,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    if (expandPersonalAi) {
                         Spacer(modifier = Modifier.height(10.dp))
                         OutlinedTextField(
-                            value = sysBaseUrl,
-                            onValueChange = { sysBaseUrl = it },
-                            label = { Text("全局 Base URL") },
+                            value = personalBaseUrl,
+                            onValueChange = { personalBaseUrl = it },
+                            label = { Text("Base URL") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedTextField(
-                            value = sysModel,
-                            onValueChange = { sysModel = it },
-                            label = { Text("全局模型名称") },
+                            value = personalModel,
+                            onValueChange = { personalModel = it },
+                            label = { Text("模型名称") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedTextField(
-                            value = sysKey,
-                            onValueChange = { sysKey = it },
-                            label = { Text("全局 API Key（留空保持原密钥）") },
+                            value = personalKey,
+                            onValueChange = { personalKey = it },
+                            label = { Text("个人 API Key") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("允许普通成员静默调用全局 AI", fontSize = 12.sp, color = palette.textPrimary, modifier = Modifier.weight(1f))
-                            Switch(checked = allowMemberSysKey, onCheckedChange = { allowMemberSysKey = it })
-                        }
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             KsbOutlineButton(
-                                text = "测试全局",
+                                text = "测试连接",
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     scope.launch {
                                         try {
                                             val res = viewModel.api().testAiConnection(
                                                 AiTestRequest(
-                                                    scope = "system",
-                                                    baseUrl = sysBaseUrl.trim(),
-                                                    apiKey = sysKey.trim(),
-                                                    model = sysModel.trim()
+                                                    scope = "personal",
+                                                    baseUrl = personalBaseUrl.trim(),
+                                                    apiKey = personalKey.trim(),
+                                                    model = personalModel.trim()
                                                 )
                                             )
-                                            if (res.ok) showFeedback("全局 AI 测试成功 (${res.latencyMs}ms)")
+                                            if (res.ok) showFeedback("个人 AI 连通成功 (${res.latencyMs}ms)")
                                             else showFeedback(res.error.ifBlank { "测试失败" }, isError = true)
                                         } catch (e: Exception) {
                                             showFeedback(ApiClient.parseError(e), isError = true)
@@ -501,23 +450,22 @@ fun SettingsScreen(
                                 }
                             )
                             KsbPrimaryButton(
-                                text = "保存全局",
+                                text = "保存个人 AI",
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     scope.launch {
                                         try {
-                                            val res = viewModel.api().updateAdminAiConfig(
-                                                UpdateAdminAiConfigRequest(
-                                                    baseUrl = sysBaseUrl.trim(),
-                                                    model = sysModel.trim(),
-                                                    apiKey = sysKey.trim(),
-                                                    allowMemberUseSystemKey = allowMemberSysKey
+                                            val res = viewModel.api().updateSettings(
+                                                UpdateSettingsRequest(
+                                                    aiConfig = PersonalAiConfigDto(
+                                                        baseUrl = personalBaseUrl.trim(),
+                                                        apiKey = personalKey.trim(),
+                                                        model = personalModel.trim()
+                                                    )
                                                 )
-                                            ).aiConfig
-                                            sysKey = res.apiKey
-                                            sysHasKey = res.hasApiKey
-                                            viewModel.refreshUser()
-                                            showFeedback("全局 AI 配置已更新")
+                                            )
+                                            viewModel.replaceUser(res.user)
+                                            showFeedback("个人 AI 配置已保存")
                                         } catch (e: Exception) {
                                             showFeedback(ApiClient.parseError(e), isError = true)
                                         }
@@ -529,87 +477,227 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. 修改密码
-            item(key = "password") {
-                KsbCard {
-                    Text("修改登录密码", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = oldPwd,
-                        onValueChange = { oldPwd = it },
-                        label = { Text("原密码") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = newPwd,
-                        onValueChange = { newPwd = it },
-                        label = { Text("新密码（至少 6 位）") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    KsbOutlineButton(
-                        text = "更新密码",
-                        enabled = oldPwd.isNotBlank() && newPwd.length >= 6,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            scope.launch {
-                                try {
-                                    viewModel.api().changePassword(ChangePasswordRequest(oldPwd, newPwd))
-                                    oldPwd = ""
-                                    newPwd = ""
-                                    showFeedback("密码修改成功")
-                                } catch (e: Exception) {
-                                    showFeedback(ApiClient.parseError(e), isError = true)
-                                }
+            if (isAdmin) {
+                item(key = "system_ai") {
+                    KsbCard(borderColor = palette.brandBorder) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandSystemAi = !expandSystemAi },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("全局共享 AI 配置 (Admin)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.brand)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                KsbBadge(text = if (sysHasKey) "已配置" else "未配置")
+                                Text(
+                                    text = if (expandSystemAi) "收起 ▲" else "展开 ▼",
+                                    fontSize = 11.sp,
+                                    color = palette.brand,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
-                    )
+                        if (expandSystemAi) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = sysBaseUrl,
+                                onValueChange = { sysBaseUrl = it },
+                                label = { Text("全局 Base URL") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = sysModel,
+                                onValueChange = { sysModel = it },
+                                label = { Text("全局模型名称") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = sysKey,
+                                onValueChange = { sysKey = it },
+                                label = { Text("全局 API Key（留空保持原密钥）") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("允许普通成员静默调用全局 AI", fontSize = 12.sp, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                                Switch(checked = allowMemberSysKey, onCheckedChange = { allowMemberSysKey = it })
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                KsbOutlineButton(
+                                    text = "测试全局",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        scope.launch {
+                                            try {
+                                                val res = viewModel.api().testAiConnection(
+                                                    AiTestRequest(
+                                                        scope = "system",
+                                                        baseUrl = sysBaseUrl.trim(),
+                                                        apiKey = sysKey.trim(),
+                                                        model = sysModel.trim()
+                                                    )
+                                                )
+                                                if (res.ok) showFeedback("全局 AI 测试成功 (${res.latencyMs}ms)")
+                                                else showFeedback(res.error.ifBlank { "测试失败" }, isError = true)
+                                            } catch (e: Exception) {
+                                                showFeedback(ApiClient.parseError(e), isError = true)
+                                            }
+                                        }
+                                    }
+                                )
+                                KsbPrimaryButton(
+                                    text = "保存全局",
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        scope.launch {
+                                            try {
+                                                val res = viewModel.api().updateAdminAiConfig(
+                                                    UpdateAdminAiConfigRequest(
+                                                        baseUrl = sysBaseUrl.trim(),
+                                                        model = sysModel.trim(),
+                                                        apiKey = sysKey.trim(),
+                                                        allowMemberUseSystemKey = allowMemberSysKey
+                                                    )
+                                                ).aiConfig
+                                                sysKey = res.apiKey
+                                                sysHasKey = res.hasApiKey
+                                                viewModel.refreshUser()
+                                                showFeedback("全局 AI 配置已更新")
+                                            } catch (e: Exception) {
+                                                showFeedback(ApiClient.parseError(e), isError = true)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            // 6. 多端功能差异说明（Web 端扩展能力）
+            // 5. 修改密码（默认折叠）
+            item(key = "password") {
+                KsbCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expandPassword = !expandPassword },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("账户安全 · 修改登录密码", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            KsbBadge(text = "安全")
+                            Text(
+                                text = if (expandPassword) "收起 ▲" else "展开 ▼",
+                                fontSize = 11.sp,
+                                color = palette.brand,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    if (expandPassword) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = oldPwd,
+                            onValueChange = { oldPwd = it },
+                            label = { Text("原密码") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = newPwd,
+                            onValueChange = { newPwd = it },
+                            label = { Text("新密码（至少 6 位）") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        KsbOutlineButton(
+                            text = "更新密码",
+                            enabled = oldPwd.isNotBlank() && newPwd.length >= 6,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                scope.launch {
+                                    try {
+                                        viewModel.api().changePassword(ChangePasswordRequest(oldPwd, newPwd))
+                                        oldPwd = ""
+                                        newPwd = ""
+                                        showFeedback("密码修改成功")
+                                    } catch (e: Exception) {
+                                        showFeedback(ApiClient.parseError(e), isError = true)
+                                    }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            // 6. 多端功能差异说明（默认折叠）
             item(key = "multi_platform") {
                 val clipboard = LocalClipboardManager.current
                 val webUrl = com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL
                 KsbCard {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expandMultiPlatform = !expandMultiPlatform },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("多端功能差异说明", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                        KsbBadge(text = "Web 端扩展能力")
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Android 端已完整覆盖刷题、自由自测组卷、严谨监考考试、AI 导题/解析与题库管理，以下排版或精细管理能力请使用浏览器网页端操作：",
-                        fontSize = 12.sp,
-                        color = palette.textSecondary
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "• 题库导出 Excel / Word 与纸质讲义打印排版\n" +
-                            "• 单道题目手工新建/精细编辑与章节增删重命名\n" +
-                            "• 考场入场口令设置、访客免登录开关与主观题人工调分\n" +
-                            "• 管理员桌面端全站批量数据导出与深度审计",
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        color = palette.textMuted
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    KsbOutlineButton(
-                        text = "复制网页端地址 ($webUrl)",
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            clipboard.setText(AnnotatedString(webUrl))
-                            showFeedback("已复制网页端地址，可在电脑或手机浏览器打开")
+                        Text("Web 扩展能力说明", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            KsbBadge(text = "OJ / 导出")
+                            Text(
+                                text = if (expandMultiPlatform) "收起 ▲" else "展开 ▼",
+                                fontSize = 11.sp,
+                                color = palette.brand,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
-                    )
+                    }
+                    if (expandMultiPlatform) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Web 网页端额外提供在线 PTA/HUSTOJ 代码评测、剪贴板导题、题库导出 Excel/Word 及纸质打印功能：",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        KsbOutlineButton(
+                            text = "复制网页端地址 ($webUrl)",
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                clipboard.setText(AnnotatedString(webUrl))
+                                showFeedback("已复制网页端地址，可在电脑或手机浏览器打开")
+                            }
+                        )
+                    }
                 }
             }
 
@@ -782,6 +870,24 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 viewModel.resetResourcePack { showFeedback(it) }
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Web 离线资源包视图（可选）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text("v2.7.0 默认使用原生 Jetpack Compose 界面；开启后可切换至热更 Web 视图", fontSize = 11.sp, color = palette.textMuted)
+                        }
+                        Switch(
+                            checked = viewModel.hybridWebMode,
+                            onCheckedChange = { enabled ->
+                                viewModel.setHybridWebModeEnabled(enabled)
                             }
                         )
                     }

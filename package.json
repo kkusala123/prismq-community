@@ -1,16 +1,17 @@
 {
   "name": "prismq",
-  "version": "2.5.8",
-  "license": "MIT",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "棱题 (PrismQ) - 极简 AI 刷题、DeepSeek 智能评级与动态均衡组卷平台",
   "scripts": {
     "dev": "concurrently -k -n server,client -c blue,green \"npm run dev:server\" \"npm run dev:client\"",
     "dev:server": "tsx watch src/server/index.ts",
+    "dev:oj": "tsx watch src/oj-server/index.ts",
     "dev:client": "vite",
     "build": "vite build && tsc -p tsconfig.server.json",
     "start": "node dist/server/index.js",
+    "start:oj": "node dist/oj-server/index.js",
     "test": "vitest run",
     "icons": "node scripts/generate-icons.mjs"
   },
@@ -49,6 +50,7 @@
     "@types/supertest": "^6.0.3",
     "@vitejs/plugin-react": "^6.3.0",
     "concurrently": "^9.1.2",
+    "javascript-obfuscator": "^5.12.1",
     "supertest": "^7.1.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",

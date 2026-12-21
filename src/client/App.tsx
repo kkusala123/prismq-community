@@ -15,6 +15,7 @@ import { SearchPage } from './pages/SearchPage';
 import { ExamsPage } from './pages/ExamsPage';
 import { ExamTakePage } from './pages/ExamTakePage';
 import { ExamReportPage } from './pages/ExamReportPage';
+import { OjPage } from './pages/OjPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { AdminPage } from './pages/AdminPage';
 
@@ -70,8 +71,8 @@ const PublicOrAuthShell: React.FC<{ children: React.ReactNode }> = ({ children }
 
 export const App: React.FC = () => {
   return (
-    <ThemeProvider>
-      <AuthProvider>
+    <AuthProvider>
+      <ThemeProvider>
         <BrowserRouter>
           <Routes>
             <Route path="/auth" element={<AuthPage />} />
@@ -168,6 +169,22 @@ export const App: React.FC = () => {
               }
             />
             <Route
+              path="/oj"
+              element={
+                <ProtectedRoute>
+                  <OjPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/oj/:questionId"
+              element={
+                <ProtectedRoute withLayout={false}>
+                  <OjPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
               path="/settings"
               element={
                 <ProtectedRoute>
@@ -186,8 +203,8 @@ export const App: React.FC = () => {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </BrowserRouter>
-      </AuthProvider>
-    </ThemeProvider>
+      </ThemeProvider>
+    </AuthProvider>
   );
 };
 

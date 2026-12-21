@@ -2,6 +2,12 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import type { DbClient } from '../db/client.js';
 import { createAuthMiddlewares } from '../middleware/auth.js';
+import { isUuidString } from '../services/bankShare.js';
+import {
+  clusterWeaknessQuestions,
+  findSimilarQuestions,
+  semanticSearchQuestions,
+} from '../services/embeddings.js';
 import { gradeQuestionAnswer } from '../services/grader.js';
 import {
   isPresent,
@@ -62,6 +68,7 @@ export function createPracticeRouter(db: DbClient): Router {
       SELECT 1 FROM bank_shares bs
       WHERE bs.bank_id = b.id
         AND bs.user_id = $1
+        AND (b.visibility = 'public' OR bs.via <> 'subscribe')
         AND (
           jsonb_array_length(COALESCE(bs.allowed_chapter_ids, '[]'::jsonb)) = 0
           OR (
@@ -108,7 +115,7 @@ export function createPracticeRouter(db: DbClient): Router {
          WHERE p.user_id = $1 AND (
            b.owner_id = $1
            OR b.visibility = 'public'
-           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1)
+           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
          )
          ORDER BY p.updated_at DESC
          LIMIT 4`,
@@ -193,6 +200,14 @@ export function createPracticeRouter(db: DbClient): Router {
       const type = String(req.query.type || '').trim();
       const difficultyTier = String(req.query.difficultyTier || '').trim();
       const minStar = Math.min(5, Math.max(0, Number(req.query.minStar || 0) || 0));
+      const questionIdsParam = String(req.query.questionIds || '').trim();
+      const targetQuestionIds = questionIdsParam
+        ? questionIdsParam
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s) => isUuidString(s))
+            .slice(0, 100)
+        : [];
       const excludeMastered = req.query.excludeMastered === 'true';
       const onlyUnanswered = req.query.onlyUnanswered === 'true' || mode === 'unanswered';
       const shuffleQuestions =
@@ -200,6 +215,10 @@ export function createPracticeRouter(db: DbClient): Router {
         req.query.shuffleQuestions === 'true' ||
         req.query.shuffleQuestions === '1';
       const rawSortBy = String(req.query.sortBy || '').trim();
+      const groupByType =
+        req.query.groupByType !== 'false' &&
+        req.query.groupByType !== '0' &&
+        rawSortBy !== 'raw_order';
       const effectiveSortBy =
         rawSortBy === 'difficulty_asc' || mode === ('difficulty_asc' as string)
           ? 'difficulty_asc'
@@ -216,6 +235,10 @@ export function createPracticeRouter(db: DbClient): Router {
       if (bankId && bankId !== 'all') {
         params.push(bankId);
         clauses.push(`q.bank_id = $${params.length}`);
+      }
+      if (targetQuestionIds.length > 0) {
+        params.push(targetQuestionIds);
+        clauses.push(`q.id = ANY($${params.length}::uuid[])`);
       }
       if (chapterId) {
         params.push(chapterId);
@@ -247,12 +270,14 @@ export function createPracticeRouter(db: DbClient): Router {
         clauses.push(`COALESCE(r.answered_count, 0) = 0`);
       }
 
-      const orderBySql =
+      const TYPE_ORDER_CASE_SQL = `CASE q.type WHEN 'single' THEN 1 WHEN 'multiple' THEN 2 WHEN 'boolean' THEN 3 WHEN 'fill' THEN 4 WHEN 'short' THEN 5 ELSE 6 END`;
+      const baseOrderSql =
         effectiveSortBy === 'difficulty_asc'
           ? 'q.difficulty ASC, q.star_rating ASC, q.sort_order ASC, q.created_at ASC'
           : effectiveSortBy === 'difficulty_desc'
           ? 'q.difficulty DESC, q.star_rating DESC, q.sort_order ASC, q.created_at ASC'
           : 'q.sort_order ASC, q.created_at ASC';
+      const orderBySql = groupByType ? `${TYPE_ORDER_CASE_SQL} ASC, ${baseOrderSql}` : baseOrderSql;
 
       const { rows } = await db.query<Record<string, unknown>>(
         `SELECT
@@ -286,9 +311,33 @@ export function createPracticeRouter(db: DbClient): Router {
       let shuffleSeed = '';
       if (shuffleQuestions && questions.length > 1) {
         shuffleSeed = crypto.randomBytes(4).toString('hex');
-        for (let i = questions.length - 1; i > 0; i -= 1) {
-          const j = crypto.randomInt(0, i + 1);
-          [questions[i], questions[j]] = [questions[j], questions[i]];
+        const shuffleInPlace = <T,>(arr: T[]) => {
+          for (let i = arr.length - 1; i > 0; i -= 1) {
+            const j = crypto.randomInt(0, i + 1);
+            [arr[i], arr[j]] = [arr[j], arr[i]];
+          }
+        };
+        if (groupByType) {
+          const typeOrder = ['single', 'multiple', 'boolean', 'fill', 'short'] as const;
+          const buckets = new Map<string, typeof questions>();
+          for (const t of typeOrder) buckets.set(t, []);
+          const others: typeof questions = [];
+          for (const q of questions) {
+            const bucket = buckets.get(q.type);
+            if (bucket) bucket.push(q);
+            else others.push(q);
+          }
+          const regrouped: typeof questions = [];
+          for (const t of typeOrder) {
+            const bucket = buckets.get(t)!;
+            if (bucket.length > 1) shuffleInPlace(bucket);
+            regrouped.push(...bucket);
+          }
+          if (others.length > 1) shuffleInPlace(others);
+          regrouped.push(...others);
+          questions.splice(0, questions.length, ...regrouped);
+        } else {
+          shuffleInPlace(questions);
         }
       }
 
@@ -322,6 +371,7 @@ export function createPracticeRouter(db: DbClient): Router {
         lastProgressIndex,
         nextUnansweredIndex,
         sortBy: effectiveSortBy,
+        groupByType,
         shuffled: shuffleQuestions,
         shuffleSeed,
         total: questions.length,
@@ -356,7 +406,7 @@ export function createPracticeRouter(db: DbClient): Router {
          WHERE b.id = $1 AND (
            b.owner_id = $2
            OR b.visibility = 'public'
-           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2)
+           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
            OR $3 = 'admin'
          )`,
         [bankId, userId, req.user!.role]
@@ -402,7 +452,7 @@ export function createPracticeRouter(db: DbClient): Router {
            WHERE b.id = $1 AND (
              b.owner_id = $2
              OR b.visibility = 'public'
-             OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2)
+             OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
              OR $3 = 'admin'
            )`,
           [bankId, userId, req.user!.role]
@@ -479,7 +529,7 @@ export function createPracticeRouter(db: DbClient): Router {
          WHERE q.id = $1 AND (
            b.owner_id = $2
            OR b.visibility = 'public'
-           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2)
+           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
            OR $3 = 'admin'
          )`,
         [questionId, userId, req.user!.role]
@@ -615,7 +665,7 @@ export function createPracticeRouter(db: DbClient): Router {
          WHERE q.id = $1 AND (
            b.owner_id = $2
            OR b.visibility = 'public'
-           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2)
+           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
            OR $3 = 'admin'
          )`,
         [questionId, userId, req.user!.role]
@@ -673,7 +723,7 @@ export function createPracticeRouter(db: DbClient): Router {
          WHERE q.id = $1 AND (
            b.owner_id = $2
            OR b.visibility = 'public'
-           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2)
+           OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
            OR $3 = 'admin'
          )`,
         [questionId, userId, req.user!.role]
@@ -784,40 +834,64 @@ export function createPracticeRouter(db: DbClient): Router {
     try {
       const q = String(req.query.q || '').trim();
       const bankId = String(req.query.bankId || '').trim();
+      const rawMode = String(req.query.mode || 'hybrid').trim();
+      const mode: 'hybrid' | 'semantic' | 'keyword' =
+        rawMode === 'semantic' || rawMode === 'keyword' ? rawMode : 'hybrid';
       if (!q) {
-        res.json({ items: [] });
+        res.json({ items: [], modeUsed: mode, semanticAvailable: false });
         return;
       }
 
-      const params: unknown[] = [req.user!.userId, req.user!.role, `%${q}%`];
-      const clauses: string[] = [
-        questionAccessSql,
-        `(q.stem ILIKE $3 OR q.explanation ILIKE $3 OR q.options::text ILIKE $3 OR q.answer ILIKE $3)`,
-      ];
-      if (bankId) {
-        params.push(bankId);
-        clauses.push(`q.bank_id = $${params.length}`);
-      }
+      const result = await semanticSearchQuestions(db, {
+        userId: req.user!.userId,
+        role: req.user!.role,
+        query: q,
+        bankId: bankId || undefined,
+        mode,
+        limit: 60,
+        mapRow: mapQuestionRow,
+      });
 
-      const { rows } = await db.query<Record<string, unknown>>(
-        `SELECT
-           q.*, b.title AS bank_title, c.title AS chapter_title,
-           r.answered_count, r.correct_count, r.wrong_count, r.consecutive_correct,
-           r.in_mistake_book, r.is_mastered, r.is_favorited, r.note, r.last_answer, r.last_is_correct
-         FROM questions q
-         JOIN question_banks b ON b.id = q.bank_id
-         LEFT JOIN chapters c ON c.id = q.chapter_id
-         LEFT JOIN user_question_records r ON r.question_id = q.id AND r.user_id = $1
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY CASE WHEN q.stem ILIKE $3 THEN 0 ELSE 1 END, q.created_at DESC
-         LIMIT 60`,
-        params
-      );
-
-      res.json({ items: rows.map(mapQuestionRow) });
+      res.json(result);
     } catch (err) {
       console.error('[search questions]', err);
       res.status(500).json({ error: '搜题失败' });
+    }
+  });
+
+  router.get('/similar/:questionId', requireAuth, async (req, res) => {
+    try {
+      const questionId = String(req.params.questionId || '').trim();
+      if (!isUuidString(questionId)) {
+        res.status(400).json({ error: '题目 ID 无效' });
+        return;
+      }
+      const limit = Math.max(1, Math.min(12, Number(req.query.limit || 5) || 5));
+      const result = await findSimilarQuestions(db, {
+        userId: req.user!.userId,
+        role: req.user!.role,
+        questionId,
+        limit,
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('[similar questions]', err);
+      res.status(500).json({ error: '检索相似题目失败' });
+    }
+  });
+
+  router.get('/weakness-clusters', requireAuth, async (req, res) => {
+    try {
+      const bankId = String(req.query.bankId || '').trim();
+      const result = await clusterWeaknessQuestions(db, {
+        userId: req.user!.userId,
+        role: req.user!.role,
+        bankId: bankId && isUuidString(bankId) ? bankId : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('[weakness clusters]', err);
+      res.status(500).json({ error: '生成薄弱知识点聚类失败' });
     }
   });
 

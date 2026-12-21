@@ -1,7 +1,15 @@
+export interface RichTableData {
+  headers: string[];
+  rows: string[][];
+  alignments?: Array<'left' | 'center' | 'right'>;
+}
+
 export interface RichTextSegment {
-  type: 'text' | 'code' | 'inline';
+  type: 'text' | 'code' | 'inline' | 'image' | 'table';
   content: string;
   lang?: string;
+  alt?: string;
+  table?: RichTableData;
 }
 
 const BRACE_LANGS = new Set([
@@ -21,7 +29,6 @@ const BRACE_LANGS = new Set([
   'kotlin',
   'swift',
   'css',
-  'code',
 ]);
 
 const LANG_ALIASES: Record<string, string> = {
@@ -53,7 +60,14 @@ export function detectCodeLanguage(code: string): string {
   if (/\bpublic\s+(?:static\s+)?(?:class|void|int|String)\b|System\.out\.print|\bString\[\]\s*args\b/m.test(s)) {
     return 'java';
   }
-  if (/^\s*(?:def\s+\w+\s*\(|class\s+\w+\s*[:(]|elif\b|print\s*\([^;]*$)/m.test(s) || /\bfrom\s+\w+\s+import\b/.test(s)) {
+  if (
+    /^\s*(?:(?:async\s+)?def\s+\w+\s*\(|class\s+\w+\s*[:(]|from\s+[\w.]+\s+import\b|import\s+(?:re|json|requests|sqlite3|time|hashlib|pymongo|urllib|bs4|lxml|selenium|playwright|datetime|pathlib)\b|with\s+open\s*\(|try\s*:\s*$|except\b|finally\s*:\s*$|elif\b)/m.test(
+      s
+    ) ||
+    /\b(?:requests\.(?:get|post|Session)|BeautifulSoup|etree\.HTML|MongoClient|WebDriverWait|#\s*第\s*\d+\s*空)\b/.test(
+      s
+    )
+  ) {
     return 'python';
   }
   if (/\b(?:interface|type)\s+\w+\s*=|:\s*(?:string|number|boolean|void)\b/.test(s)) {
@@ -601,13 +615,7 @@ function formatBraceCode(code: string, lang = 'code'): string {
 function formatPythonCode(code: string): string {
   const lines = dedentLines(code);
   return lines
-    .map((line) => {
-      const m = line.match(/^(\s*)(.*)$/);
-      if (!m) return line;
-      const spaces = m[1].replace(/\t/g, '    ').length;
-      const normalizedIndent = ' '.repeat(Math.round(spaces / 2) * 2);
-      return `${normalizedIndent}${normalizeInlineCommaOnly(m[2].trim())}`;
-    })
+    .map((line) => line.replace(/\s+$/g, ''))
     .join('\n');
 }
 
@@ -644,15 +652,267 @@ export function formatCodeSnippet(code: string, langHint?: string): string {
 
 const FENCE_RE = /```([a-zA-Z0-9_+#-]*)\s*\n?([\s\S]*?)```/g;
 
+const MD_TABLE_SEP_LINE_RE = /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+
+function splitMarkdownPipeRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let buf = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      buf += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(buf.trim());
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  cells.push(buf.trim());
+  return cells;
+}
+
+function parseMarkdownAlignments(sepCells: string[]): Array<'left' | 'center' | 'right'> {
+  return sepCells.map((raw) => {
+    const s = raw.trim();
+    const left = s.startsWith(':');
+    const right = s.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function normalizeTableRow(cells: string[], colCount: number): string[] {
+  if (cells.length === colCount) return cells;
+  if (cells.length < colCount) {
+    return [...cells, ...Array.from({ length: colCount - cells.length }, () => '')];
+  }
+  return cells.slice(0, colCount);
+}
+
+export function parseMarkdownTableBlock(
+  lines: string[],
+  startIdx: number
+): { table: RichTableData; endIdx: number } | null {
+  if (startIdx + 1 >= lines.length) return null;
+  const headerLine = (lines[startIdx] ?? '').trim();
+  const sepLine = (lines[startIdx + 1] ?? '').trim();
+  if (!headerLine.includes('|') || !sepLine.includes('|')) return null;
+  if (headerLine.startsWith('```') || headerLine.startsWith('![')) return null;
+  if (!MD_TABLE_SEP_LINE_RE.test(sepLine)) return null;
+
+  const headers = splitMarkdownPipeRow(headerLine);
+  const sepCells = splitMarkdownPipeRow(sepLine);
+  if (headers.length < 2 || headers.length > 16) return null;
+  if (sepCells.length < 2) return null;
+  const colCount = headers.length;
+  const alignments = normalizeTableRow(
+    parseMarkdownAlignments(sepCells),
+    colCount
+  ) as Array<'left' | 'center' | 'right'>;
+
+  const rows: string[][] = [];
+  let cursor = startIdx + 2;
+  while (cursor < lines.length) {
+    const cur = (lines[cursor] ?? '').trim();
+    if (!cur || !cur.includes('|')) break;
+    if (/^(?:```|#{1,4}\s+|>\s?|!\[)/.test(cur)) break;
+    const rawCells = splitMarkdownPipeRow(cur);
+    if (rawCells.length < 2) break;
+    rows.push(normalizeTableRow(rawCells, colCount));
+    cursor += 1;
+  }
+
+  return {
+    table: { headers, rows, alignments },
+    endIdx: cursor,
+  };
+}
+
+function parseTsvTableBlock(
+  lines: string[],
+  startIdx: number
+): { table: RichTableData; endIdx: number } | null {
+  const first = (lines[startIdx] ?? '').replace(/\s+$/g, '');
+  if (!first.includes('\t') || /^\s*(?:```|!\[)/.test(first)) return null;
+  const headerCells = first.trim().split('\t').map((c) => c.trim());
+  const colCount = headerCells.length;
+  if (colCount < 2 || colCount > 16) return null;
+  if (headerCells.every((c) => !c)) return null;
+
+  const rows: string[][] = [];
+  let cursor = startIdx + 1;
+  while (cursor < lines.length) {
+    const cur = (lines[cursor] ?? '').replace(/\s+$/g, '');
+    if (!cur.trim() || !cur.includes('\t') || /^\s*(?:```|!\[)/.test(cur)) break;
+    const cells = cur.trim().split('\t').map((c) => c.trim());
+    if (cells.length !== colCount) break;
+    rows.push(cells);
+    cursor += 1;
+  }
+
+  if (rows.length < 1) return null;
+  return {
+    table: { headers: headerCells, rows },
+    endIdx: cursor,
+  };
+}
+
+const NON_TABLE_LINE_RE =
+  /^\s*(?:\d{1,4}\s*[.、．)）]|第\s*\d+\s*题|[A-H]\s*[.、．:：)）]|答案|参考答案|正确答案|解析|提示|注[:：]|注意|说明|来源|第[一二三四五六七八九十\d]+[章节讲篇]|Chapter\s+\d+)/i;
+
+function isCandidateSpaceTableLine(line: string): string[] | null {
+  const t = line.trim();
+  if (!t) return null;
+  if (t.includes('|') || t.includes('\t') || t.includes('![') || t.includes('```')) return null;
+  if (t.includes('//') || /[;{}]$/.test(t)) return null;
+  if (NON_TABLE_LINE_RE.test(t)) return null;
+  if (/[。？！?!]$/.test(t)) return null;
+
+  const tokens = t.split(/\s+/);
+  if (tokens.length < 3 || tokens.length > 14) return null;
+  let totalLen = 0;
+  for (const tok of tokens) {
+    if (tok.length > 18) return null;
+    totalLen += tok.length;
+  }
+  if (totalLen / tokens.length > 10) return null;
+  return tokens;
+}
+
+function parseAlignedSpaceTableBlock(
+  lines: string[],
+  startIdx: number
+): { table: RichTableData; endIdx: number } | null {
+  const headerTokens = isCandidateSpaceTableLine(lines[startIdx] ?? '');
+  if (!headerTokens) return null;
+  const colCount = headerTokens.length;
+
+  const rows: string[][] = [];
+  let cursor = startIdx + 1;
+  while (cursor < lines.length) {
+    const tokens = isCandidateSpaceTableLine(lines[cursor] ?? '');
+    if (!tokens || tokens.length !== colCount) break;
+    rows.push(tokens);
+    cursor += 1;
+  }
+
+  if (rows.length < 2) return null;
+
+  let dataCellTotal = 0;
+  let shortCellCount = 0;
+  let lowerEngCount = 0;
+  let hasDigitOrCjk = false;
+  for (const row of rows) {
+    for (const cell of row) {
+      dataCellTotal += 1;
+      if (cell.length <= 4) shortCellCount += 1;
+      if (/^[a-z]{2,8}$/.test(cell)) lowerEngCount += 1;
+      if (/[\d\u4e00-\u9fff]/.test(cell)) hasDigitOrCjk = true;
+    }
+  }
+  if (dataCellTotal === 0 || shortCellCount / dataCellTotal < 0.4) return null;
+  // 避免将等词数英文散文误判为表格
+  if (!hasDigitOrCjk && lowerEngCount / dataCellTotal > 0.7) return null;
+
+  return {
+    table: { headers: headerTokens, rows },
+    endIdx: cursor,
+  };
+}
+
+function hasTableSignal(block: string): boolean {
+  const lines = block.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    if (parseMarkdownTableBlock(lines, i)) return true;
+    if (parseTsvTableBlock(lines, i)) return true;
+  }
+  return false;
+}
+
+export function splitTextWithTables(
+  textPart: string
+): Array<{ type: 'text'; content: string } | { type: 'table'; content: string; table: RichTableData }> {
+  if (!textPart) return [];
+  const lines = textPart.split('\n');
+  const out: Array<
+    { type: 'text'; content: string } | { type: 'table'; content: string; table: RichTableData }
+  > = [];
+  let textBuf: string[] = [];
+
+  const flushText = () => {
+    if (textBuf.length === 0) return;
+    const joined = textBuf.join('\n');
+    textBuf = [];
+    if (joined.length > 0) {
+      out.push({ type: 'text', content: joined });
+    }
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const mdHit = parseMarkdownTableBlock(lines, i);
+    if (mdHit) {
+      flushText();
+      out.push({
+        type: 'table',
+        content: lines.slice(i, mdHit.endIdx).join('\n'),
+        table: mdHit.table,
+      });
+      i = mdHit.endIdx;
+      continue;
+    }
+
+    const tsvHit = parseTsvTableBlock(lines, i);
+    if (tsvHit) {
+      flushText();
+      out.push({
+        type: 'table',
+        content: lines.slice(i, tsvHit.endIdx).join('\n'),
+        table: tsvHit.table,
+      });
+      i = tsvHit.endIdx;
+      continue;
+    }
+
+    const spaceHit = parseAlignedSpaceTableBlock(lines, i);
+    if (spaceHit) {
+      flushText();
+      out.push({
+        type: 'table',
+        content: lines.slice(i, spaceHit.endIdx).join('\n'),
+        table: spaceHit.table,
+      });
+      i = spaceHit.endIdx;
+      continue;
+    }
+
+    textBuf.push(lines[i]);
+    i += 1;
+  }
+
+  flushText();
+  return out;
+}
+
 function looksLikeMultiStatementCode(block: string): boolean {
   const trimmed = block.trim();
   if (!trimmed) return false;
+  if (hasTableSignal(trimmed)) return false;
   const codeSignals = [
     /(?:public|private|protected)\s+(?:static\s+)?(?:class|interface|void|int|double|String|boolean)\b/,
     /^\s*#\s*include\s*<[^>]+>/m,
     /\b(?:System\.out\.println|printf|scanf|console\.log)\s*\(/,
     /\b(?:for|while|if)\s*\([^)]*\)\s*\{/,
-    /^\s*(?:def\s+\w+\s*\([^)]*\)\s*:|class\s+\w+\s*:)/m,
+    /^\s*(?:(?:async\s+)?def\s+\w+\s*\([^)]*\)\s*:|class\s+\w+\s*[:(]|import\s+\w+|from\s+[\w.]+\s+import\b)/m,
+    /\b(?:requests\.(?:get|post|Session)|BeautifulSoup|etree\.HTML|MongoClient|WebDriverWait)\b/,
     /^\s*(?:SELECT\s+.+?\s+FROM\s+\w+|CREATE\s+TABLE\s+\w+)/im,
     /\bfunction\s+\w+\s*\([^)]*\)\s*\{/,
     /\b(?:int|char|double|float|long|boolean|String|var|let|const)\s+[A-Za-z_]\w*(?:\s*\[[^\]]*\])?(?:\s*,\s*[A-Za-z_]\w*(?:\s*\[[^\]]*\])?)*\s*(?:=|;)/,
@@ -702,7 +962,7 @@ function normalizeUnfencedCodeBlocks(text: string): string {
     let endIdx = -1;
     lines.forEach((line, idx) => {
       const t = line.trim();
-      if (!t) return;
+      if (!t || /^!\[[^\]]*\]\([^)]+\)$/.test(t)) return;
       const isCodeLine =
         /^(?:#\s*include\b|(?:public|private|protected)\b|(?:class|interface|struct|def|function)\s+\w+|(?:int|long|double|float|char|boolean|String|void|const|let|var)\s+\w+|for\s*\(|while\s*\(|if\s*\(|else\b|return\b|System\.out\.|printf\(|console\.log\(|[{}];?$|\/\/|\/\*)/.test(
           t
@@ -789,18 +1049,39 @@ export function parseRichSegments(raw: string): RichTextSegment[] {
 
   const pushInlineAndText = (textPart: string) => {
     if (!textPart) return;
-    const inlineRe = /`([^`\n]+)`/g;
-    let cursor = 0;
-    let im: RegExpExecArray | null;
-    while ((im = inlineRe.exec(textPart)) !== null) {
-      if (im.index > cursor) {
-        segments.push({ type: 'text', content: textPart.slice(cursor, im.index) });
+    const parts = splitTextWithTables(textPart);
+    const tokenRe = /!\[([^\]]*)\]\(([^)\s]+)\)|`([^`\n]+)`/g;
+    for (const part of parts) {
+      if (part.type === 'table') {
+        segments.push({
+          type: 'table',
+          content: part.content,
+          table: part.table,
+        });
+        continue;
       }
-      segments.push({ type: 'inline', content: im[1] });
-      cursor = inlineRe.lastIndex;
-    }
-    if (cursor < textPart.length) {
-      segments.push({ type: 'text', content: textPart.slice(cursor) });
+      const plain = part.content;
+      let cursor = 0;
+      let im: RegExpExecArray | null;
+      tokenRe.lastIndex = 0;
+      while ((im = tokenRe.exec(plain)) !== null) {
+        if (im.index > cursor) {
+          segments.push({ type: 'text', content: plain.slice(cursor, im.index) });
+        }
+        if (im[2]) {
+          segments.push({
+            type: 'image',
+            alt: (im[1] || '题图').trim() || '题图',
+            content: im[2],
+          });
+        } else if (im[3] !== undefined) {
+          segments.push({ type: 'inline', content: im[3] });
+        }
+        cursor = tokenRe.lastIndex;
+      }
+      if (cursor < plain.length) {
+        segments.push({ type: 'text', content: plain.slice(cursor) });
+      }
     }
   };
 

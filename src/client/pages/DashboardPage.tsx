@@ -20,7 +20,15 @@ import { sanitizeDisplayName } from '../../shared/types.js';
 import { extractShareCode } from '../../shared/shareCode.js';
 import { apiFetch, resolveShareCode } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { readViewCache, writeViewCache } from '../lib/viewCache';
 import { Badge, Button, Card, CardHeader, EmptyState } from '../components/ui';
+import {
+  KsbMobileCard,
+  KsbMobilePill,
+  KsbMobilePrimaryButton,
+  KsbMobileSecondaryButton,
+  KsbMobileSkeletonCard,
+} from '../components/MobileNativeKit';
 
 interface DashboardData {
   stats: {
@@ -101,17 +109,27 @@ const QUICK_FEATURE_BAR = [
 export const DashboardPage: React.FC = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
-  const [data, setData] = useState<DashboardData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<DashboardData | null>(() =>
+    readViewCache<DashboardData>(user?.id, 'dashboard')
+  );
+  const [loading, setLoading] = useState(() => !readViewCache<DashboardData>(user?.id, 'dashboard'));
   const [joinCode, setJoinCode] = useState('');
   const [subscribingId, setSubscribingId] = useState<string | null>(null);
   const [subscribedIds, setSubscribedIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
+    const cached = readViewCache<DashboardData>(user?.id, 'dashboard');
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    }
     apiFetch<DashboardData>('/api/practice/dashboard')
-      .then(setData)
+      .then((res) => {
+        setData(res);
+        writeViewCache(user?.id, 'dashboard', res);
+      })
       .finally(() => setLoading(false));
-  }, []);
+  }, [user?.id]);
 
   const handleSubscribe = async (bankId: string) => {
     if (subscribedIds[bankId]) {
@@ -143,15 +161,211 @@ export const DashboardPage: React.FC = () => {
     }
   };
 
-  if (loading) {
-    return <div className="py-20 text-center text-sm text-[#606266]">正在加载学习概览...</div>;
+  if (loading && !data) {
+    return (
+      <>
+        <div className="space-y-4 md:hidden">
+          <div className="h-5 w-36 animate-pulse rounded-lg bg-[#E5E5EA] dark:bg-[#1C1C1E]" />
+          <KsbMobileSkeletonCard heightClass="h-[248px]" />
+          <KsbMobileSkeletonCard heightClass="h-[82px]" />
+          <KsbMobileSkeletonCard heightClass="h-[140px]" />
+        </div>
+        <div className="hidden space-y-5 md:block">
+          <div className="h-[320px] w-full animate-pulse rounded-xl bg-white dark:bg-[#111622]" />
+          <div className="h-[220px] w-full animate-pulse rounded-xl bg-white dark:bg-[#111622]" />
+        </div>
+      </>
+    );
   }
 
   const stats = data?.stats;
   const recentTop = data?.recentBanks?.[0];
 
+  const recentBanks = data?.recentBanks ?? [];
+  const publicBanks = data?.publicBanks?.slice(0, 2) ?? [];
+  const recentTopPct =
+    recentTop && recentTop.questionCount > 0
+      ? Math.min(100, Math.round((recentTop.practicedCount / recentTop.questionCount) * 100))
+      : 0;
+
   return (
-    <div className="space-y-5">
+    <>
+      {/* ==================== 移动端经典原生界面 (< 768px) ==================== */}
+      <div className="min-w-0 space-y-4 md:hidden">
+        <p className="truncate text-[14px] text-[#636366] dark:text-[#AEAEB2]">
+          欢迎回来，{sanitizeDisplayName(user?.nickname, sanitizeDisplayName(user?.username, '同学'))}
+        </p>
+
+        {/* Hero 主焦点卡片 */}
+        {recentTop ? (
+          <div className="w-full max-w-full min-w-0 overflow-hidden rounded-[22px] bg-white p-5 dark:bg-[#1C1C1E]">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <KsbMobilePill>{recentTop.category || '当前题库'}</KsbMobilePill>
+              <span className="shrink-0 text-[13px] font-semibold text-[#007AFF] tabular-nums dark:text-[#0A84FF]">
+                {recentTopPct}%
+              </span>
+            </div>
+
+            <div
+              onClick={() => navigate(`/banks/${recentTop.id}`)}
+              className="mt-2.5 line-clamp-2 cursor-pointer break-words text-[20px] font-bold leading-snug tracking-[-0.3px] text-[#1C1C1E] [overflow-wrap:anywhere] dark:text-white"
+            >
+              {recentTop.title}
+            </div>
+            <div className="mt-1 text-[13px] text-[#636366] tabular-nums dark:text-[#AEAEB2]">
+              已练 {recentTop.practicedCount} / {recentTop.questionCount} 题
+            </div>
+
+            <div className="mt-3 h-[5px] w-full overflow-hidden rounded-full bg-[#F2F2F7] dark:bg-[#2C2C2E]">
+              <div
+                className="h-full rounded-full bg-[#007AFF] transition-all dark:bg-[#0A84FF]"
+                style={{ width: `${recentTopPct}%` }}
+              />
+            </div>
+
+            <KsbMobilePrimaryButton
+              onClick={() => navigate(`/practice/${recentTop.id}?mode=sequential`)}
+              className="mt-4 h-[48px] w-full"
+            >
+              继续刷题 · 第 {recentTop.lastQuestionIndex + 1} 题
+            </KsbMobilePrimaryButton>
+
+            <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+              <KsbMobileSecondaryButton
+                onClick={() => navigate(`/practice/${recentTop.id}?mode=sequential&recite=1`)}
+                className="w-full"
+              >
+                背题模式
+              </KsbMobileSecondaryButton>
+              <KsbMobileSecondaryButton onClick={() => navigate('/import')} className="w-full">
+                导入题库
+              </KsbMobileSecondaryButton>
+            </div>
+          </div>
+        ) : (
+          <KsbMobileCard className="py-8 text-center">
+            <BookOpen className="mx-auto h-10 w-10 text-[#8E8E93]" />
+            <div className="mt-2.5 text-[16px] font-bold text-[#1C1C1E] dark:text-white">
+              开始你的第一次刷题
+            </div>
+            <p className="mt-1 text-[12px] text-[#636366] dark:text-[#AEAEB2]">
+              导入 Excel / Word 模板或使用 AI 洗题快速建库
+            </p>
+            <KsbMobilePrimaryButton onClick={() => navigate('/import')} className="mt-4">
+              导入题库
+            </KsbMobilePrimaryButton>
+          </KsbMobileCard>
+        )}
+
+        {/* Apple 极简 3 项统计条 */}
+        <div className="grid w-full max-w-full min-w-0 grid-cols-3 items-center overflow-hidden rounded-[20px] bg-white px-2 py-4 dark:bg-[#1C1C1E]">
+          <div className="min-w-0 px-1 text-center">
+            <div className="truncate text-[22px] font-bold tracking-tight text-[#1C1C1E] tabular-nums dark:text-white">
+              {stats?.totalAnswered ?? 0}
+            </div>
+            <div className="mt-0.5 truncate text-[11px] font-medium text-[#8E8E93]">累计作答</div>
+          </div>
+          <div className="min-w-0 border-x border-[#E5E5EA] px-1 text-center dark:border-[#2C2C2E]">
+            <div className="truncate text-[22px] font-bold tracking-tight text-[#007AFF] tabular-nums dark:text-[#0A84FF]">
+              {stats?.accuracy ?? 0}%
+            </div>
+            <div className="mt-0.5 truncate text-[11px] font-medium text-[#8E8E93]">正确率</div>
+          </div>
+          <button type="button" onClick={() => navigate('/mistakes')} className="min-w-0 px-1 text-center">
+            <div className="truncate text-[22px] font-bold tracking-tight text-[#FF3B30] tabular-nums dark:text-[#FF453A]">
+              {stats?.mistakeCount ?? 0}
+            </div>
+            <div className="mt-0.5 truncate text-[11px] font-medium text-[#8E8E93]">待消错题</div>
+          </button>
+        </div>
+
+        {/* iOS Grouped 分组列表：最近题库（第 2 个起） */}
+        {recentBanks.length > 1 && (
+          <div className="min-w-0 space-y-2">
+            <div className="pl-1.5 text-[12px] font-semibold text-[#8E8E93]">最近题库</div>
+            <div className="w-full max-w-full min-w-0 divide-y divide-[#E5E5EA] overflow-hidden rounded-[20px] bg-white px-[18px] py-1 dark:divide-[#2C2C2E] dark:bg-[#1C1C1E]">
+              {recentBanks.slice(1).map((b) => {
+                const pct =
+                  b.questionCount > 0 ? Math.round((b.practicedCount / b.questionCount) * 100) : 0;
+                return (
+                  <div
+                    key={b.id}
+                    onClick={() => navigate(`/banks/${b.id}`)}
+                    className="flex cursor-pointer items-center justify-between gap-3 py-3.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[15px] font-semibold text-[#1C1C1E] dark:text-white">
+                        {b.title}
+                      </div>
+                      <div className="mt-0.5 text-[12px] text-[#636366] tabular-nums dark:text-[#AEAEB2]">
+                        已练 {b.practicedCount}/{b.questionCount} 题 ({pct}%) · 断点第{' '}
+                        {b.lastQuestionIndex + 1} 题
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="继续刷题"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigate(`/practice/${b.id}?mode=sequential`);
+                      }}
+                      className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full bg-[#EAF3FF] text-[#007AFF] active:scale-95 dark:bg-[#0A2540] dark:text-[#0A84FF]"
+                    >
+                      <Play className="h-4 w-4 fill-current" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 紧凑单行：分享码 / 考场码直达 */}
+        <form
+          onSubmit={handleJoinByCode}
+          className="flex w-full max-w-full min-w-0 items-center gap-2.5 overflow-hidden rounded-[18px] bg-white px-3.5 py-2.5 dark:bg-[#1C1C1E]"
+        >
+          <input
+            type="text"
+            value={joinCode}
+            onChange={(e) => setJoinCode(e.target.value)}
+            placeholder="输入或粘贴分享码 / 链接 / 文案"
+            className="h-11 min-w-0 flex-1 rounded-[12px] bg-[#F2F2F7] px-3 text-[13px] text-[#1C1C1E] placeholder:text-[#8E8E93] focus:outline-none dark:bg-[#2C2C2E] dark:text-white"
+          />
+          <KsbMobilePrimaryButton type="submit" disabled={!joinCode.trim()} className="h-11 shrink-0 px-4">
+            进入
+          </KsbMobilePrimaryButton>
+        </form>
+
+        {/* iOS Grouped 分组列表：公共广场 */}
+        {publicBanks.length > 0 && (
+          <div className="min-w-0 space-y-2">
+            <div className="pl-1.5 text-[12px] font-semibold text-[#8E8E93]">公共广场</div>
+            <div className="w-full max-w-full min-w-0 divide-y divide-[#E5E5EA] overflow-hidden rounded-[20px] bg-white px-[18px] py-1 dark:divide-[#2C2C2E] dark:bg-[#1C1C1E]">
+              {publicBanks.map((pb) => (
+                <div
+                  key={pb.id}
+                  onClick={() => navigate(`/banks/${pb.id}`)}
+                  className="flex cursor-pointer items-center justify-between gap-3 py-3.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[15px] font-semibold text-[#1C1C1E] dark:text-white">
+                      {pb.title}
+                    </div>
+                    <div className="mt-0.5 text-[12px] text-[#636366] tabular-nums dark:text-[#AEAEB2]">
+                      {pb.questionCount} 题 · 作者 {sanitizeDisplayName(pb.ownerName, '匿名')}
+                    </div>
+                  </div>
+                  <ChevronRight className="h-4 w-4 shrink-0 text-[#8E8E93]" />
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ==================== 桌面端保留原有门户视图 (>= 768px) ==================== */}
+      <div className="hidden space-y-5 md:block">
       {/* 顶部两栏棱题 · PrismQ 门户 Hero 区：左栏快捷题库导航 + 右栏学习总览 */}
       <div className="flex flex-col gap-4 lg:flex-row lg:items-stretch">
         {/* 左侧快捷题库分类卡 */}
@@ -502,6 +716,7 @@ export const DashboardPage: React.FC = () => {
           )}
         </Card>
       </div>
-    </div>
+      </div>
+    </>
   );
 };

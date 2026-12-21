@@ -24,6 +24,10 @@ import {
   Star,
   QrCode,
   Code2,
+  FileDiff,
+  LayoutGrid,
+  List,
+  Terminal,
 } from 'lucide-react';
 import { RichCodeText } from '../components/RichCodeText';
 import {
@@ -38,11 +42,18 @@ import {
   type QuestionOption,
   type QuestionType,
 } from '../../shared/types.js';
+import {
+  getQuestionDisplayTypeLabel,
+  resolveQuestionSubtype,
+} from '../../shared/questionSubtypes.js';
 import { apiFetch, downloadWithAuth } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { readViewCache, writeViewCache } from '../lib/viewCache';
 import { PrintModal } from '../components/PrintModal';
+import { KsbMobileSkeletonCard } from '../components/MobileNativeKit';
 import { SelfTestModal } from '../components/SelfTestModal';
 import { BankAnswerAuditModal } from '../components/BankAnswerAuditModal';
+import { BankCompareModal } from '../components/BankCompareModal';
 import { BankShareModal } from '../components/BankShareModal';
 import {
   Alert,
@@ -69,6 +80,8 @@ interface BankDetailResponse {
     visibility: 'private' | 'public';
     cloneCount: number;
     canEdit: boolean;
+    canExport?: boolean;
+    canClone?: boolean;
     canManageShare?: boolean;
     shareRole?: 'owner' | 'admin' | 'editor' | 'viewer' | null;
     allowedChapterIds?: string[];
@@ -94,12 +107,17 @@ export const BankDetailPage: React.FC = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
 
-  const [detail, setDetail] = useState<BankDetailResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [detail, setDetail] = useState<BankDetailResponse | null>(() =>
+    id ? readViewCache<BankDetailResponse>(user?.id, `bankDetail:${id}::::0:`) : null
+  );
+  const [loading, setLoading] = useState(
+    () => !(id && readViewCache<BankDetailResponse>(user?.id, `bankDetail:${id}::::0:`))
+  );
   const [selectedChapter, setSelectedChapter] = useState('');
   const [selectedType, setSelectedType] = useState('');
   const [selectedDifficultyTier, setSelectedDifficultyTier] = useState<DifficultyTier | ''>('');
   const [selectedMinStar, setSelectedMinStar] = useState<number>(0);
+  const [questionViewMode, setQuestionViewMode] = useState<'card' | 'pta-list'>('card');
   const [keyword, setKeyword] = useState('');
 
   const [ratingLoading, setRatingLoading] = useState<string | null>(null);
@@ -127,11 +145,19 @@ export const BankDetailPage: React.FC = () => {
   const [formatCodeMsg, setFormatCodeMsg] = useState('');
   const [subscribingBank, setSubscribingBank] = useState(false);
   const [showAnswerAuditModal, setShowAnswerAuditModal] = useState(false);
+  const [showCompareModal, setShowCompareModal] = useState(false);
   const [syncedBannerText, setSyncedBannerText] = useState('');
 
   const loadDetail = async () => {
     if (!id) return;
-    setLoading(true);
+    const cacheKey = `bankDetail:${id}:${selectedChapter}:${selectedType}:${selectedDifficultyTier}:${selectedMinStar}:${keyword.trim()}`;
+    const cached = readViewCache<BankDetailResponse>(user?.id, cacheKey);
+    if (cached) {
+      setDetail(cached);
+      setLoading(false);
+    } else if (!detail) {
+      setLoading(true);
+    }
     try {
       const qs = new URLSearchParams();
       if (selectedChapter) qs.set('chapterId', selectedChapter);
@@ -141,6 +167,7 @@ export const BankDetailPage: React.FC = () => {
       if (keyword.trim()) qs.set('q', keyword.trim());
       const res = await apiFetch<BankDetailResponse>(`/api/banks/${id}?${qs.toString()}`);
       setDetail(res);
+      writeViewCache(user?.id, cacheKey, res);
       if (res.bank.isSharedWithMe && res.bank.hasUpdate) {
         setSyncedBannerText(
           `原题库已实时同步最新内容（v${res.bank.contentVersion ?? 1}）：${res.bank.lastChangeSummary || '题库内容已更新'}`
@@ -433,7 +460,13 @@ export const BankDetailPage: React.FC = () => {
   };
 
   if (loading && !detail) {
-    return <div className="py-16 text-center text-sm text-slate-500">正在加载题库详情...</div>;
+    return (
+      <div className="space-y-4">
+        <KsbMobileSkeletonCard heightClass="h-[180px]" className="md:hidden" />
+        <KsbMobileSkeletonCard heightClass="h-[220px]" className="md:hidden" />
+        <div className="hidden h-[320px] w-full animate-pulse rounded-xl bg-white dark:bg-[#111622] md:block" />
+      </div>
+    );
   }
 
   if (!detail) {
@@ -443,6 +476,8 @@ export const BankDetailPage: React.FC = () => {
   const { bank, chapters, questions, stats } = detail;
   const unratedCount = stats ? Math.max(0, stats.totalCount - stats.ratedCount) : 0;
   const canManageShare = bank.canManageShare ?? (bank.canEdit && !bank.isSharedWithMe);
+  const canExport = bank.canExport ?? !(bank.isSharedWithMe && !bank.canEdit);
+  const canClone = bank.canClone ?? !(bank.isSharedWithMe && !bank.canEdit);
   const allowedChapterIds = bank.allowedChapterIds ?? [];
   const isChapterScoped = allowedChapterIds.length > 0;
   const canManageChapters = bank.canEdit && !isChapterScoped;
@@ -530,13 +565,15 @@ export const BankDetailPage: React.FC = () => {
                 >
                   {bank.isSharedWithMe ? '已在共享列表' : '加入共享学习'}
                 </Button>
-                <Button
-                  variant="outline"
-                  icon={<Copy className="h-3.5 w-3.5" />}
-                  onClick={() => void handleClone()}
-                >
-                  克隆私有副本
-                </Button>
+                {canClone && (
+                  <Button
+                    variant="outline"
+                    icon={<Copy className="h-3.5 w-3.5" />}
+                    onClick={() => void handleClone()}
+                  >
+                    克隆私有副本
+                  </Button>
+                )}
                 {bank.isSharedWithMe && (
                   <Button
                     variant="ghost"
@@ -578,8 +615,8 @@ export const BankDetailPage: React.FC = () => {
             {bank.canEdit && !isChapterScoped && (
               <Button
                 variant="secondary"
+                icon={<Code2 className="h-3.5 w-3.5 text-indigo-600" />}
                 loading={formattingCode}
-                icon={!formattingCode ? <Code2 className="h-3.5 w-3.5 text-indigo-600" /> : undefined}
                 onClick={() => void handleFormatBankCode()}
               >
                 规范代码格式
@@ -587,29 +624,45 @@ export const BankDetailPage: React.FC = () => {
             )}
             <Button
               variant="secondary"
-              icon={<Download className="h-3.5 w-3.5" />}
-              onClick={() =>
-                void downloadWithAuth(`/api/banks/${bank.id}/export`, `${bank.title}.xlsx`)
-              }
+              icon={<FileDiff className="h-3.5 w-3.5 text-brand-600" />}
+              onClick={() => setShowCompareModal(true)}
             >
-              导出 Excel
+              题库重导 / 同屏比对
             </Button>
-            <Button
-              variant="secondary"
-              icon={<Download className="h-3.5 w-3.5" />}
-              onClick={() =>
-                void downloadWithAuth(`/api/banks/${bank.id}/export-word`, `${bank.title}.docx`)
-              }
-            >
-              导出 Word
-            </Button>
-            <Button
-              variant="secondary"
-              icon={<Printer className="h-3.5 w-3.5" />}
-              onClick={() => setShowPrint(true)}
-            >
-              打印讲义
-            </Button>
+            {canExport ? (
+              <>
+                <Button
+                  variant="secondary"
+                  icon={<Download className="h-3.5 w-3.5" />}
+                  onClick={() =>
+                    void downloadWithAuth(`/api/banks/${bank.id}/export`, `${bank.title}.xlsx`)
+                  }
+                >
+                  导出 Excel
+                </Button>
+                <Button
+                  variant="secondary"
+                  icon={<Download className="h-3.5 w-3.5" />}
+                  onClick={() =>
+                    void downloadWithAuth(`/api/banks/${bank.id}/export-word`, `${bank.title}.docx`)
+                  }
+                >
+                  导出 Word
+                </Button>
+                <Button
+                  variant="secondary"
+                  icon={<Printer className="h-3.5 w-3.5" />}
+                  onClick={() => setShowPrint(true)}
+                >
+                  打印讲义
+                </Button>
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/40 dark:text-amber-200">
+                <Lock className="h-3.5 w-3.5" />
+                只读分享 · 不可导出/克隆
+              </span>
+            )}
           </>
         }
       />
@@ -965,6 +1018,32 @@ export const BankDetailPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <div className="hidden items-center rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 md:inline-flex">
+                <button
+                  type="button"
+                  onClick={() => setQuestionViewMode('card')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
+                    questionViewMode === 'card'
+                      ? 'bg-white text-brand-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  卡片视图
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuestionViewMode('pta-list')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
+                    questionViewMode === 'pta-list'
+                      ? 'bg-white text-brand-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <List className="h-3.5 w-3.5" />
+                  Pintia 列表
+                </button>
+              </div>
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1001,14 +1080,131 @@ export const BankDetailPage: React.FC = () => {
               title="当前筛选范围暂无题目"
               description="可点击右上角「批量导题」快速导入整套试卷，或点击「新增一题」录入"
             />
+          ) : questionViewMode === 'pta-list' ? (
+            <Card padding="none" className="overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="ksb-pta-table w-full min-w-[700px] border-collapse text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50/90 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                    <tr>
+                      <th className="w-14 px-4 py-3">题号</th>
+                      <th className="w-20 px-3 py-3">状态</th>
+                      <th className="w-28 px-3 py-3">题型</th>
+                      <th className="px-3 py-3">题干摘要 &amp; 章节</th>
+                      <th className="w-24 px-3 py-3">难度</th>
+                      <th className="w-36 px-4 py-3 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {questions.map((q, idx) => {
+                      const subtype = resolveQuestionSubtype(q);
+                      const subtypeLabel = getQuestionDisplayTypeLabel(q);
+                      const cleanStemLine =
+                        q.stem
+                          .replace(/```[\s\S]*?```/g, ' [代码片段] ')
+                          .replace(/!\[[^\]]*\]\([^)]+\)/g, ' [题图] ')
+                          .replace(/\s+/g, ' ')
+                          .trim() || '（无文本题干）';
+                      return (
+                        <tr key={q.id}>
+                          <td className="px-4 py-3 font-mono font-bold text-slate-500 tabular-nums">
+                            P{String(idx + 1).padStart(3, '0')}
+                          </td>
+                          <td className="px-3 py-3">
+                            {q.record?.lastIsCorrect === true ? (
+                              <span className="inline-flex rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] font-bold text-emerald-700">
+                                AC
+                              </span>
+                            ) : q.record?.lastIsCorrect === false ? (
+                              <span className="inline-flex rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 font-mono text-[11px] font-bold text-rose-700">
+                                WA
+                              </span>
+                            ) : (
+                              <span className="font-mono text-[11px] text-slate-400">--</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-3">
+                            <Badge tone="brand">{subtypeLabel}</Badge>
+                          </td>
+                          <td className="max-w-md px-3 py-3">
+                            <div className="truncate font-medium text-slate-900">
+                              {cleanStemLine}
+                            </div>
+                            {q.chapterTitle && (
+                              <div className="mt-0.5 truncate text-[11px] text-slate-500">
+                                {q.chapterTitle}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-3">
+                            <Badge
+                              tone={
+                                q.difficulty >= 4
+                                  ? 'danger'
+                                  : q.difficulty <= 2
+                                    ? 'success'
+                                    : 'neutral'
+                              }
+                            >
+                              {DIFFICULTY_LABELS[q.difficulty] || `难度${q.difficulty}`}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {subtype === 'program' ? (
+                                <Link
+                                  to={`/oj/${q.id}`}
+                                  className="inline-flex items-center gap-1 rounded border border-brand-200 bg-brand-50 px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100"
+                                >
+                                  <Terminal className="h-3 w-3" />
+                                  进入 OJ
+                                </Link>
+                              ) : (
+                                <Link
+                                  to={`/practice/${bank.id}?mode=order&startIndex=${idx}`}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-brand-300 hover:text-brand-600"
+                                >
+                                  做题
+                                </Link>
+                              )}
+                              {bank.canEdit && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingQ(q)}
+                                  className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-brand-600"
+                                  title="编辑"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
           ) : (
             <div className="space-y-3">
-              {questions.map((q, idx) => (
+              {questions.map((q, idx) => {
+                const subtype = resolveQuestionSubtype(q);
+                const subtypeLabel = getQuestionDisplayTypeLabel(q);
+                return (
                 <Card key={q.id} padding="sm" className="sm:p-5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-bold text-slate-500 tabular-nums">#{idx + 1}</span>
-                      <Badge tone="brand">{QUESTION_TYPE_LABELS[q.type]}</Badge>
+                      <Badge tone="brand">{subtypeLabel}</Badge>
+                      {subtype === 'program' && (
+                        <Link
+                          to={`/oj/${q.id}`}
+                          className="inline-flex items-center gap-1 rounded border border-brand-200 bg-brand-50 px-2 py-0.5 text-[11px] font-semibold text-brand-700 hover:bg-brand-100"
+                        >
+                          <Terminal className="h-3 w-3" />
+                          进入 OJ
+                        </Link>
+                      )}
                       <Badge
                         tone={q.difficulty >= 4 ? 'danger' : q.difficulty <= 2 ? 'success' : 'neutral'}
                       >
@@ -1084,14 +1280,16 @@ export const BankDetailPage: React.FC = () => {
                   )}
 
                   <div className="mt-3 flex flex-wrap items-baseline gap-3 border-t border-slate-100 pt-2.5 text-xs">
-                    <span className="font-bold text-emerald-700">
-                      答案：
-                      {q.type === 'boolean'
-                        ? q.answer === 'A'
-                          ? '正确'
-                          : '错误'
-                        : q.answer}
-                    </span>
+                    <div className="flex flex-wrap items-baseline gap-1 font-bold text-emerald-700">
+                      <span className="shrink-0">答案：</span>
+                      {q.type === 'boolean' ? (
+                        <span>{q.answer === 'A' ? '正确' : '错误'}</span>
+                      ) : /```|\n|!\[[^\]]*\]\([^)]+\)/.test(q.answer) ? (
+                        <RichCodeText text={q.answer} inline />
+                      ) : (
+                        <span>{q.answer}</span>
+                      )}
+                    </div>
                     {q.explanation && (
                       <span className="text-slate-600">
                         解析：
@@ -1103,7 +1301,8 @@ export const BankDetailPage: React.FC = () => {
                     )}
                   </div>
                 </Card>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1334,6 +1533,14 @@ export const BankDetailPage: React.FC = () => {
         bankTitle={bank.title}
         totalQuestions={stats?.totalCount ?? questions.length}
         autoStart={false}
+        onApplied={() => void loadDetail()}
+      />
+
+      <BankCompareModal
+        open={showCompareModal}
+        onClose={() => setShowCompareModal(false)}
+        bankId={bank.id}
+        bankTitle={bank.title}
         onApplied={() => void loadDetail()}
       />
     </div>

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Bookmark,
   CheckCircle2,
@@ -11,16 +12,28 @@ import {
   Plus,
   Send,
   Star,
+  Code2,
+  ExternalLink,
 } from 'lucide-react';
 import {
   DIFFICULTY_LABELS,
-  QUESTION_TYPE_LABELS,
   type ParsedQuestionDraft,
   type QuestionItem,
   type QuestionOption,
+  type SimilarQuestionItem,
 } from '../../shared/types.js';
+import {
+  countStemBlankSlots,
+  extractCodeBlankHints,
+  formatSlotPrimaryAnswer,
+  getQuestionDisplayTypeLabel,
+  resolveQuestionSubtype,
+  splitFillAnswerSlots,
+} from '../../shared/questionSubtypes.js';
 import { apiFetch } from '../lib/api';
 import { RichCodeText } from './RichCodeText';
+import { OjWorkbench } from './OjWorkbench';
+import { AiMarkdownContent } from './AiMarkdownContent';
 import { Alert, Badge, Button, Card, INPUT_CLS, TEXTAREA_CLS } from './ui';
 
 const renderDifficultyAndStarBadges = (q: QuestionItem) => {
@@ -50,6 +63,7 @@ interface QuestionCardProps {
   canSaveAiToQuestion?: boolean;
   fontSize?: QuestionFontSize;
   eyeCare?: boolean;
+  noteToggleSignal?: number;
   onSubmitAnswer: (answer: string) => Promise<{
     isCorrect: boolean;
     standardAnswer: string;
@@ -112,7 +126,9 @@ function formatQuestionDisplayAnswer(question: QuestionItem, ans: string): strin
     return ans === 'A' ? '正确 (A)' : ans === 'B' ? '错误 (B)' : ans;
   }
   if (question.type === 'fill') {
-    return ans.split('|').join('  |  ');
+    return splitFillAnswerSlots(ans)
+      .map((slot) => formatSlotPrimaryAnswer(slot))
+      .join('  |  ');
   }
   return ans;
 }
@@ -120,6 +136,35 @@ function formatQuestionDisplayAnswer(question: QuestionItem, ans: string): strin
 function checkOptionCorrect(standardAnswer: string, optKey: string): boolean {
   const ans = (standardAnswer || '').toUpperCase();
   return ans.includes(optKey.toUpperCase());
+}
+
+function normalizeChoiceLetters(raw: string): string {
+  return Array.from(
+    new Set(
+      raw
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z]/g, '')
+        .split('')
+    )
+  )
+    .sort()
+    .join('');
+}
+
+function evaluateObjectiveLocally(question: QuestionItem, userAns: string): boolean | null {
+  const std = (question.answer || '').trim().toUpperCase();
+  if (!std) return null;
+  if (question.type === 'single' || question.type === 'boolean') {
+    return userAns.trim().toUpperCase() === std;
+  }
+  if (question.type === 'multiple') {
+    const normUser = normalizeChoiceLetters(userAns);
+    const normStd = normalizeChoiceLetters(std);
+    if (!normUser || !normStd) return null;
+    return normUser === normStd;
+  }
+  return null;
 }
 
 function parseRecordedAnswer(
@@ -143,7 +188,7 @@ function parseRecordedAnswer(
   }
   const raw = (rec?.lastAnswer ?? '').trim();
   if (question.type === 'fill') {
-    const parts = raw ? raw.split('|') : [];
+    const parts = raw ? splitFillAnswerSlots(raw, blankSlotCount) : [];
     const fillValues = Array.from({ length: blankSlotCount }, (_, idx) => parts[idx] ?? '');
     return { hasHistory: true, selectedKeys: [], fillValues, shortValue: '' };
   }
@@ -183,6 +228,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   canSaveAiToQuestion = false,
   fontSize = 'md',
   eyeCare = false,
+  noteToggleSignal = 0,
   onSubmitAnswer,
   onToggleMaster,
   onToggleFavorite,
@@ -209,13 +255,31 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   const [savingNote, setSavingNote] = useState(false);
 
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiElapsedMs, setAiElapsedMs] = useState(0);
   const [aiExplain, setAiExplain] = useState<{
     keyPoint: string;
     analysis: string;
     mnemonic: string;
+    ragUsed?: boolean;
+    ragReferencesCount?: number;
+    latencyMs?: number;
+    totalTokens?: number;
+    tokensPerSec?: number;
   } | null>(null);
   const [aiError, setAiError] = useState('');
   const [savedToQuestionToast, setSavedToQuestionToast] = useState(false);
+
+  useEffect(() => {
+    if (!aiLoading) {
+      setAiElapsedMs(0);
+      return;
+    }
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      setAiElapsedMs(Date.now() - start);
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [aiLoading]);
 
   const [similarLoading, setSimilarLoading] = useState(false);
   const [similarDraft, setSimilarDraft] = useState<ParsedQuestionDraft | null>(null);
@@ -223,11 +287,33 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   const [similarChecked, setSimilarChecked] = useState<boolean | null>(null);
   const [similarSaved, setSimilarSaved] = useState(false);
 
+  const [libSimilarLoading, setLibSimilarLoading] = useState(false);
+  const [libSimilarOpen, setLibSimilarOpen] = useState(false);
+  const [libSimilarMode, setLibSimilarMode] = useState<'semantic' | 'fallback'>('semantic');
+  const [libSimilarItems, setLibSimilarItems] = useState<SimilarQuestionItem[]>([]);
+
+  useEffect(() => {
+    if (noteToggleSignal > 0) {
+      setShowNoteEditor((v) => !v);
+    }
+  }, [noteToggleSignal]);
+
+  const [showOjIDE, setShowOjIDE] = useState(true);
+
+  const subtype = useMemo(() => resolveQuestionSubtype(question), [question]);
+  const subtypeLabel = useMemo(() => getQuestionDisplayTypeLabel(question), [question]);
+
   const blankSlotCount = useMemo(() => {
     if (question.type !== 'fill') return 1;
-    const ansSlots = question.answer ? question.answer.split('|').length : 1;
-    return Math.max(1, ansSlots);
-  }, [question.type, question.answer]);
+    const ansSlots = question.answer ? splitFillAnswerSlots(question.answer).length : 1;
+    const stemSlots = countStemBlankSlots(question.stem);
+    return Math.max(1, ansSlots, stemSlots);
+  }, [question.type, question.answer, question.stem]);
+
+  const codeBlankHints = useMemo(
+    () => (subtype === 'code_fill' ? extractCodeBlankHints(question.stem, blankSlotCount) : []),
+    [subtype, question.stem, blankSlotCount]
+  );
 
   const renderedOptions: Array<QuestionOption & { displayKey: string }> = useMemo(
     () => getRenderedOptions(question, shuffleOptions),
@@ -251,11 +337,20 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     setSimilarAnswer('');
     setSimilarChecked(null);
     setSimilarSaved(false);
+    setLibSimilarOpen(false);
+    setLibSimilarItems([]);
   }, [question.id, blankSlotCount]);
 
   const showReveal = reciteMode || submittedResult !== null || historyRevealed;
   const standardAnswer = submittedResult?.standardAnswer ?? question.answer;
   const explanationText = submittedResult?.explanation ?? question.explanation;
+
+  const filledBlanksForStem = useMemo(() => {
+    if (!showReveal || question.type !== 'fill') return undefined;
+    return splitFillAnswerSlots(standardAnswer, blankSlotCount).map(
+      (slot) => (slot.split('//')[0] || slot).trim()
+    );
+  }, [showReveal, question.type, standardAnswer, blankSlotCount]);
 
   const isOptionCorrect = (optKey: string) => checkOptionCorrect(standardAnswer, optKey);
 
@@ -272,11 +367,24 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     if (submitting || !answerToSend.trim()) return;
     setSubmitting(true);
     setSubmitError('');
+    const localCorrect = evaluateObjectiveLocally(question, answerToSend);
+    const optimisticShown = localCorrect !== null;
+    if (optimisticShown) {
+      setSubmittedResult({
+        isCorrect: localCorrect,
+        standardAnswer: question.answer,
+        explanation: question.explanation || '',
+      });
+      setHistoryRevealed(false);
+    }
     try {
       const res = await onSubmitAnswer(answerToSend);
       setSubmittedResult(res);
       setHistoryRevealed(false);
     } catch (err) {
+      if (optimisticShown) {
+        setSubmittedResult(null);
+      }
       setSubmitError(err instanceof Error ? err.message : '提交作答失败，请检查网络后重试');
     } finally {
       setSubmitting(false);
@@ -344,6 +452,11 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         keyPoint: string;
         analysis: string;
         mnemonic: string;
+        ragUsed?: boolean;
+        ragReferencesCount?: number;
+        latencyMs?: number;
+        totalTokens?: number;
+        tokensPerSec?: number;
       }>('/api/ai/explain', {
         method: 'POST',
         json: {
@@ -360,6 +473,24 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       setAiError(err instanceof Error ? err.message : 'AI 讲题请求失败');
     } finally {
       setAiLoading(false);
+    }
+  };
+
+  const handleFindSimilarInLibrary = async () => {
+    setLibSimilarOpen(true);
+    setLibSimilarLoading(true);
+    setAiError('');
+    try {
+      const res = await apiFetch<{
+        items: SimilarQuestionItem[];
+        modeUsed: 'semantic' | 'fallback';
+      }>(`/api/practice/similar/${question.id}?limit=5`);
+      setLibSimilarItems(res.items || []);
+      setLibSimilarMode(res.modeUsed || 'semantic');
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : '检索库内相似题失败');
+    } finally {
+      setLibSimilarLoading(false);
     }
   };
 
@@ -390,7 +521,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   return (
     <Card
       padding="lg"
-      className={eyeCare ? 'border-[#D9E5C9] bg-[#F7FAF2]' : 'border-[#EBEEF5] bg-white'}
+      className={`ksb-mobile-surface ${eyeCare ? 'border-[#D9E5C9] bg-[#F7FAF2]' : 'border-[#EBEEF5] bg-white'}`}
     >
       {/* 顶部题目元信息与工具按钮（收藏 / 斩题 / 笔记） */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[#F0F2F5] pb-3">
@@ -413,7 +544,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
           {question.record?.isMastered && <Badge tone="success">已斩题</Badge>}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="hidden items-center gap-1 md:flex">
           {onToggleFavorite && (
             <Button
               size="sm"
@@ -461,11 +592,25 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       </div>
 
       {/* 棱题 · PrismQ：行内蓝底题型标签 + 题干文本 */}
-      <div className={`mb-5 font-medium text-[#303133] ${STEM_SIZE_CLASSES[fontSize]}`}>
+      <div className={`mb-5 min-w-0 break-words font-medium text-[#303133] [overflow-wrap:anywhere] ${STEM_SIZE_CLASSES[fontSize]}`}>
         <span className="mr-2 inline-block -translate-y-0.5 rounded-[4px] bg-brand-600 px-2 py-0.5 align-middle text-xs font-semibold text-white">
-          {QUESTION_TYPE_LABELS[question.type]}
+          {subtypeLabel}
         </span>
-        <RichCodeText text={question.stem} inline className="align-middle" />
+        {subtype === 'program' && (
+          <Link
+            to={`/oj/${question.id}`}
+            className="mr-2 inline-flex -translate-y-0.5 items-center gap-1 rounded-[4px] border border-brand-200 bg-brand-50 px-2 py-0.5 align-middle text-xs font-semibold text-brand-700 hover:bg-brand-100"
+          >
+            <Code2 className="h-3 w-3" />
+            进入 PTA/HUSTOJ 工作台
+          </Link>
+        )}
+        <RichCodeText
+          text={question.stem}
+          inline
+          filledBlanks={filledBlanksForStem}
+          className="align-middle"
+        />
       </div>
 
       {/* 棱题 · PrismQ：圆形单选 / 方角多选指示器 + A、选项正文 */}
@@ -477,7 +622,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
 
             let cardStyle = eyeCare
               ? 'border-[#DCE5CE] bg-white/80 text-[#303133] hover:border-brand-500 hover:bg-[#EBF5FF]/60'
-              : 'border-[#E4E7ED] bg-white text-[#303133] hover:border-brand-400 hover:bg-[#F0F7FF]';
+              : 'border-[#E4E7ED] bg-white text-[#303133] hover:border-brand-400 hover:bg-[#F0F7FF] max-md:border-transparent max-md:bg-[#F2F2F7] dark:max-md:bg-[#2C2C2E]';
             let indicatorStyle = 'border-[#C0C4CC] bg-white text-[#606266]';
 
             if (showReveal) {
@@ -503,7 +648,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                 type="button"
                 disabled={showReveal || submitting}
                 onClick={() => handleOptionClick(opt.key)}
-                className={`flex min-h-[48px] w-full select-none items-start gap-3 rounded-lg border px-3.5 py-3 text-left transition active:scale-[0.99] sm:px-4 ${cardStyle}`}
+                className={`flex min-h-[48px] w-full select-none items-start gap-3 rounded-xl border px-3.5 py-3 text-left transition active:scale-[0.99] max-md:rounded-[14px] sm:px-4 ${cardStyle}`}
               >
                 <span
                   className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border text-[11px] font-bold transition ${
@@ -512,7 +657,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                 >
                   {opt.displayKey}
                 </span>
-                <span className={`flex-1 ${OPT_SIZE_CLASSES[fontSize]}`}>
+                <span className={`min-w-0 flex-1 break-words [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}>
                   <span className="mr-1 font-semibold">{opt.displayKey}、</span>
                   <RichCodeText text={opt.content} inline />
                 </span>
@@ -545,30 +690,62 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
 
       {question.type === 'fill' && !reciteMode && (
         <div className="space-y-3">
-          {fillValues.map((val, idx) => (
-            <div key={idx} className="flex items-center gap-2">
-              <span className="w-16 shrink-0 text-xs font-semibold text-[#606266]">
-                第 {idx + 1} 空
+          {subtype === 'code_fill' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300">
+              <span>
+                程序填空题：请按顺序填写上方代码框内{' '}
+                <strong>第 1 ~ {blankSlotCount} 空</strong> 的 Python / 代码片段
               </span>
-              <input
-                type="text"
-                disabled={showReveal}
-                value={val}
-                onChange={(e) => {
-                  const next = [...fillValues];
-                  next[idx] = e.target.value;
-                  setFillValues(next);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !showReveal) {
-                    void handleSubmit(fillValues.join('|'));
-                  }
-                }}
-                placeholder={`请输入第 ${idx + 1} 空答案`}
-                className={`${INPUT_CLS} flex-1`}
-              />
+              <span className="font-mono text-[11px] opacity-80">已关闭自动大小写纠错</span>
             </div>
-          ))}
+          )}
+          {fillValues.map((val, idx) => {
+            const hint = codeBlankHints[idx];
+            return (
+              <div key={idx} className="space-y-1">
+                {hint && (
+                  <div className="flex items-center gap-1.5 pl-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-700 dark:text-amber-300">
+                      第 {idx + 1} 空提示
+                    </span>
+                    <span className="truncate">{hint}</span>
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <span className="w-16 shrink-0 text-xs font-semibold text-[#606266]">
+                    第 {idx + 1} 空
+                  </span>
+                  <input
+                    type="text"
+                    disabled={showReveal}
+                    value={val}
+                    autoCapitalize={subtype === 'code_fill' ? 'off' : undefined}
+                    autoCorrect={subtype === 'code_fill' ? 'off' : undefined}
+                    spellCheck={subtype === 'code_fill' ? false : undefined}
+                    enterKeyHint={idx === fillValues.length - 1 ? 'done' : 'next'}
+                    onChange={(e) => {
+                      const next = [...fillValues];
+                      next[idx] = e.target.value;
+                      setFillValues(next);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !showReveal) {
+                        void handleSubmit(fillValues.join('|'));
+                      }
+                    }}
+                    placeholder={
+                      hint
+                        ? `第 ${idx + 1} 空（${hint}）`
+                        : subtype === 'code_fill'
+                          ? `输入第 ${idx + 1} 空代码片段...`
+                          : `请输入第 ${idx + 1} 空答案`
+                    }
+                    className={`${INPUT_CLS} flex-1 ${subtype === 'code_fill' ? 'font-mono text-[13px]' : ''}`}
+                  />
+                </div>
+              </div>
+            );
+          })}
           {!showReveal && (
             <div className="border-t border-dashed border-[#DCDFE6] pt-4 text-center">
               <Button
@@ -579,7 +756,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                 onClick={() => void handleSubmit(fillValues.join('|'))}
                 className="w-full sm:w-auto sm:min-w-[180px]"
               >
-                提交填空答案
+                {subtype === 'code_fill' ? '提交程序填空答案' : '提交填空答案'}
               </Button>
             </div>
           )}
@@ -588,27 +765,111 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
 
       {question.type === 'short' && !reciteMode && (
         <div className="space-y-3">
-          <textarea
-            rows={4}
-            disabled={showReveal}
-            value={shortValue}
-            onChange={(e) => setShortValue(e.target.value)}
-            placeholder="请输入你的作答思路或关键要点..."
-            className={TEXTAREA_CLS}
-          />
-          {!showReveal && (
-            <div className="border-t border-dashed border-[#DCDFE6] pt-4 text-center">
-              <Button
-                size="lg"
-                loading={submitting}
-                disabled={!shortValue.trim()}
-                icon={!submitting ? <Send className="h-3.5 w-3.5" /> : undefined}
-                onClick={() => void handleSubmit(shortValue)}
-                className="w-full sm:w-auto sm:min-w-[180px]"
-              >
-                提交并核对参考答案
-              </Button>
-            </div>
+          {subtype === 'program' ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800/60">
+                <div className="flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200">
+                  <Code2 className="h-4 w-4 text-brand-600" />
+                  <span>程序设计作答模式（支持在线运行与 HUSTOJ 测试点评测）</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowOjIDE((v) => !v)}
+                    className="rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-brand-400 hover:text-brand-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  >
+                    {showOjIDE ? '切换纯文本作答' : '展开 OJ 编程工作台'}
+                  </button>
+                  <Link
+                    to={`/oj/${question.id}`}
+                    className="inline-flex items-center gap-1 rounded border border-brand-200 bg-brand-50 px-2.5 py-1 text-xs font-semibold text-brand-700 hover:bg-brand-100"
+                  >
+                    全屏 OJ
+                    <ExternalLink className="h-3 w-3" />
+                  </Link>
+                </div>
+              </div>
+
+              {showOjIDE && !showReveal ? (
+                <OjWorkbench
+                  key={question.id}
+                  problem={{
+                    id: question.id,
+                    title: question.stem.split('\n')[0] || '程序设计题',
+                    stem: question.stem,
+                    answer: question.answer,
+                    explanation: question.explanation,
+                    subtypeLabel: '程序设计题',
+                    difficulty: question.difficulty,
+                    tags: question.tags,
+                  }}
+                  initialCode={shortValue || undefined}
+                  mode="embedded"
+                  onCodeChange={(code) => setShortValue(code)}
+                  onJudged={(_res, code) => setShortValue(code)}
+                />
+              ) : (
+                <textarea
+                  rows={8}
+                  disabled={showReveal}
+                  value={shortValue}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  onChange={(e) => setShortValue(e.target.value)}
+                  placeholder="请编写你的完整实现代码或关键逻辑..."
+                  className={`${TEXTAREA_CLS} font-mono text-[13px]`}
+                />
+              )}
+
+              {!showReveal && (
+                <div className="border-t border-dashed border-[#DCDFE6] pt-4 text-center">
+                  <Button
+                    size="lg"
+                    loading={submitting}
+                    disabled={!shortValue.trim()}
+                    icon={!submitting ? <Send className="h-3.5 w-3.5" /> : undefined}
+                    onClick={() => void handleSubmit(shortValue)}
+                    className="w-full sm:w-auto sm:min-w-[200px]"
+                  >
+                    提交代码并记录做题进度
+                  </Button>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <textarea
+                rows={subtype === 'code_debug' ? 6 : 4}
+                disabled={showReveal}
+                value={shortValue}
+                onChange={(e) => setShortValue(e.target.value)}
+                placeholder={
+                  subtype === 'code_output'
+                    ? '请写出程序执行后的输出结果（多行输出请直接换行输入）...'
+                    : subtype === 'code_debug'
+                      ? '请指出代码存在的问题并给出修改后的写法...'
+                      : subtype === 'scenario'
+                        ? '请写出推荐方案与选型理由...'
+                        : '请输入你的作答思路或关键要点...'
+                }
+                className={`${TEXTAREA_CLS} ${subtype === 'code_output' || subtype === 'code_debug' ? 'font-mono text-[13px]' : ''}`}
+              />
+              {!showReveal && (
+                <div className="border-t border-dashed border-[#DCDFE6] pt-4 text-center">
+                  <Button
+                    size="lg"
+                    loading={submitting}
+                    disabled={!shortValue.trim()}
+                    icon={!submitting ? <Send className="h-3.5 w-3.5" /> : undefined}
+                    onClick={() => void handleSubmit(shortValue)}
+                    className="w-full sm:w-auto sm:min-w-[180px]"
+                  >
+                    提交并核对参考答案
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -622,7 +883,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       {/* 答案与解析展开区 */}
       {showReveal && (
         <div
-          className={`mt-6 space-y-4 rounded-lg border p-4 sm:p-5 ${
+          className={`ksb-reveal-panel mt-6 space-y-4 rounded-lg border p-4 sm:p-5 ${
             eyeCare
               ? 'border-[#D9E5C9] bg-[#EEF4E5]'
               : 'border-[#E4E7ED] bg-[#F8FAFC]'
@@ -683,24 +944,71 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
             )
           )}
 
-          <div className="flex flex-wrap items-baseline gap-2.5">
-            <span className="rounded-[4px] bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white">
-              参考答案
-            </span>
-            <span className="text-base font-bold text-emerald-700">
-              {formatDisplayAnswer(standardAnswer)}
-            </span>
+          <div className="min-w-0 space-y-2">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="shrink-0 rounded-[4px] bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white">
+                  参考答案
+                </span>
+                {question.type !== 'fill' &&
+                  !/```|\n|!\[[^\]]*\]\([^)]+\)/.test(standardAnswer) &&
+                  subtype !== 'program' && (
+                    <span className="min-w-0 break-words text-base font-bold text-emerald-700 [overflow-wrap:anywhere]">
+                      {formatDisplayAnswer(standardAnswer)}
+                    </span>
+                  )}
+              </div>
+              {subtype === 'program' && (
+                <Link
+                  to={`/oj/${question.id}`}
+                  className="inline-flex items-center gap-1 rounded border border-brand-200 bg-brand-50 px-2.5 py-1 text-xs font-semibold text-brand-700 hover:bg-brand-100"
+                >
+                  在 PTA/HUSTOJ 工作台运行调试
+                  <ExternalLink className="h-3 w-3" />
+                </Link>
+              )}
+            </div>
+
+            {question.type === 'fill' && (
+              <div className="flex flex-wrap gap-2">
+                {splitFillAnswerSlots(standardAnswer, blankSlotCount).map((slot, idx) => (
+                  <div
+                    key={idx}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/90 px-2.5 py-1 text-xs dark:border-emerald-800/60 dark:bg-emerald-950/30"
+                  >
+                    <span className="shrink-0 rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                      第 {idx + 1} 空
+                    </span>
+                    {/!\[[^\]]*\]\([^)]+\)/.test(slot) ? (
+                      <RichCodeText text={formatSlotPrimaryAnswer(slot)} inline />
+                    ) : (
+                      <code className="break-all font-mono font-bold text-emerald-800 dark:text-emerald-200">
+                        {formatSlotPrimaryAnswer(slot)}
+                      </code>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {question.type !== 'fill' &&
+              (/```|\n|!\[[^\]]*\]\([^)]+\)/.test(standardAnswer) || subtype === 'program') && (
+                <RichCodeText
+                  text={standardAnswer}
+                  className={`min-w-0 break-words text-[#303133] [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}
+                />
+              )}
           </div>
 
-          <div>
+          <div className="min-w-0">
             <div className="mb-1 text-xs font-bold text-[#606266]">试题解析</div>
             {explanationText ? (
               <RichCodeText
                 text={explanationText}
-                className={`text-[#303133] ${OPT_SIZE_CLASSES[fontSize]}`}
+                className={`min-w-0 break-words text-[#303133] [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}
               />
             ) : (
-              <p className={`whitespace-pre-wrap text-[#303133] ${OPT_SIZE_CLASSES[fontSize]}`}>
+              <p className={`whitespace-pre-wrap break-words text-[#303133] [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}>
                 暂无文字解析，可点击下方「AI 深度讲题」自动生成深度剖析。
               </p>
             )}
@@ -725,17 +1033,49 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
             >
               AI 举一反三（出变式题）
             </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={libSimilarLoading}
+              icon={!libSimilarLoading ? <Sparkles className="h-3.5 w-3.5 text-sky-600" /> : undefined}
+              onClick={() => void handleFindSimilarInLibrary()}
+            >
+              相似真题推荐
+            </Button>
           </div>
+
+          {aiLoading && (
+            <div className="flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-800">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-600" />
+              <span>
+                AI 正在深度分析考点与解题思路… 已用时 {(aiElapsedMs / 1000).toFixed(1)}s
+              </span>
+            </div>
+          )}
 
           {aiError && <Alert tone="error">{aiError}</Alert>}
 
           {aiExplain && (
-            <div className="space-y-2.5 rounded-lg border border-indigo-200 bg-indigo-50/70 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-900">
-                  <Sparkles className="h-4 w-4" />
-                  AI 深度剖析 · {aiExplain.keyPoint}
-                </span>
+            <div className="ksb-ai-explain-card space-y-3 rounded-lg border border-indigo-200 bg-indigo-50/70 p-4 dark:border-indigo-500/30 dark:bg-indigo-950/35">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-200/70 pb-2.5 dark:border-indigo-500/20">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                    <Sparkles className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    <span className="break-words">核心考点 · {aiExplain.keyPoint}</span>
+                  </span>
+                  {aiExplain.ragUsed && (
+                    <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-800 dark:bg-sky-900/50 dark:text-sky-200">
+                      BGE-M3 RAG ({aiExplain.ragReferencesCount || 1} 题参考)
+                    </span>
+                  )}
+                  {(aiExplain.totalTokens || aiExplain.latencyMs) && (
+                    <span className="rounded-full bg-white/90 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-slate-800 dark:text-indigo-300 tabular-nums">
+                      {aiExplain.latencyMs ? `${(aiExplain.latencyMs / 1000).toFixed(1)}s` : ''}
+                      {aiExplain.totalTokens ? ` · ${aiExplain.totalTokens} tok` : ''}
+                      {aiExplain.tokensPerSec ? ` · ${aiExplain.tokensPerSec} tok/s` : ''}
+                    </span>
+                  )}
+                </div>
                 {canSaveAiToQuestion && (
                   <Button
                     size="sm"
@@ -746,12 +1086,11 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                   </Button>
                 )}
               </div>
-              <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-800">
-                {aiExplain.analysis}
-              </p>
+              <AiMarkdownContent content={aiExplain.analysis} />
               {aiExplain.mnemonic && (
-                <div className="rounded-md border border-indigo-200 bg-white px-3 py-2 text-xs font-medium text-indigo-950">
-                  记忆口诀：{aiExplain.mnemonic}
+                <div className="break-words rounded-md border border-indigo-200/80 bg-white/90 px-3 py-2 text-xs font-medium text-indigo-950 dark:border-indigo-500/30 dark:bg-slate-900/70 dark:text-indigo-200 [overflow-wrap:anywhere]">
+                  <span className="mr-1 font-bold text-indigo-700 dark:text-indigo-300">记忆口诀：</span>
+                  {aiExplain.mnemonic}
                 </div>
               )}
             </div>
@@ -779,7 +1118,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                 )}
               </div>
 
-              <p className="text-sm font-medium text-slate-900">{similarDraft.stem}</p>
+              <p className="break-words text-sm font-medium text-slate-900 [overflow-wrap:anywhere]">{similarDraft.stem}</p>
 
               {similarDraft.options.length > 0 && (
                 <div className="space-y-1.5">
@@ -814,6 +1153,56 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                   {similarDraft.explanation && (
                     <div className="mt-1 leading-relaxed">{similarDraft.explanation}</div>
                   )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {libSimilarOpen && (
+            <div className="space-y-2.5 rounded-lg border border-sky-200 bg-sky-50/60 p-4 dark:border-sky-500/30 dark:bg-sky-950/30">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-900 dark:text-sky-200">
+                  <Sparkles className="h-3.5 w-3.5 text-sky-600" />
+                  举一反三 · 库内相似真题推荐（{libSimilarMode === 'semantic' ? 'BGE-M3 语义匹配' : '同章同题型匹配'}）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLibSimilarOpen(false)}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                >
+                  收起
+                </button>
+              </div>
+              {libSimilarLoading ? (
+                <div className="text-xs text-sky-800">正在语义检索同考点题目…</div>
+              ) : libSimilarItems.length === 0 ? (
+                <div className="text-xs text-slate-500">当前题库池内暂未发现高相似度关联题目。</div>
+              ) : (
+                <div className="space-y-2">
+                  {libSimilarItems.map((item) => (
+                    <div
+                      key={item.questionId}
+                      className="rounded-md border border-sky-200/80 bg-white p-3 text-xs dark:border-slate-700 dark:bg-slate-900/70"
+                    >
+                      <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone="brand">{QUESTION_TYPE_LABELS[item.type]}</Badge>
+                          <Badge tone="ai">相似度 {Math.round(item.similarityScore * 100)}%</Badge>
+                          {item.bankTitle && (
+                            <span className="text-[11px] text-slate-500">{item.bankTitle}</span>
+                          )}
+                        </div>
+                        <Link
+                          to={`/practice/${item.bankId}?mode=sequential&questionIds=${item.questionId}`}
+                          className="inline-flex items-center gap-0.5 font-semibold text-brand-600 hover:underline"
+                        >
+                          跳转刷这题
+                          <ExternalLink className="h-3 w-3" />
+                        </Link>
+                      </div>
+                      <p className="line-clamp-2 text-slate-800 dark:text-slate-200">{item.stem}</p>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -875,11 +1264,14 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
     [question, shuffleOptions]
   );
 
+  const subtypeLabel = useMemo(() => getQuestionDisplayTypeLabel(question), [question]);
+
   const blankSlotCount = useMemo(() => {
     if (question.type !== 'fill') return 1;
-    const ansSlots = question.answer ? question.answer.split('|').length : 1;
-    return Math.max(1, ansSlots);
-  }, [question.type, question.answer]);
+    const ansSlots = question.answer ? splitFillAnswerSlots(question.answer).length : 1;
+    const stemSlots = countStemBlankSlots(question.stem);
+    return Math.max(1, ansSlots, stemSlots);
+  }, [question.type, question.answer, question.stem]);
 
   const parsedPreview = useMemo(
     () => parseRecordedAnswer(question, blankSlotCount),
@@ -889,11 +1281,17 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
 
   const isMulti = question.type === 'multiple';
   const standardAnswer = question.answer;
+  const filledPreviewBlanks = useMemo(() => {
+    if (!previewReveal || question.type !== 'fill') return undefined;
+    return splitFillAnswerSlots(standardAnswer, blankSlotCount).map(
+      (slot) => (slot.split('//')[0] || slot).trim()
+    );
+  }, [previewReveal, question.type, standardAnswer, blankSlotCount]);
 
   return (
     <Card
       padding="lg"
-      className={eyeCare ? 'border-[#D9E5C9] bg-[#F7FAF2]' : 'border-[#E6E9EF] bg-white'}
+      className={`ksb-mobile-surface ${eyeCare ? 'border-[#D9E5C9] bg-[#F7FAF2]' : 'border-[#E6E9EF] bg-white'}`}
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[#F0F2F5] pb-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -915,7 +1313,7 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
           {question.record?.isMastered && <Badge tone="success">已斩题</Badge>}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="hidden items-center gap-1 md:flex">
           {hasFavoriteAction && (
             <Button
               size="sm"
@@ -958,11 +1356,16 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
         </div>
       </div>
 
-      <div className={`mb-5 font-medium text-[#1E293B] ${STEM_SIZE_CLASSES[fontSize]}`}>
+      <div className={`mb-5 min-w-0 break-words font-medium text-[#1E293B] [overflow-wrap:anywhere] ${STEM_SIZE_CLASSES[fontSize]}`}>
         <span className="mr-2 inline-block -translate-y-0.5 rounded-[4px] bg-brand-600 px-2 py-0.5 align-middle text-xs font-semibold text-white">
-          {QUESTION_TYPE_LABELS[question.type]}
+          {subtypeLabel}
         </span>
-        <RichCodeText text={question.stem} inline className="align-middle" />
+        <RichCodeText
+          text={question.stem}
+          inline
+          filledBlanks={filledPreviewBlanks}
+          className="align-middle"
+        />
       </div>
 
       {renderedOptions.length > 0 && (
@@ -973,7 +1376,7 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
               parsedPreview.hasHistory && parsedPreview.selectedKeys.includes(opt.key);
             let cardStyle = eyeCare
               ? 'border-[#DCE5CE] bg-white/80 text-[#303133]'
-              : 'border-[#E4E7ED] bg-white text-[#303133]';
+              : 'border-[#E4E7ED] bg-white text-[#303133] max-md:border-transparent max-md:bg-[#F2F2F7] dark:max-md:bg-[#2C2C2E]';
             let indicatorStyle = 'border-[#C0C4CC] bg-white text-[#606266]';
 
             if (previewReveal) {
@@ -993,7 +1396,7 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
             return (
               <div
                 key={opt.key}
-                className={`flex min-h-[48px] w-full select-none items-start gap-3 rounded-lg border px-3.5 py-3 text-left sm:px-4 ${cardStyle}`}
+                className={`flex min-h-[48px] w-full select-none items-start gap-3 rounded-xl border px-3.5 py-3 text-left max-md:rounded-[14px] sm:px-4 ${cardStyle}`}
               >
                 <span
                   className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border text-[11px] font-bold ${
@@ -1002,7 +1405,7 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
                 >
                   {opt.displayKey}
                 </span>
-                <span className={`flex-1 ${OPT_SIZE_CLASSES[fontSize]}`}>
+                <span className={`min-w-0 flex-1 break-words [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}>
                   <span className="mr-1 font-semibold">{opt.displayKey}、</span>
                   <RichCodeText text={opt.content} inline />
                 </span>
@@ -1089,27 +1492,37 @@ export const QuestionPreviewCard: React.FC<QuestionPreviewCardProps> = ({
 
       {previewReveal && (
         <div
-          className={`mt-6 space-y-4 rounded-lg border p-4 sm:p-5 ${
+          className={`ksb-reveal-panel mt-6 space-y-4 rounded-lg border p-4 sm:p-5 ${
             eyeCare ? 'border-[#D9E5C9] bg-[#EEF4E5]' : 'border-[#E4E7ED] bg-[#F8FAFC]'
           }`}
         >
-          <div className="flex flex-wrap items-baseline gap-2.5">
-            <span className="rounded-[4px] bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white">
-              参考答案
-            </span>
-            <span className="text-base font-bold text-emerald-700">
-              {formatQuestionDisplayAnswer(question, standardAnswer)}
-            </span>
+          <div className="min-w-0 space-y-2">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-2.5">
+              <span className="shrink-0 rounded-[4px] bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white">
+                参考答案
+              </span>
+              {!/```|\n|!\[[^\]]*\]\([^)]+\)/.test(standardAnswer) && (
+                <span className="min-w-0 break-words text-base font-bold text-emerald-700 [overflow-wrap:anywhere]">
+                  {formatQuestionDisplayAnswer(question, standardAnswer)}
+                </span>
+              )}
+            </div>
+            {/```|\n|!\[[^\]]*\]\([^)]+\)/.test(standardAnswer) && (
+              <RichCodeText
+                text={formatQuestionDisplayAnswer(question, standardAnswer)}
+                className={`min-w-0 break-words text-[#303133] [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}
+              />
+            )}
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="mb-1 text-xs font-bold text-[#606266]">试题解析</div>
             {question.explanation ? (
               <RichCodeText
                 text={question.explanation}
-                className={`text-[#303133] ${OPT_SIZE_CLASSES[fontSize]}`}
+                className={`min-w-0 break-words text-[#303133] [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}
               />
             ) : (
-              <p className={`whitespace-pre-wrap text-[#303133] ${OPT_SIZE_CLASSES[fontSize]}`}>
+              <p className={`whitespace-pre-wrap break-words text-[#303133] [overflow-wrap:anywhere] ${OPT_SIZE_CLASSES[fontSize]}`}>
                 暂无文字解析，可点击下方「AI 深度讲题」自动生成深度剖析。
               </p>
             )}

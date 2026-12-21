@@ -9,8 +9,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
@@ -246,6 +248,57 @@ object ResourcePackManager {
         runCatching {
             val root = File(context.filesDir, ROOT_DIR_NAME)
             if (root.exists()) root.deleteRecursively()
+        }
+    }
+
+    fun hasWebBundle(context: Context, versionCode: Int): Boolean {
+        if (versionCode <= 0) return false
+        val indexFile = File(packVersionDir(context, versionCode), "web/index.html")
+        return indexFile.exists() && indexFile.isFile && indexFile.length() > 0L
+    }
+
+    fun openWebAssetStream(context: Context, versionCode: Int, rawRelPath: String): InputStream? {
+        val cleanRel = rawRelPath
+            .replace('\\', '/')
+            .trimStart('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .ifBlank { "index.html" }
+        if (cleanRel.contains("..")) return null
+
+        if (versionCode > 0 && hasWebBundle(context, versionCode)) {
+            val webRoot = File(packVersionDir(context, versionCode), "web")
+            val target = File(webRoot, cleanRel)
+            val rootCanon = runCatching { webRoot.canonicalPath + File.separator }.getOrNull()
+            val targetCanon = runCatching { target.canonicalPath }.getOrNull()
+            if (rootCanon != null && targetCanon != null &&
+                targetCanon.startsWith(rootCanon) &&
+                target.exists() && target.isFile
+            ) {
+                return runCatching { FileInputStream(target) }.getOrNull()
+            }
+        }
+
+        // 回退至 APK 内置的离线初始前端包 (assets/web/...)
+        return runCatching { context.assets.open("web/$cleanRel") }.getOrNull()
+    }
+
+    fun guessMimeType(path: String): String {
+        val clean = path.substringBefore('?').substringBefore('#').lowercase()
+        return when {
+            clean.endsWith(".html") || clean.endsWith(".htm") -> "text/html"
+            clean.endsWith(".js") || clean.endsWith(".mjs") -> "application/javascript"
+            clean.endsWith(".css") -> "text/css"
+            clean.endsWith(".json") || clean.endsWith(".webmanifest") -> "application/json"
+            clean.endsWith(".svg") -> "image/svg+xml"
+            clean.endsWith(".png") -> "image/png"
+            clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "image/jpeg"
+            clean.endsWith(".webp") -> "image/webp"
+            clean.endsWith(".ico") -> "image/x-icon"
+            clean.endsWith(".woff2") -> "font/woff2"
+            clean.endsWith(".woff") -> "font/woff"
+            clean.endsWith(".ttf") -> "font/ttf"
+            else -> "application/octet-stream"
         }
     }
 }

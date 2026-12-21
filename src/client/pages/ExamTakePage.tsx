@@ -1,14 +1,29 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
+  ArrowLeft,
+  ArrowRight,
   Clock,
   AlertTriangle,
   CheckCircle2,
+  FileText,
+  LayoutGrid,
+  ListChecks,
   Lock,
   Send,
   ShieldAlert,
   ShieldCheck,
+  X,
+  Flag,
+  Code2,
 } from 'lucide-react';
+import {
+  countStemBlankSlots,
+  extractCodeBlankHints,
+  getQuestionDisplayTypeLabel,
+  resolveQuestionSubtype,
+} from '../../shared/questionSubtypes.js';
+import { OjWorkbench } from '../components/OjWorkbench';
 import {
   QUESTION_TYPE_LABELS,
   type CheatEventItem,
@@ -27,6 +42,7 @@ import {
   Card,
   INPUT_CLS,
   LABEL_CLS,
+  Modal,
   TEXTAREA_CLS,
 } from '../components/ui';
 
@@ -66,6 +82,20 @@ interface SanitizedQuestion {
 }
 
 const DISPLAY_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+const TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'boolean', 'fill', 'short'];
+const CHINESE_NUMERALS = ['一', '二', '三', '四', '五'];
+
+function sortQuestionsByType(list: SanitizedQuestion[]): SanitizedQuestion[] {
+  const rank = new Map<QuestionType, number>(TYPE_ORDER.map((t, i) => [t, i]));
+  return list
+    .map((q, idx) => ({ q, idx }))
+    .sort((a, b) => {
+      const ra = rank.get(a.q.type) ?? 99;
+      const rb = rank.get(b.q.type) ?? 99;
+      return ra !== rb ? ra - rb : a.idx - b.idx;
+    })
+    .map((item) => item.q);
+}
 
 export const ExamTakePage: React.FC = () => {
   const { shareCode = '' } = useParams<{ shareCode: string }>();
@@ -94,6 +124,15 @@ export const ExamTakePage: React.FC = () => {
   const [tabWarningMsg, setTabWarningMsg] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const [viewMode, setViewMode] = useState<'single' | 'paper'>('single');
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [autoNext, setAutoNext] = useState(true);
+  const [showMobileProgress, setShowMobileProgress] = useState(false);
+  const [flaggedIds, setFlaggedIds] = useState<Record<string, boolean>>({});
+  const [showSubmitModal, setShowSubmitModal] = useState(false);
+  const [textModeIds, setTextModeIds] = useState<Record<string, boolean>>({});
+  const autoNextTimerRef = useRef<number | null>(null);
+
   const startedAtRef = useRef<string>(new Date().toISOString());
   const answersRef = useRef<Record<string, string>>({});
   answersRef.current = answers;
@@ -105,6 +144,21 @@ export const ExamTakePage: React.FC = () => {
   submittingRef.current = submitting;
 
   const draftStorageKey = `kaoshibao_exam_draft_${shareCode.toUpperCase()}`;
+  const flagStorageKey = `kaoshibao_exam_flags_${shareCode.toUpperCase()}`;
+
+  const toggleFlag = (qid: string) => {
+    setFlaggedIds((prev) => {
+      const next = { ...prev };
+      if (next[qid]) delete next[qid];
+      else next[qid] = true;
+      try {
+        localStorage.setItem(flagStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     setDeviceInfo(inspectWebEnvironment());
@@ -131,7 +185,8 @@ export const ExamTakePage: React.FC = () => {
       setExam(data.exam);
       setRequiresPassword(data.requiresPassword);
       setRequiresLogin(Boolean(data.requiresLogin));
-      setQuestions(data.questions || []);
+      setQuestions(sortQuestionsByType(data.questions || []));
+      setCurrentIndex(0);
       const defaultSecs = (data.exam.durationMinutes || 60) * 60;
       setSecondsLeft(defaultSecs);
       setTotalExamSeconds(defaultSecs);
@@ -141,6 +196,11 @@ export const ExamTakePage: React.FC = () => {
         if (cached) {
           const parsed = JSON.parse(cached) as Record<string, string>;
           if (parsed && typeof parsed === 'object') setAnswers(parsed);
+        }
+        const cachedFlags = localStorage.getItem(flagStorageKey);
+        if (cachedFlags) {
+          const pf = JSON.parse(cachedFlags) as Record<string, boolean>;
+          if (pf && typeof pf === 'object') setFlaggedIds(pf);
         }
       } catch {
         // ignore
@@ -182,6 +242,7 @@ export const ExamTakePage: React.FC = () => {
         }
       );
       localStorage.removeItem(draftStorageKey);
+      localStorage.removeItem(flagStorageKey);
       navigate(`/exam/report/${res.submission.id}`, {
         state: autoReason ? { notice: autoReason } : undefined,
       });
@@ -343,7 +404,35 @@ export const ExamTakePage: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [started, sessionId, exam, shareCode]);
 
-  const updateAnswer = (qid: string, val: string) => {
+  const clearAutoNextTimer = () => {
+    if (autoNextTimerRef.current !== null) {
+      window.clearTimeout(autoNextTimerRef.current);
+      autoNextTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => clearAutoNextTimer();
+  }, []);
+
+  useEffect(() => {
+    if (!started || viewMode !== 'single') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const tag = (document.activeElement as HTMLElement | null)?.tagName || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (ev.key === 'ArrowLeft') {
+        clearAutoNextTimer();
+        setCurrentIndex((i) => Math.max(0, i - 1));
+      } else if (ev.key === 'ArrowRight') {
+        clearAutoNextTimer();
+        setCurrentIndex((i) => Math.min(Math.max(0, questions.length - 1), i + 1));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [started, viewMode, questions.length]);
+
+  const updateAnswer = (qid: string, val: string, qType?: QuestionType, qIndex?: number) => {
     setAnswers((prev) => {
       const next = { ...prev, [qid]: val };
       try {
@@ -353,6 +442,22 @@ export const ExamTakePage: React.FC = () => {
       }
       return next;
     });
+
+    if (
+      viewMode === 'single' &&
+      autoNext &&
+      (qType === 'single' || qType === 'boolean') &&
+      val.trim() &&
+      typeof qIndex === 'number' &&
+      qIndex < questions.length - 1
+    ) {
+      clearAutoNextTimer();
+      autoNextTimerRef.current = window.setTimeout(() => {
+        setCurrentIndex((prevIdx) =>
+          prevIdx === qIndex ? Math.min(questions.length - 1, qIndex + 1) : prevIdx
+        );
+      }, 320);
+    }
   };
 
   const toggleMultiOption = (qid: string, optKey: string) => {
@@ -362,6 +467,21 @@ export const ExamTakePage: React.FC = () => {
     else set.add(optKey);
     updateAnswer(qid, Array.from(set).sort().join(''));
   };
+
+  const groupedByType = useMemo(() => {
+    const map = new Map<QuestionType, Array<{ question: SanitizedQuestion; globalIndex: number }>>();
+    questions.forEach((q, idx) => {
+      const arr = map.get(q.type) || [];
+      arr.push({ question: q, globalIndex: idx });
+      map.set(q.type, arr);
+    });
+    return TYPE_ORDER.filter((t) => map.has(t)).map((t, sectionIdx) => ({
+      type: t,
+      label: QUESTION_TYPE_LABELS[t] || t,
+      numeral: CHINESE_NUMERALS[sectionIdx] || `${sectionIdx + 1}`,
+      items: map.get(t)!,
+    }));
+  }, [questions]);
 
   const formatTimer = (sec: number) => {
     const m = Math.floor(sec / 60);
@@ -556,11 +676,288 @@ export const ExamTakePage: React.FC = () => {
   }
 
   const answeredCount = questions.filter((q) => Boolean((answers[q.questionId] || '').trim())).length;
+  const safeCurrentIndex = Math.min(Math.max(0, currentIndex), Math.max(0, questions.length - 1));
+  const currentQuestion = questions[safeCurrentIndex];
+
+  const flaggedCount = questions.filter((q) => flaggedIds[q.questionId]).length;
+  const unansweredCount = questions.length - answeredCount;
+
+  const jumpToFirstPending = () => {
+    const target =
+      questions.findIndex((q) => !(answers[q.questionId] || '').trim()) >= 0
+        ? questions.findIndex((q) => !(answers[q.questionId] || '').trim())
+        : questions.findIndex((q) => flaggedIds[q.questionId]);
+    setShowSubmitModal(false);
+    if (target >= 0) handleJumpToQuestion(target, questions[target].questionId);
+  };
+
+  const handleJumpToQuestion = (idx: number, qid: string) => {
+    clearAutoNextTimer();
+    setCurrentIndex(idx);
+    setShowMobileProgress(false);
+    if (viewMode === 'paper') {
+      window.setTimeout(() => {
+        document.getElementById(`exam-q-${qid}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 40);
+    }
+  };
+
+  const renderQuestionCard = (q: SanitizedQuestion, idx: number, showAnchor = false) => {
+    const curVal = answers[q.questionId] || '';
+    const subtype = resolveQuestionSubtype({ type: q.type, stem: q.stem });
+    const isFlagged = Boolean(flaggedIds[q.questionId]);
+    const slotCount =
+      q.type === 'fill'
+        ? Math.max(
+            countStemBlankSlots(q.stem),
+            ...Array.from(q.stem.matchAll(/第\s*(\d+)\s*空/g)).map((m) => Number(m[1])),
+            1
+          )
+        : 1;
+    const multiBlank = q.type === 'fill' && (slotCount > 1 || subtype === 'code_fill');
+    const blankHints = multiBlank ? extractCodeBlankHints(q.stem, slotCount) : [];
+    const blankVals = multiBlank
+      ? Array.from({ length: slotCount }, (_, i) => curVal.split('|')[i] ?? '')
+      : [];
+    const useWorkbench = q.type === 'short' && subtype === 'program' && !textModeIds[q.questionId];
+    return (
+      <Card
+        key={q.questionId}
+        id={showAnchor ? `exam-q-${q.questionId}` : undefined}
+        className="scroll-mt-24 rounded-2xl"
+      >
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold text-slate-600 tabular-nums">第 {idx + 1} 题</span>
+          <Badge tone="brand">{getQuestionDisplayTypeLabel({ type: q.type, stem: q.stem })}</Badge>
+          <Badge tone="neutral">{q.score} 分</Badge>
+          {q.chapterTitle && <Badge tone="neutral">{q.chapterTitle}</Badge>}
+          <button
+            type="button"
+            onClick={() => toggleFlag(q.questionId)}
+            className={`ml-auto inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+              isFlagged
+                ? 'border-amber-400 bg-amber-50 text-amber-700'
+                : 'border-slate-200 bg-white text-slate-500 hover:border-amber-300'
+            }`}
+          >
+            <Flag className="h-3 w-3" />
+            {isFlagged ? '已存疑' : '标记存疑'}
+          </button>
+          {curVal.trim() && <CheckCircle2 className="h-4 w-4 text-emerald-600" />}
+        </div>
+
+        <RichCodeText
+          text={q.stem}
+          className="mb-4 text-sm font-medium leading-relaxed text-slate-900 sm:text-base"
+        />
+
+        {q.options.length > 0 && (
+          <div className="space-y-2">
+            {q.options.map((opt, optIdx) => {
+              const isSelected =
+                q.type === 'multiple' ? curVal.includes(opt.key) : curVal === opt.key;
+              const displayKey = q.type === 'boolean' ? opt.key : DISPLAY_LETTERS[optIdx] || opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() =>
+                    q.type === 'multiple'
+                      ? toggleMultiOption(q.questionId, opt.key)
+                      : updateAnswer(q.questionId, opt.key, q.type, idx)
+                  }
+                  className={`flex w-full items-start gap-3 rounded-lg border p-3 text-left text-sm transition ${
+                    isSelected
+                      ? 'border-brand-600 bg-brand-50 font-medium text-brand-950'
+                      : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
+                  }`}
+                >
+                  <span
+                    className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-xs font-bold ${
+                      isSelected
+                        ? 'border-brand-600 bg-brand-600 text-white'
+                        : 'border-slate-300 bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    {displayKey}
+                  </span>
+                  <RichCodeText text={opt.content} inline className="flex-1" />
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {q.type === 'fill' && !multiBlank && (
+          <input
+            type="text"
+            value={curVal}
+            onChange={(e) => updateAnswer(q.questionId, e.target.value, q.type, idx)}
+            placeholder="请输入填空答案（若有多空请用 | 分隔）"
+            className={INPUT_CLS}
+          />
+        )}
+
+        {q.type === 'fill' && multiBlank && (
+          <div className="space-y-2">
+            {blankVals.map((v, bi) => (
+              <div key={bi} className="space-y-0.5">
+                {blankHints[bi] && (
+                  <div className="pl-1 text-[11px] text-slate-500">
+                    第 {bi + 1} 空提示：{blankHints[bi]}
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <span className="w-14 shrink-0 text-xs font-semibold text-slate-600">
+                    第 {bi + 1} 空
+                  </span>
+                  <input
+                    type="text"
+                    value={v}
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={(e) => {
+                      const next = [...blankVals];
+                      next[bi] = e.target.value;
+                      const joined = next.every((x) => !x.trim()) ? '' : next.join('|');
+                      updateAnswer(q.questionId, joined, q.type, idx);
+                    }}
+                    className={`${INPUT_CLS} flex-1 font-mono text-[13px]`}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {q.type === 'short' && useWorkbench && (
+          <div className="space-y-2">
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setTextModeIds((p) => ({ ...p, [q.questionId]: true }))}
+                className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-brand-600"
+              >
+                <Code2 className="h-3 w-3" />
+                切换为纯文本作答
+              </button>
+            </div>
+            <OjWorkbench
+              key={q.questionId}
+              problem={{
+                id: q.questionId,
+                title: q.stem.split('\n')[0] || '程序设计题',
+                stem: q.stem,
+                answer: '',
+                subtypeLabel: '程序设计题',
+              }}
+              initialCode={curVal || undefined}
+              mode="exam"
+              onCodeChange={(code) => updateAnswer(q.questionId, code, q.type, idx)}
+              onJudged={(_res, code) => updateAnswer(q.questionId, code, q.type, idx)}
+            />
+          </div>
+        )}
+
+        {q.type === 'short' && !useWorkbench && (
+          <textarea
+            rows={subtype === 'program' ? 10 : 4}
+            value={curVal}
+            autoCapitalize={subtype === 'program' ? 'off' : undefined}
+            spellCheck={subtype === 'program' ? false : undefined}
+            onChange={(e) => updateAnswer(q.questionId, e.target.value, q.type, idx)}
+            placeholder="请输入简答题作答内容..."
+            className={`${TEXTAREA_CLS} ${subtype === 'program' ? 'font-mono text-[13px]' : ''}`}
+          />
+        )}
+      </Card>
+    );
+  };
+
+  const renderProgressBody = () => {
+    const pct = questions.length > 0 ? Math.round((answeredCount / questions.length) * 100) : 0;
+    return (
+      <div className="space-y-4">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs tabular-nums">
+            <span className="font-bold text-slate-800">答题进度</span>
+            <span className="font-semibold text-brand-700">
+              {answeredCount} / {questions.length} ({pct}%)
+            </span>
+          </div>
+          <div className="h-2 overflow-hidden rounded-full bg-slate-200">
+            <div
+              className="h-full rounded-full bg-brand-600 transition-all"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+          {viewMode === 'single' && (
+            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] font-medium text-slate-700">
+              <span>单选/判断作答后自动下一题</span>
+              <input
+                type="checkbox"
+                checked={autoNext}
+                onChange={(e) => setAutoNext(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-brand-600"
+              />
+            </label>
+          )}
+        </div>
+
+        <div className="space-y-3">
+          {groupedByType.map((grp) => {
+            const grpAnswered = grp.items.filter((x) =>
+              Boolean((answers[x.question.questionId] || '').trim())
+            ).length;
+            return (
+              <div key={grp.type} className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-600">
+                  <span>
+                    {grp.numeral}、{grp.label}
+                  </span>
+                  <span className="tabular-nums text-slate-500">
+                    {grpAnswered}/{grp.items.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {grp.items.map(({ question, globalIndex }) => {
+                    const isAns = Boolean((answers[question.questionId] || '').trim());
+                    const isCur = viewMode === 'single' && globalIndex === safeCurrentIndex;
+                    const isFlag = Boolean(flaggedIds[question.questionId]);
+                    return (
+                      <button
+                        key={question.questionId}
+                        type="button"
+                        onClick={() => handleJumpToQuestion(globalIndex, question.questionId)}
+                        className={`relative h-8 rounded-lg border text-xs font-bold tabular-nums transition ${
+                          isCur
+                            ? 'border-brand-600 bg-brand-600 text-white shadow-xs'
+                            : isAns
+                              ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-brand-300'
+                        }`}
+                      >
+                        {globalIndex + 1}
+                        {isFlag && (
+                          <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border border-white bg-amber-500" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   return (
-    <div className="min-h-screen bg-[#F6F8FB] pb-16">
+    <div className="min-h-screen bg-[#F6F8FB] pb-20">
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 sm:py-3">
           <div className="min-w-0">
             <div className="truncate text-sm font-bold text-slate-900">{exam.title}</div>
             <div className="text-xs text-slate-600 tabular-nums">
@@ -568,31 +965,73 @@ export const ExamTakePage: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 单题做题 / 整卷预览 切换 */}
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  clearAutoNextTimer();
+                  setViewMode('single');
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
+                  viewMode === 'single'
+                    ? 'bg-white text-brand-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ListChecks className="h-3.5 w-3.5" />
+                单题做题
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearAutoNextTimer();
+                  setViewMode('paper');
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold transition ${
+                  viewMode === 'paper'
+                    ? 'bg-white text-brand-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                整卷预览
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowMobileProgress(true)}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 hover:border-brand-300 lg:hidden"
+            >
+              <LayoutGrid className="h-3.5 w-3.5 text-brand-600" />
+              <span>
+                答题卡 {answeredCount}/{questions.length}
+              </span>
+            </button>
+
             {tabSwitchCount > 0 && (
               <Badge tone="danger">
                 <ShieldAlert className="h-3 w-3" /> 异常 {tabSwitchCount}
               </Badge>
             )}
             <div
-              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 font-mono text-sm font-bold tabular-nums ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 font-mono text-xs font-bold tabular-nums sm:h-9 sm:px-3 sm:text-sm ${
                 secondsLeft < 300
                   ? 'border-rose-200 bg-rose-50 text-rose-700'
                   : 'border-slate-200 bg-slate-100 text-slate-900'
               }`}
             >
-              <Clock className="h-4 w-4" />
+              <Clock className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
               {formatTimer(secondsLeft)}
             </div>
             <Button
+              size="sm"
               variant="success"
               loading={submitting}
               icon={!submitting ? <Send className="h-3.5 w-3.5" /> : undefined}
-              onClick={() => {
-                if (window.confirm(`当前已答 ${answeredCount}/${questions.length} 题，确认提交试卷？`)) {
-                  void submitExam();
-                }
-              }}
+              onClick={() => setShowSubmitModal(true)}
             >
               交卷
             </Button>
@@ -609,104 +1048,173 @@ export const ExamTakePage: React.FC = () => {
         )}
       </header>
 
-      <div className="mx-auto mt-5 max-w-4xl space-y-4 px-4">
-        {loadError && <Alert tone="error">{loadError}</Alert>}
+      <div className="mx-auto mt-5 grid max-w-6xl grid-cols-1 gap-6 px-4 lg:grid-cols-[1fr_290px]">
+        {/* 主答题区 */}
+        <div className="min-w-0 space-y-4">
+          {loadError && <Alert tone="error">{loadError}</Alert>}
 
-        {questions.map((q, idx) => {
-          const curVal = answers[q.questionId] || '';
-          return (
-            <Card key={q.questionId}>
-              <div className="mb-3 flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-slate-600 tabular-nums">第 {idx + 1} 题</span>
-                <Badge tone="brand">{QUESTION_TYPE_LABELS[q.type]}</Badge>
-                <Badge tone="neutral">{q.score} 分</Badge>
-                {curVal.trim() && (
-                  <CheckCircle2 className="ml-auto h-4 w-4 text-emerald-600" />
-                )}
-              </div>
+          {viewMode === 'single' ? (
+            currentQuestion ? (
+              <>
+                {renderQuestionCard(currentQuestion, safeCurrentIndex, false)}
 
-              <RichCodeText
-                text={q.stem}
-                className="mb-4 text-sm font-medium leading-relaxed text-slate-900 sm:text-base"
-              />
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <Button
+                    variant="secondary"
+                    disabled={safeCurrentIndex === 0}
+                    icon={<ArrowLeft className="h-4 w-4" />}
+                    onClick={() => {
+                      clearAutoNextTimer();
+                      setCurrentIndex((i) => Math.max(0, i - 1));
+                    }}
+                  >
+                    上一题
+                  </Button>
 
-              {q.options.length > 0 && (
-                <div className="space-y-2">
-                  {q.options.map((opt, optIdx) => {
-                    const isSelected =
-                      q.type === 'multiple' ? curVal.includes(opt.key) : curVal === opt.key;
-                    const displayKey =
-                      q.type === 'boolean' ? opt.key : DISPLAY_LETTERS[optIdx] || opt.key;
-                    return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        onClick={() =>
-                          q.type === 'multiple'
-                            ? toggleMultiOption(q.questionId, opt.key)
-                            : updateAnswer(q.questionId, opt.key)
+                  <span className="text-xs font-semibold text-slate-500 tabular-nums">
+                    第 {safeCurrentIndex + 1} / {questions.length} 题 ·{' '}
+                    {QUESTION_TYPE_LABELS[currentQuestion.type]}
+                  </span>
+
+                  {safeCurrentIndex < questions.length - 1 ? (
+                    <Button
+                      variant="primary"
+                      onClick={() => {
+                        clearAutoNextTimer();
+                        setCurrentIndex((i) => Math.min(questions.length - 1, i + 1));
+                      }}
+                    >
+                      下一题
+                      <ArrowRight className="h-4 w-4" />
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="success"
+                      loading={submitting}
+                      icon={!submitting ? <Send className="h-4 w-4" /> : undefined}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `当前已答 ${answeredCount}/${questions.length} 题，确认提交试卷？`
+                          )
+                        ) {
+                          void submitExam();
                         }
-                        className={`flex w-full items-start gap-3 rounded-lg border p-3 text-left text-sm transition ${
-                          isSelected
-                            ? 'border-brand-600 bg-brand-50 font-medium text-brand-950'
-                            : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
-                        }`}
-                      >
-                        <span
-                          className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-xs font-bold ${
-                            isSelected
-                              ? 'border-brand-600 bg-brand-600 text-white'
-                              : 'border-slate-300 bg-slate-50 text-slate-700'
-                          }`}
-                        >
-                          {displayKey}
-                        </span>
-                        <RichCodeText text={opt.content} inline className="flex-1" />
-                      </button>
-                    );
-                  })}
+                      }}
+                    >
+                      完成并交卷
+                    </Button>
+                  )}
                 </div>
-              )}
+              </>
+            ) : null
+          ) : (
+            <div className="space-y-5">
+              {groupedByType.map((grp) => (
+                <div key={grp.type} className="space-y-3">
+                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5">
+                    <span className="text-sm font-bold text-slate-800">
+                      {grp.numeral}、{grp.label}
+                    </span>
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      共 {grp.items.length} 题
+                    </span>
+                  </div>
+                  {grp.items.map(({ question, globalIndex }) =>
+                    renderQuestionCard(question, globalIndex, true)
+                  )}
+                </div>
+              ))}
 
-              {q.type === 'fill' && (
-                <input
-                  type="text"
-                  value={curVal}
-                  onChange={(e) => updateAnswer(q.questionId, e.target.value)}
-                  placeholder="请输入填空答案（若有多空请用 | 分隔）"
-                  className={INPUT_CLS}
-                />
-              )}
-
-              {q.type === 'short' && (
-                <textarea
-                  rows={3}
-                  value={curVal}
-                  onChange={(e) => updateAnswer(q.questionId, e.target.value)}
-                  placeholder="请输入简答题作答内容..."
-                  className={TEXTAREA_CLS}
-                />
-              )}
-            </Card>
-          );
-        })}
-
-        <div className="flex justify-center pt-4">
-          <Button
-            size="lg"
-            variant="success"
-            loading={submitting}
-            icon={!submitting ? <Send className="h-4 w-4" /> : undefined}
-            onClick={() => {
-              if (window.confirm(`当前已答 ${answeredCount}/${questions.length} 题，确认提交试卷？`)) {
-                void submitExam();
-              }
-            }}
-          >
-            提交试卷并查看成绩报告
-          </Button>
+              <div className="flex justify-center pt-4">
+                <Button
+                  size="lg"
+                  variant="success"
+                  loading={submitting}
+                  icon={!submitting ? <Send className="h-4 w-4" /> : undefined}
+                  onClick={() => setShowSubmitModal(true)}
+                >
+                  提交试卷并查看成绩报告
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
+
+        {/* 桌面端右侧进度预览答题卡 */}
+        <aside className="hidden lg:block lg:sticky lg:top-20 lg:self-start">
+          <Card padding="sm" className="rounded-2xl">
+            <div className="mb-3 flex items-center justify-between border-b border-slate-100 pb-2.5">
+              <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                <LayoutGrid className="h-4 w-4 text-brand-600" />
+                <span>考场答题卡（按题型）</span>
+              </div>
+            </div>
+            {renderProgressBody()}
+          </Card>
+        </aside>
       </div>
+
+      <Modal open={showSubmitModal} onClose={() => setShowSubmitModal(false)} title="确认交卷">
+        <div className="space-y-3 text-sm">
+          <div className="grid grid-cols-3 gap-2 text-center text-xs">
+            <div className="rounded-lg bg-emerald-50 p-2 text-emerald-700">
+              <div className="text-lg font-bold tabular-nums">{answeredCount}</div>已答
+            </div>
+            <div className="rounded-lg bg-rose-50 p-2 text-rose-700">
+              <div className="text-lg font-bold tabular-nums">{unansweredCount}</div>未答
+            </div>
+            <div className="rounded-lg bg-amber-50 p-2 text-amber-700">
+              <div className="text-lg font-bold tabular-nums">{flaggedCount}</div>标记存疑
+            </div>
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            {(unansweredCount > 0 || flaggedCount > 0) && (
+              <Button variant="secondary" onClick={jumpToFirstPending}>
+                去检查未答/存疑题
+              </Button>
+            )}
+            <Button
+              variant="success"
+              loading={submitting}
+              onClick={() => {
+                setShowSubmitModal(false);
+                void submitExam();
+              }}
+            >
+              确认交卷
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* 移动端弹出分组进度抽屉 */}
+      {showMobileProgress && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 lg:hidden"
+          onClick={() => setShowMobileProgress(false)}
+        >
+          <div
+            className="max-h-[82vh] w-full overflow-y-auto rounded-t-2xl bg-white p-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between border-b border-slate-100 pb-2.5">
+              <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                <LayoutGrid className="h-4 w-4 text-brand-600" />
+                <span>考场答题卡（按题型）</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMobileProgress(false)}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {renderProgressBody()}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

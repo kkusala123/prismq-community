@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { NavLink, Link, useNavigate } from 'react-router-dom';
+import { NavLink, Link, useLocation, useNavigate } from 'react-router-dom';
 import {
-  LayoutDashboard,
+  ArrowLeft,
+  Home,
   BookOpen,
   FileUp,
   AlertCircle,
@@ -17,6 +18,7 @@ import {
   BellRing,
   RefreshCw,
   X,
+  Terminal,
 } from 'lucide-react';
 import type { SharedBankUpdateItem } from '../../shared/types.js';
 import { apiFetch } from '../lib/api';
@@ -28,6 +30,7 @@ import { Badge, Button } from './ui';
 const DESKTOP_NAV = [
   { to: '/', label: '首页', end: true },
   { to: '/banks', label: '题库中心' },
+  { to: '/oj', label: 'OJ 编程' },
   { to: '/import', label: '上传题库' },
   { to: '/exams', label: '在线考试' },
   { to: '/mistakes', label: '错题与收藏' },
@@ -36,17 +39,17 @@ const DESKTOP_NAV = [
 ];
 
 const MOBILE_TABS = [
-  { to: '/', label: '首页', icon: LayoutDashboard },
+  { to: '/', label: '学习', icon: Home },
   { to: '/banks', label: '题库', icon: BookOpen },
-  { to: '/import', label: '导题', icon: FileUp },
   { to: '/mistakes', label: '错题', icon: AlertCircle },
   { to: '/exams', label: '考试', icon: ClipboardCheck },
 ];
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, logout, canInstallPwa, isStandalonePwa, installPwa } = useAuth();
-  const { isDark, toggleDark } = useTheme();
+  const { isDark, toggleDark, isPtaTheme, canUseBetaSkins, togglePtaTheme } = useTheme();
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchScope, setSearchScope] = useState<'question' | 'bank'>('question');
   const [quickQuery, setQuickQuery] = useState('');
   const [pwaHint, setPwaHint] = useState('');
@@ -140,10 +143,157 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     }
   };
 
+  const pathname = location.pathname;
+  const isMainTab = ['/', '/banks', '/mistakes', '/exams'].includes(pathname);
+  const mobileMainTitle =
+    pathname === '/banks'
+      ? '题库'
+      : pathname === '/mistakes'
+        ? '错题'
+        : pathname === '/exams'
+          ? '考试'
+          : '学习';
+  const mobileSubTitle = pathname.startsWith('/banks/share/')
+    ? '题库分享'
+    : pathname.startsWith('/banks/')
+      ? '题库详情'
+      : pathname.startsWith('/oj')
+        ? '在线编程 OJ'
+        : pathname.startsWith('/import')
+        ? '导入与 AI 建库'
+        : pathname.startsWith('/search')
+          ? '全局搜题'
+          : pathname.startsWith('/settings')
+            ? '设置'
+            : pathname.startsWith('/admin')
+              ? '管理台'
+              : pathname.startsWith('/exam/report/')
+                ? '成绩报告'
+                : '棱题 · PrismQ';
+
   return (
-    <div className="min-h-[100dvh] bg-[#F7F8FA] text-[#1E293B]">
-      {/* 棱题 · PrismQ 纯白双行顶部导航壳层 */}
-      <header className="no-print sticky top-0 z-30 border-b border-[#E4E7ED] bg-white shadow-[0_1px_4px_rgba(0,0,0,0.03)]">
+    <div className="min-h-[100dvh] w-full bg-[#F7F8FA] text-[#1E293B]">
+      {/* 移动端 Apple HIG / 经典原生顶部栏 */}
+      <header className="no-print pt-safe sticky top-0 z-30 bg-[#F2F2F7]/92 backdrop-blur-md dark:bg-black/90 md:hidden">
+        {isMainTab ? (
+          <div className="flex items-center justify-between px-5 pb-2.5 pt-3">
+            <h1 className="text-[26px] font-bold tracking-[-0.5px] text-[#1C1C1E] dark:text-white">
+              {mobileMainTitle}
+            </h1>
+            <div className="flex items-center gap-2">
+              {activeAiJobs > 0 && (
+                <Link
+                  to="/import?tab=ai-jobs"
+                  className="inline-flex items-center gap-1 rounded-full bg-[#EFEEFC] px-2.5 py-1 text-[11px] font-semibold text-[#5856D6] dark:bg-[#1E1D44] dark:text-[#5E5CE6]"
+                >
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                  <span>AI {activeAiJobs}</span>
+                </Link>
+              )}
+              <Link
+                to="/search"
+                aria-label="搜题"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#1C1C1E] transition active:scale-95 dark:bg-[#1C1C1E] dark:text-white"
+              >
+                <Search className="h-[18px] w-[18px]" />
+              </Link>
+              {canUseBetaSkins && (
+                <button
+                  type="button"
+                  onClick={togglePtaTheme}
+                  title="切换 Pintia 拼题风主题"
+                  aria-label="切换 Pintia 拼题风主题"
+                  className={`flex h-9 items-center gap-1 rounded-full px-2.5 text-[11px] font-bold transition active:scale-95 ${
+                    isPtaTheme
+                      ? 'bg-[#1677FF] text-white'
+                      : 'bg-white text-[#1677FF] dark:bg-[#1C1C1E] dark:text-[#69B1FF]'
+                  }`}
+                >
+                  <Terminal className="h-3.5 w-3.5" />
+                  <span>PTA</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={toggleDark}
+                aria-label={isDark ? '切换浅色模式' : '切换深色模式'}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white transition active:scale-95 dark:bg-[#1C1C1E]"
+              >
+                {isDark ? (
+                  <Sun className="h-[18px] w-[18px] text-[#FF9F0A]" />
+                ) : (
+                  <Moon className="h-[18px] w-[18px] text-[#1C1C1E]" />
+                )}
+              </button>
+              {user?.role === 'admin' && (
+                <Link
+                  to="/admin"
+                  aria-label="管理台"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#007AFF] transition active:scale-95 dark:bg-[#1C1C1E] dark:text-[#0A84FF]"
+                >
+                  <ShieldCheck className="h-[18px] w-[18px]" />
+                </Link>
+              )}
+              <Link
+                to="/settings"
+                aria-label="设置"
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[#1C1C1E] transition active:scale-95 dark:bg-[#1C1C1E] dark:text-white"
+              >
+                <Settings className="h-[18px] w-[18px]" />
+              </Link>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between px-4 py-2.5">
+            <div className="flex min-w-0 items-center gap-3">
+              <button
+                type="button"
+                onClick={() => (window.history.length > 1 ? navigate(-1) : navigate('/'))}
+                aria-label="返回"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-[#1C1C1E] transition active:scale-95 dark:bg-[#1C1C1E] dark:text-white"
+              >
+                <ArrowLeft className="h-[18px] w-[18px]" />
+              </button>
+              <span className="truncate text-[17px] font-bold text-[#1C1C1E] dark:text-white">
+                {mobileSubTitle}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {canUseBetaSkins && (
+                <button
+                  type="button"
+                  onClick={togglePtaTheme}
+                  title="切换 Pintia 拼题风主题"
+                  aria-label="切换 Pintia 拼题风主题"
+                  className={`flex h-9 items-center gap-1 rounded-full px-2.5 text-[11px] font-bold transition active:scale-95 ${
+                    isPtaTheme
+                      ? 'bg-[#1677FF] text-white'
+                      : 'bg-white text-[#1677FF] dark:bg-[#1C1C1E] dark:text-[#69B1FF]'
+                  }`}
+                >
+                  <Terminal className="h-3.5 w-3.5" />
+                  <span>PTA</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={toggleDark}
+                aria-label={isDark ? '切换浅色模式' : '切换深色模式'}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white transition active:scale-95 dark:bg-[#1C1C1E]"
+              >
+                {isDark ? (
+                  <Sun className="h-[18px] w-[18px] text-[#FF9F0A]" />
+                ) : (
+                  <Moon className="h-[18px] w-[18px] text-[#1C1C1E]" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* 桌面端：棱题 · PrismQ 纯白双行顶部导航壳层 */}
+      <header className="ksb-desktop-header no-print sticky top-0 z-30 hidden border-b border-[#E4E7ED] bg-white shadow-[0_1px_4px_rgba(0,0,0,0.03)] md:block">
         {/* 第一行：Logo + 融合搜索框 + 账号与快捷按钮 */}
         <div className="mx-auto flex max-w-[1200px] items-center justify-between gap-2 px-3 py-2 sm:gap-4 sm:px-6 sm:py-2.5">
           {/* Brand Logo */}
@@ -253,12 +403,29 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               <Settings className="h-5 w-5" />
             </NavLink>
 
+            {canUseBetaSkins && (
+              <button
+                type="button"
+                onClick={togglePtaTheme}
+                title="切换 Pintia 拼题风主题"
+                aria-label="切换 Pintia 拼题风主题"
+                className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-bold transition ${
+                  isPtaTheme
+                    ? 'border-[#1677FF] bg-[#1677FF] text-white shadow-xs'
+                    : 'border-[#E4E7ED] bg-[#F9FAFC] text-[#1677FF] hover:border-[#1677FF] hover:bg-[#E6F4FF]'
+                }`}
+              >
+                <Terminal className="h-3.5 w-3.5" />
+                <span>{isPtaTheme ? 'PTA 风格' : 'PTA 主题'}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={toggleDark}
               title={isDark ? '切换至浅色模式' : '切换至黑夜模式'}
               aria-label={isDark ? '切换至浅色模式' : '切换至黑夜模式'}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#E4E7ED] bg-[#F9FAFC] text-[#606266] transition hover:border-brand-400 hover:bg-[#F5F7FA] hover:text-brand-600"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[#E4E7ED] bg-[#F9FAFC] text-[#606266] transition hover:border-brand-400 hover:bg-[#F5F7FA] hover:text-brand-600"
             >
               {isDark ? (
                 <Sun className="h-4 w-4 text-amber-400" />
@@ -280,7 +447,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </Button>
             )}
 
-            <div className="flex items-center gap-1.5 rounded-md border border-[#E4E7ED] bg-[#F9FAFC] px-2 py-1 sm:gap-2 sm:px-2.5 sm:py-1.5">
+            <div className="flex items-center gap-1.5 rounded-xl border border-[#E4E7ED] bg-[#F9FAFC] px-2 py-1 sm:gap-2 sm:px-2.5 sm:py-1.5">
               <div className="hidden text-right sm:block">
                 <div className="max-w-[96px] truncate text-xs font-bold text-[#303133]">
                   {user?.nickname || user?.username}
@@ -380,7 +547,13 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       </header>
 
       {/* 主内容居中大画布 */}
-      <main className="mx-auto max-w-[1200px] px-3 py-3.5 pb-24 sm:px-6 sm:py-5 md:pb-10">{children}</main>
+      <main
+        className={`mx-auto w-full max-w-[1200px] min-w-0 overflow-x-clip px-4 py-3 sm:px-6 sm:py-5 md:pb-10 ${
+          isMainTab ? 'pb-24' : 'pb-8'
+        }`}
+      >
+        {children}
+      </main>
 
       {/* 共享题库实时更新弹窗通知（快捷方式动态同步提示） */}
       {sharedUpdates.length > 0 && !updatesDismissed && (
@@ -440,29 +613,33 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         </div>
       )}
 
-      {/* 移动端底部安全区导航栏 */}
-      <nav className="no-print pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-[#E4E7ED] bg-white/95 backdrop-blur-md md:hidden">
-        <div className="grid grid-cols-5">
-          {MOBILE_TABS.map((item) => {
-            const Icon = item.icon;
-            return (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.to === '/'}
-                className={({ isActive }) =>
-                  `flex min-h-[54px] flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] font-semibold transition active:scale-95 ${
-                    isActive ? 'text-brand-600' : 'text-[#606266]'
-                  }`
-                }
-              >
-                <Icon className="h-5 w-5" />
-                <span>{item.label}</span>
-              </NavLink>
-            );
-          })}
-        </div>
-      </nav>
+      {/* 移动端经典原生 4 标签底部导航栏（主标签页可见） */}
+      {isMainTab && (
+        <nav className="no-print pb-safe fixed inset-x-0 bottom-0 z-30 rounded-t-[18px] border-t border-[#E5E5EA] bg-white/95 backdrop-blur-xl dark:border-[#2C2C2E] dark:bg-[#1C1C1E]/95 md:hidden">
+          <div className="grid grid-cols-4">
+            {MOBILE_TABS.map((item) => {
+              const Icon = item.icon;
+              return (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.to === '/'}
+                  className={({ isActive }) =>
+                    `flex min-h-[54px] flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] transition active:scale-95 ${
+                      isActive
+                        ? 'font-semibold text-[#007AFF] dark:text-[#0A84FF]'
+                        : 'font-medium text-[#8E8E93]'
+                    }`
+                  }
+                >
+                  <Icon className="h-5 w-5" />
+                  <span>{item.label}</span>
+                </NavLink>
+              );
+            })}
+          </div>
+        </nav>
+      )}
     </div>
   );
 };

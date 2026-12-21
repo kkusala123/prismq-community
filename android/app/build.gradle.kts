@@ -103,8 +103,8 @@ android {
         applicationId = "com.prismq.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 25
-        versionName = "2.5.8"
+        versionCode = 33
+        versionName = "2.7.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Printer, X, FileText, BookOpen } from 'lucide-react';
 import { QUESTION_TYPE_LABELS, type QuestionOption, type QuestionType } from '../../shared/types.js';
 
@@ -29,7 +30,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 }) => {
   const [printMode, setPrintMode] = useState<'blank' | 'study'>('study');
 
-  if (!open) return null;
+  if (!open || typeof document === 'undefined') return null;
 
   const formatAnswerText = (q: PrintableQuestion) => {
     if (q.type === 'boolean') {
@@ -38,8 +39,11 @@ export const PrintModal: React.FC<PrintModalProps> = ({
     return q.answer || '未设答案';
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-slate-900/60 backdrop-blur-sm print:static print:bg-white">
+  return createPortal(
+    <div
+      data-no-swipe="true"
+      className="fixed inset-0 z-[9999] flex flex-col bg-slate-900/60 print:static print:bg-white"
+    >
       {/* 顶部控制栏：打印时隐藏 */}
       <div className="no-print flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
         <div className="flex items-center gap-3">
@@ -170,6 +174,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

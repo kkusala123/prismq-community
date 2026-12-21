@@ -1,11 +1,24 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
+import multer from 'multer';
 import type { DbClient } from '../db/client.js';
 import { createAuthMiddlewares } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/security.js';
-import { normalizeAnswer } from '../services/grader.js';
-import { exportQuestionsToDocx, exportQuestionsToWorkbook } from '../services/parser.js';
+import { gradeQuestionAnswer, normalizeAnswer } from '../services/grader.js';
+import {
+  exportQuestionsToDocx,
+  exportQuestionsToWorkbook,
+  parseUploadedFile,
+} from '../services/parser.js';
 import { batchInsertQuestionsToBank } from '../services/bankImport.js';
+import { fixMulterFilename } from './import.js';
+import { inspectUploadedDocument, recordSecurityEvent } from '../services/uploadSecurity.js';
+import {
+  computeStemFingerprint,
+  normalizeAndValidateDraft,
+} from '../../shared/questionSchema.js';
+import { autoTriageUploadedImport } from '../services/imageQuestionImport.js';
+import { isImageFilename } from '../services/questionMedia.js';
 import {
   applyBankAnswerAuditFixes,
   runBankAnswerAuditBatch,
@@ -46,14 +59,27 @@ import {
 import {
   isPresent,
   sanitizeDisplayName,
+  type BankCompareAnswerDiffItem,
+  type BankCompareBankOnlyItem,
+  type BankCompareFileOnlyItem,
+  type BankCompareResult,
+  type BankReimportChangeField,
+  type BankReimportDiffPair,
+  type BankReimportSideItem,
   type BankShareSettings,
   type BankStatsSummary,
   type ChapterItem,
+  type ParsedQuestionDraft,
   type QuestionBankSummary,
   type QuestionItem,
   type QuestionOption,
   type QuestionType,
 } from '../../shared/types.js';
+
+const compareUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 30 * 1024 * 1024 },
+});
 
 function isUuid(val: string): boolean {
   return isUuidString(val);
@@ -127,6 +153,12 @@ export function createBanksRouter(db: DbClient): Router {
     keyPrefix: 'banks:share',
     message: '分享码查询或加入过于频繁，请稍后再试',
   });
+  const exportLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 15,
+    keyPrefix: 'banks:export',
+    message: '题库导出过于频繁，请 5 分钟后再试',
+  });
 
   async function findBankWithAccess(bankId: string, userId: string, role: string) {
     if (!isUuid(bankId)) return null;
@@ -149,6 +181,7 @@ export function createBanksRouter(db: DbClient): Router {
       last_change_summary: string;
       last_content_updated_at: string | Date | null;
       is_shared_with_me: boolean;
+      my_share_via: string | null;
       my_share_role: string | null;
       my_allowed_chapter_ids: unknown;
       my_last_seen_version: number | null;
@@ -165,6 +198,7 @@ export function createBanksRouter(db: DbClient): Router {
          END AS owner_name,
          u.username AS owner_username,
          (bs.user_id IS NOT NULL) AS is_shared_with_me,
+         bs.via AS my_share_via,
          bs.role AS my_share_role,
          bs.allowed_chapter_ids AS my_allowed_chapter_ids,
          bs.last_seen_version AS my_last_seen_version,
@@ -181,24 +215,34 @@ export function createBanksRouter(db: DbClient): Router {
     const isOwner = bank.owner_id === userId;
     const isAdmin = role === 'admin';
     const isOwnerOrAdmin = isOwner || isAdmin;
-    const isSharedWithMe = Boolean(bank.is_shared_with_me) && !isOwner;
+    const isSharedWithMeRaw = Boolean(bank.is_shared_with_me) && !isOwner;
+    const isValidShare =
+      isSharedWithMeRaw &&
+      (bank.visibility === 'public' || String(bank.my_share_via || '') !== 'subscribe');
+    const isSharedWithMe = isValidShare;
     const memberRole = normalizeBankShareRole(bank.my_share_role);
     const canRead =
       bank.visibility === 'public' ||
       isOwner ||
-      Boolean(bank.is_shared_with_me) ||
+      isValidShare ||
       isAdmin;
     const canManageShare = isOwnerOrAdmin;
-    const canEdit = isOwnerOrAdmin || (Boolean(bank.is_shared_with_me) && memberRole === 'editor');
+    const canEdit = isOwnerOrAdmin || (isValidShare && memberRole === 'editor');
+    const isReadOnlyShare =
+      isSharedWithMe &&
+      !canEdit &&
+      !(bank.visibility === 'public' && String(bank.my_share_via || '') === 'subscribe');
+    const canExport = !isReadOnlyShare;
+    const canClone = !isReadOnlyShare;
     const shareRole: 'owner' | 'admin' | 'editor' | 'viewer' | null = isOwner
       ? 'owner'
       : isAdmin
         ? 'admin'
-        : bank.is_shared_with_me
+        : isValidShare
           ? memberRole
           : null;
     const allowedChapterIds =
-      isOwnerOrAdmin || bank.visibility === 'public' || !bank.is_shared_with_me
+      isOwnerOrAdmin || bank.visibility === 'public' || !isValidShare
         ? []
         : parseUuidArray(bank.my_allowed_chapter_ids);
     const contentVersion = Number(bank.content_version ?? 1);
@@ -209,6 +253,8 @@ export function createBanksRouter(db: DbClient): Router {
       bank,
       canRead,
       canEdit,
+      canExport,
+      canClone,
       canManageShare,
       isSharedWithMe,
       shareRole,
@@ -292,6 +338,7 @@ export function createBanksRouter(db: DbClient): Router {
             ELSE BTRIM(u.nickname)
           END AS owner_name,
           u.username AS owner_username,
+          bs_me.via AS my_share_via,
           bs_me.role AS my_share_role,
           bs_me.allowed_chapter_ids AS my_allowed_chapter_ids,
           bs_me.last_seen_version AS my_last_seen_version,
@@ -313,7 +360,10 @@ export function createBanksRouter(db: DbClient): Router {
           (SELECT COUNT(*) FROM bank_shares bs2 WHERE bs2.bank_id = b.id) AS shared_user_count
         FROM question_banks b
         JOIN users u ON u.id = b.owner_id
-        LEFT JOIN bank_shares bs_me ON bs_me.bank_id = b.id AND bs_me.user_id = $1
+        LEFT JOIN bank_shares bs_me
+          ON bs_me.bank_id = b.id
+         AND bs_me.user_id = $1
+         AND (b.visibility = 'public' OR bs_me.via <> 'subscribe')
         WHERE ${clauses.join(' AND ')}
         ORDER BY b.updated_at DESC
       `;
@@ -324,6 +374,11 @@ export function createBanksRouter(db: DbClient): Router {
         const isOwner = String(r.owner_id) === req.user!.userId;
         const sharedWithMe = Boolean(r.shared_with_me);
         const memberRole = normalizeBankShareRole(r.my_share_role);
+        const canEditBank = isOwner || isAdmin || (sharedWithMe && memberRole === 'editor');
+        const isReadOnlyShare =
+          sharedWithMe &&
+          !canEditBank &&
+          !(r.visibility === 'public' && String(r.my_share_via || '') === 'subscribe');
         const shareRole: 'owner' | 'admin' | 'editor' | 'viewer' | null = isOwner
           ? 'owner'
           : isAdmin
@@ -348,7 +403,9 @@ export function createBanksRouter(db: DbClient): Router {
           lastProgressIndex: Number(r.last_progress_index ?? 0),
           sharedWithMe,
           shareRole,
-          canEdit: isOwner || isAdmin || (sharedWithMe && memberRole === 'editor'),
+          canEdit: canEditBank,
+          canExport: !isReadOnlyShare,
+          canClone: !isReadOnlyShare,
           canManageShare: isOwner || isAdmin,
           allowedChapterIds:
             isOwner || isAdmin || r.visibility === 'public' || !sharedWithMe
@@ -750,6 +807,8 @@ export function createBanksRouter(db: DbClient): Router {
           visibility: access.bank.visibility,
           cloneCount: Number(access.bank.clone_count ?? 0),
           canEdit: access.canEdit,
+          canExport: access.canExport,
+          canClone: access.canClone,
           canManageShare: access.canManageShare,
           shareRole: access.shareRole,
           allowedChapterIds: access.allowedChapterIds,
@@ -816,6 +875,12 @@ export function createBanksRouter(db: DbClient): Router {
          WHERE id = $5`,
         [title, description, category, visibility, access.bank.id]
       );
+      if (access.bank.visibility === 'public' && visibility === 'private') {
+        await db.query(
+          `DELETE FROM bank_shares WHERE bank_id = $1 AND via = 'subscribe'`,
+          [access.bank.id]
+        );
+      }
 
       res.json({ ok: true });
     } catch (err) {
@@ -924,6 +989,21 @@ export function createBanksRouter(db: DbClient): Router {
       const access = await findBankWithAccess(bankId, req.user!.userId, req.user!.role);
       if (!access || !access.canRead) {
         res.status(404).json({ error: '题库不存在或未公开' });
+        return;
+      }
+      if (!access.canClone) {
+        await recordSecurityEvent(db, {
+          eventType: 'readonly_clone_blocked',
+          severity: 'warn',
+          userId: req.user?.userId,
+          clientIp: req.ip || req.socket.remoteAddress || '',
+          path: req.originalUrl || `/api/banks/${access.bank.id}/clone`,
+          method: req.method,
+          detail: `只读分享用户尝试克隆题库副本：${access.bank.title} (${access.bank.id})`,
+          throttleKey: `ro_clone:${req.user?.userId}:${access.bank.id}`,
+          throttleMs: 60 * 1000,
+        });
+        res.status(403).json({ error: '该题库为只读分享模式，禁止克隆副本' });
         return;
       }
 
@@ -2067,10 +2147,12 @@ export function createBanksRouter(db: DbClient): Router {
 
       const items = Array.isArray(req.body?.questions) ? req.body.questions : [];
       const skipInvalid = Boolean(req.body?.skipInvalid);
+      const skipDuplicates = Boolean(req.body?.skipDuplicates);
       const result = await batchInsertQuestionsToBank(db, {
         bankId: access.bank.id,
         items,
         skipInvalid,
+        skipDuplicates,
       });
 
       if (!result.ok) {
@@ -2084,6 +2166,7 @@ export function createBanksRouter(db: DbClient): Router {
       res.status(201).json({
         insertedCount: result.insertedCount,
         skippedCount: result.skippedCount,
+        duplicateSkippedCount: result.duplicateSkippedCount ?? 0,
       });
     } catch (err) {
       console.error('[batch insert questions]', err);
@@ -2217,11 +2300,26 @@ export function createBanksRouter(db: DbClient): Router {
     }
   });
 
-  router.get('/:id/export', requireAuth, async (req, res) => {
+  router.get('/:id/export', requireAuth, exportLimiter, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
       if (!access || !access.canRead) {
         res.status(404).json({ error: '题库不存在或无权导出' });
+        return;
+      }
+      if (!access.canExport) {
+        await recordSecurityEvent(db, {
+          eventType: 'readonly_export_blocked',
+          severity: 'warn',
+          userId: req.user?.userId,
+          clientIp: req.ip || req.socket.remoteAddress || '',
+          path: req.originalUrl || `/api/banks/${access.bank.id}/export`,
+          method: req.method,
+          detail: `只读分享用户尝试导出 Excel 题库：${access.bank.title} (${access.bank.id})`,
+          throttleKey: `ro_export:${req.user?.userId}:${access.bank.id}`,
+          throttleMs: 60 * 1000,
+        });
+        res.status(403).json({ error: '该题库为只读分享模式，禁止导出题库文件' });
         return;
       }
       const onlyMistakes = req.query.onlyMistakes === 'true';
@@ -2266,11 +2364,26 @@ export function createBanksRouter(db: DbClient): Router {
     }
   });
 
-  router.get('/:id/export-word', requireAuth, async (req, res) => {
+  router.get('/:id/export-word', requireAuth, exportLimiter, async (req, res) => {
     try {
       const access = await findBankWithAccess(String(req.params.id), req.user!.userId, req.user!.role);
       if (!access || !access.canRead) {
         res.status(404).json({ error: '题库不存在或无权导出' });
+        return;
+      }
+      if (!access.canExport) {
+        await recordSecurityEvent(db, {
+          eventType: 'readonly_export_blocked',
+          severity: 'warn',
+          userId: req.user?.userId,
+          clientIp: req.ip || req.socket.remoteAddress || '',
+          path: req.originalUrl || `/api/banks/${access.bank.id}/export-word`,
+          method: req.method,
+          detail: `只读分享用户尝试导出 Word 题库：${access.bank.title} (${access.bank.id})`,
+          throttleKey: `ro_export:${req.user?.userId}:${access.bank.id}`,
+          throttleMs: 60 * 1000,
+        });
+        res.status(403).json({ error: '该题库为只读分享模式，禁止导出题库文件' });
         return;
       }
       const onlyMistakes = req.query.onlyMistakes === 'true';
@@ -2312,6 +2425,706 @@ export function createBanksRouter(db: DbClient): Router {
     } catch (err) {
       console.error('[export bank word]', err);
       res.status(500).json({ error: '导出 Word 题库失败' });
+    }
+  });
+
+  function computeStemSkeleton(rawStem: string): string {
+    return String(rawStem || '')
+      .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+      .replace(/(?:〔|\[)\s*图片\s*\d+\s*(?:〕|\])/g, '')
+      .replace(/```[a-zA-Z0-9_+#-]*\n?/g, '')
+      .replace(/```/g, '')
+      .replace(/_{2,}|＿{2,}/g, '')
+      .replace(/[（(]\s*\d*\s*[)）]/g, '')
+      .replace(/^\s*(?:【[^】]+】|\[[^\]]+\]|\d{1,4}\s*[.、．)）])\s*/g, '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+
+  function diceBigramSimilarity(a: string, b: string): number {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    const bigramsA = new Map<string, number>();
+    for (let i = 0; i < a.length - 1; i += 1) {
+      const bg = a.slice(i, i + 2);
+      bigramsA.set(bg, (bigramsA.get(bg) ?? 0) + 1);
+    }
+    let overlap = 0;
+    for (let i = 0; i < b.length - 1; i += 1) {
+      const bg = b.slice(i, i + 2);
+      const cnt = bigramsA.get(bg) ?? 0;
+      if (cnt > 0) {
+        overlap += 1;
+        bigramsA.set(bg, cnt - 1);
+      }
+    }
+    return (2 * overlap) / (a.length - 1 + (b.length - 1));
+  }
+
+  function optionsEqualNormalized(a: QuestionOption[], b: QuestionOption[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (
+        String(a[i]?.key ?? '').trim().toUpperCase() !==
+          String(b[i]?.key ?? '').trim().toUpperCase() ||
+        String(a[i]?.content ?? '').trim() !== String(b[i]?.content ?? '').trim()
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async function buildBankCompareAndReimportPayload(params: {
+    bankId: string;
+    bankTitle: string;
+    filename: string;
+    canEdit: boolean;
+    allowedChapterIds: string[];
+    drafts: ParsedQuestionDraft[];
+  }): Promise<BankCompareResult> {
+    const restrictedChapters = params.allowedChapterIds.length > 0;
+    const { rows: bankRows } = await db.query<{
+      id: string;
+      type: QuestionType;
+      stem: string;
+      options: QuestionOption[];
+      answer: string;
+      explanation: string;
+      difficulty: number;
+      tags: string[];
+      chapter_title: string | null;
+    }>(
+      `SELECT q.id, q.type, q.stem, q.options, q.answer, q.explanation,
+              q.difficulty, q.tags, COALESCE(c.title, '') AS chapter_title
+       FROM questions q
+       LEFT JOIN chapters c ON c.id = q.chapter_id
+       WHERE q.bank_id = $1
+         ${restrictedChapters ? 'AND q.chapter_id = ANY($2::uuid[])' : ''}
+       ORDER BY q.sort_order ASC, q.created_at ASC`,
+      restrictedChapters ? [params.bankId, params.allowedChapterIds] : [params.bankId]
+    );
+
+    const bankItems = bankRows.map((q, idx) => ({
+      questionId: String(q.id),
+      index: idx + 1,
+      type: q.type,
+      stem: String(q.stem),
+      options: Array.isArray(q.options) ? q.options : [],
+      answer: String(q.answer ?? ''),
+      explanation: String(q.explanation ?? ''),
+      chapterTitle: String(q.chapter_title ?? '').trim(),
+      difficulty: Number(q.difficulty ?? 2),
+      tags: Array.isArray(q.tags) ? q.tags.map(String) : [],
+      fp: computeStemFingerprint(q.stem),
+      skeleton: computeStemSkeleton(q.stem),
+    }));
+
+    const bankByFp = new Map<string, number[]>();
+    const bankBySkeleton = new Map<string, number[]>();
+    bankItems.forEach((b, bIdx) => {
+      if (b.fp) {
+        const list = bankByFp.get(b.fp) ?? [];
+        list.push(bIdx);
+        bankByFp.set(b.fp, list);
+      }
+      if (b.skeleton && b.skeleton.length >= 4) {
+        const list = bankBySkeleton.get(b.skeleton) ?? [];
+        list.push(bIdx);
+        bankBySkeleton.set(b.skeleton, list);
+      }
+    });
+
+    const usedBankIdx = new Set<number>();
+    const draftMatch = new Array<{ bankIdx: number; matchKind: 'exact' | 'skeleton' | 'similarity' } | null>(
+      params.drafts.length
+    ).fill(null);
+
+    const draftMeta = params.drafts.map((d, idx) => ({
+      idx,
+      draft: d,
+      fp: computeStemFingerprint(d.stem),
+      skeleton: computeStemSkeleton(d.stem),
+    }));
+
+    // Stage 1: 精确指纹配对
+    for (const dm of draftMeta) {
+      if (!dm.fp) continue;
+      const candidates = bankByFp.get(dm.fp);
+      if (!candidates) continue;
+      const hit = candidates.find((bIdx) => !usedBankIdx.has(bIdx));
+      if (hit !== undefined) {
+        usedBankIdx.add(hit);
+        draftMatch[dm.idx] = { bankIdx: hit, matchKind: 'exact' };
+      }
+    }
+
+    // Stage 2: 剥离图片/代码块/编号后的文本骨架配对（旧库无图 -> 新导有图可精准识别为同一题）
+    for (const dm of draftMeta) {
+      if (draftMatch[dm.idx] || !dm.skeleton || dm.skeleton.length < 4) continue;
+      const candidates = bankBySkeleton.get(dm.skeleton);
+      if (!candidates) continue;
+      const hit = candidates.find((bIdx) => !usedBankIdx.has(bIdx));
+      if (hit !== undefined) {
+        usedBankIdx.add(hit);
+        draftMatch[dm.idx] = { bankIdx: hit, matchKind: 'skeleton' };
+      }
+    }
+
+    // Stage 3: 同题型 Dice bigram 相似度配对（>= 0.78，容忍题干排版/代码断行微调）
+    for (const dm of draftMeta) {
+      if (draftMatch[dm.idx] || dm.skeleton.length < 8) continue;
+      let bestIdx = -1;
+      let bestSim = 0;
+      for (let bIdx = 0; bIdx < bankItems.length; bIdx += 1) {
+        if (usedBankIdx.has(bIdx)) continue;
+        const b = bankItems[bIdx];
+        if (b.type !== dm.draft.type || b.skeleton.length < 8) continue;
+        const lenRatio =
+          Math.min(dm.skeleton.length, b.skeleton.length) /
+          Math.max(dm.skeleton.length, b.skeleton.length);
+        if (lenRatio < 0.6) continue;
+        const sim = diceBigramSimilarity(dm.skeleton, b.skeleton);
+        if (sim >= 0.78 && sim > bestSim) {
+          bestSim = sim;
+          bestIdx = bIdx;
+        }
+      }
+      if (bestIdx >= 0) {
+        usedBankIdx.add(bestIdx);
+        draftMatch[dm.idx] = { bankIdx: bestIdx, matchKind: 'similarity' };
+      }
+    }
+
+    const answerDiffs: BankCompareAnswerDiffItem[] = [];
+    const onlyInFile: BankCompareFileOnlyItem[] = [];
+    const modifiedPairs: BankReimportDiffPair[] = [];
+    const unchangedPairs: BankReimportDiffPair[] = [];
+    const addedPairs: BankReimportDiffPair[] = [];
+    let sameCount = 0;
+
+    draftMeta.forEach(({ idx, draft }) => {
+      const m = draftMatch[idx];
+      const newSide: BankReimportSideItem = {
+        index: idx + 1,
+        type: draft.type,
+        stem: draft.stem,
+        options: Array.isArray(draft.options) ? draft.options : [],
+        answer: draft.answer || '',
+        explanation: draft.explanation || '',
+        chapterTitle: (draft.chapterTitle || '').trim(),
+        difficulty: Number(draft.difficulty ?? 2),
+        tags: Array.isArray(draft.tags) ? draft.tags : [],
+      };
+
+      if (!m) {
+        onlyInFile.push({
+          index: idx + 1,
+          type: draft.type,
+          stem: draft.stem,
+          options: newSide.options,
+          answer: newSide.answer,
+          explanation: newSide.explanation,
+          chapterTitle: newSide.chapterTitle,
+          difficulty: newSide.difficulty,
+          tags: newSide.tags,
+        });
+        addedPairs.push({
+          pairId: `add-${idx + 1}`,
+          status: 'added',
+          matchKind: 'none',
+          changedFields: [],
+          oldItem: null,
+          newItem: newSide,
+        });
+        return;
+      }
+
+      const old = bankItems[m.bankIdx];
+      const oldSide: BankReimportSideItem = {
+        questionId: old.questionId,
+        index: old.index,
+        type: old.type,
+        stem: old.stem,
+        options: old.options,
+        answer: old.answer,
+        explanation: old.explanation,
+        chapterTitle: old.chapterTitle,
+        difficulty: old.difficulty,
+        tags: old.tags,
+      };
+
+      const ansMediaDiff =
+        newSide.answer.includes('![') !== old.answer.includes('![') ||
+        newSide.answer.includes('```') !== old.answer.includes('```');
+      const sameAns =
+        !ansMediaDiff &&
+        (normalizeAnswer(old.type, old.answer) === normalizeAnswer(draft.type, newSide.answer) ||
+          gradeQuestionAnswer(old.type, old.answer, newSide.answer).isCorrect);
+
+      if (sameAns) {
+        sameCount += 1;
+      } else {
+        answerDiffs.push({
+          questionId: old.questionId,
+          type: old.type,
+          stem: old.stem,
+          bankOptions: old.options,
+          fileOptions: newSide.options,
+          bankAnswer: old.answer,
+          fileAnswer: newSide.answer,
+          bankExplanation: old.explanation,
+          fileExplanation: newSide.explanation,
+        });
+      }
+
+      const changedFields: BankReimportChangeField[] = [];
+      if (old.type !== newSide.type) changedFields.push('type');
+      if (old.stem.trim() !== newSide.stem.trim()) changedFields.push('stem');
+      if (!optionsEqualNormalized(old.options, newSide.options)) changedFields.push('options');
+      if (!sameAns) changedFields.push('answer');
+      if (newSide.explanation.trim() && old.explanation.trim() !== newSide.explanation.trim()) {
+        changedFields.push('explanation');
+      }
+      if (newSide.chapterTitle && old.chapterTitle !== newSide.chapterTitle) {
+        changedFields.push('chapter');
+      }
+
+      if (changedFields.length > 0) {
+        modifiedPairs.push({
+          pairId: `mod-${old.questionId}`,
+          status: 'modified',
+          matchKind: m.matchKind,
+          changedFields,
+          oldItem: oldSide,
+          newItem: { ...newSide, questionId: old.questionId },
+        });
+      } else {
+        unchangedPairs.push({
+          pairId: `eq-${old.questionId}`,
+          status: 'unchanged',
+          matchKind: m.matchKind,
+          changedFields: [],
+          oldItem: oldSide,
+          newItem: { ...newSide, questionId: old.questionId },
+        });
+      }
+    });
+
+    const onlyInBank: BankCompareBankOnlyItem[] = [];
+    const removedPairs: BankReimportDiffPair[] = [];
+    bankItems.forEach((b, bIdx) => {
+      if (usedBankIdx.has(bIdx)) return;
+      onlyInBank.push({
+        questionId: b.questionId,
+        type: b.type,
+        stem: b.stem,
+        answer: b.answer,
+      });
+      removedPairs.push({
+        pairId: `rem-${b.questionId}`,
+        status: 'removed',
+        matchKind: 'none',
+        changedFields: [],
+        oldItem: {
+          questionId: b.questionId,
+          index: b.index,
+          type: b.type,
+          stem: b.stem,
+          options: b.options,
+          answer: b.answer,
+          explanation: b.explanation,
+          chapterTitle: b.chapterTitle,
+          difficulty: b.difficulty,
+          tags: b.tags,
+        },
+        newItem: null,
+      });
+    });
+
+    const pairs: BankReimportDiffPair[] = [
+      ...modifiedPairs,
+      ...addedPairs,
+      ...removedPairs,
+      ...unchangedPairs,
+    ];
+
+    return {
+      filename: params.filename,
+      bankId: params.bankId,
+      bankTitle: params.bankTitle,
+      canEdit: params.canEdit && !restrictedChapters,
+      fileQuestionCount: params.drafts.length,
+      bankQuestionCount: bankItems.length,
+      sameCount,
+      answerDiffs,
+      onlyInFile,
+      onlyInBank,
+      pairs,
+      modifiedCount: modifiedPairs.length,
+      unchangedCount: unchangedPairs.length,
+      addedCount: addedPairs.length,
+      removedCount: removedPairs.length,
+    };
+  }
+
+  /**
+   * POST /api/banks/:id/compare-file
+   * 上传 Word (.docx)、Excel (.xlsx/.xls/.csv) 或文本/PDF 文档与当前题库逐题配对并同屏比对差异
+   */
+  router.post(
+    '/:id/compare-file',
+    requireAuth,
+    compareUpload.single('file'),
+    async (req, res) => {
+      try {
+        const access = await findBankWithAccess(
+          String(req.params.id),
+          req.user!.userId,
+          req.user!.role
+        );
+        if (!access || !access.canRead) {
+          res.status(404).json({ error: '题库不存在或无权访问' });
+          return;
+        }
+        if (!req.file) {
+          res.status(400).json({ error: '请先选择需要比对的 Word 或 Excel 文件' });
+          return;
+        }
+
+        const originalName = fixMulterFilename(req.file.originalname);
+        const inspection = await inspectUploadedDocument(req.file.buffer, originalName);
+        if (!inspection.safe) {
+          await recordSecurityEvent(db, {
+            eventType: inspection.code || 'malware_file_blocked',
+            severity:
+              inspection.code === 'virus_detected' || inspection.code === 'malware_file_blocked'
+                ? 'high'
+                : 'warn',
+            userId: req.user?.userId,
+            clientIp: req.ip || req.socket.remoteAddress || '',
+            path: req.originalUrl || `/api/banks/${access.bank.id}/compare-file`,
+            method: req.method,
+            detail: `比对文件 "${originalName}" (${req.file.buffer.length}B): ${inspection.reason}`,
+          });
+          res.status(400).json({ error: inspection.reason || '上传文件未通过安全检测' });
+          return;
+        }
+
+        const lower = originalName.toLowerCase();
+        let drafts: ParsedQuestionDraft[] = [];
+        if (lower.endsWith('.docx') || lower.endsWith('.pdf') || isImageFilename(originalName)) {
+          const triaged = await autoTriageUploadedImport(db, {
+            buffer: req.file.buffer,
+            filename: originalName,
+            userId: req.user?.userId,
+          });
+          drafts = triaged.drafts;
+        }
+        if (drafts.length === 0) {
+          const parsed = await parseUploadedFile(req.file.buffer, originalName);
+          drafts = parsed.drafts;
+        }
+        if (drafts.length === 0) {
+          res.status(400).json({
+            error: '未能从该文件中识别出有效题目，请确认使用的是标准导题 Word/Excel 模板或规范题目排版',
+          });
+          return;
+        }
+
+        const payload = await buildBankCompareAndReimportPayload({
+          bankId: access.bank.id,
+          bankTitle: access.bank.title,
+          filename: originalName,
+          canEdit: access.canEdit,
+          allowedChapterIds: access.allowedChapterIds,
+          drafts,
+        });
+        res.json(payload);
+      } catch (err) {
+        console.error('[bank compare-file]', err);
+        res.status(500).json({
+          error: err instanceof Error ? err.message : '题库文件比对失败',
+        });
+      }
+    }
+  );
+
+  /**
+   * POST /api/banks/:id/reimport-preview
+   * 使用导题中心已解析/AI 清洗后的题库草稿，与目标老题库生成全字段同屏对比预览
+   */
+  router.post('/:id/reimport-preview', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(
+        String(req.params.id),
+        req.user!.userId,
+        req.user!.role
+      );
+      if (!access || !access.canRead) {
+        res.status(404).json({ error: '题库不存在或无权访问' });
+        return;
+      }
+
+      const rawDrafts = Array.isArray(req.body?.drafts) ? (req.body.drafts as unknown[]) : [];
+      if (rawDrafts.length === 0) {
+        res.status(400).json({ error: '对比草稿列表为空' });
+        return;
+      }
+      const filename = String(req.body?.filename ?? '当前导题工作台草稿').trim() || '当前导题工作台草稿';
+      const normalizedDrafts = rawDrafts.map((item, idx) =>
+        normalizeAndValidateDraft((item && typeof item === 'object' ? item : {}) as Record<string, unknown>, idx)
+      );
+
+      const payload = await buildBankCompareAndReimportPayload({
+        bankId: access.bank.id,
+        bankTitle: access.bank.title,
+        filename,
+        canEdit: access.canEdit,
+        allowedChapterIds: access.allowedChapterIds,
+        drafts: normalizedDrafts,
+      });
+      res.json(payload);
+    } catch (err) {
+      console.error('[bank reimport-preview]', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '生成重导比对预览失败',
+      });
+    }
+  });
+
+  /**
+   * POST /api/banks/:id/compare-apply
+   * 执行题库重导同步：支持全字段原地更新（保留刷题/错题/笔记记录）、仅覆盖答案、补导新增题及清理老库多余题
+   */
+  router.post('/:id/compare-apply', requireAuth, async (req, res) => {
+    try {
+      const access = await findBankWithAccess(
+        String(req.params.id),
+        req.user!.userId,
+        req.user!.role
+      );
+      if (!access || !access.canEdit) {
+        res.status(403).json({ error: '仅题库创建者、管理员或协作者（编辑权限）可执行重导与比对同步' });
+        return;
+      }
+
+      const updateQuestions = Array.isArray(req.body?.updateQuestions)
+        ? (req.body.updateQuestions as Array<{
+            questionId?: string;
+            type?: QuestionType;
+            stem?: string;
+            options?: QuestionOption[];
+            answer?: string;
+            explanation?: string;
+            chapterTitle?: string;
+            difficulty?: number;
+            tags?: string[];
+            onlyAnswerAndExplanation?: boolean;
+          }>)
+        : [];
+      const overwriteAnswers = Array.isArray(req.body?.overwriteAnswers)
+        ? (req.body.overwriteAnswers as Array<{
+            questionId?: string;
+            answer?: string;
+            explanation?: string;
+          }>)
+        : [];
+      const importDrafts = Array.isArray(req.body?.importDrafts)
+        ? (req.body.importDrafts as ParsedQuestionDraft[])
+        : [];
+      const deleteQuestionIds = Array.isArray(req.body?.deleteQuestionIds)
+        ? Array.from(
+            new Set(
+              (req.body.deleteQuestionIds as unknown[])
+                .map((x) => String(x || '').trim())
+                .filter((id) => isUuid(id))
+            )
+          )
+        : [];
+
+      if (
+        updateQuestions.length === 0 &&
+        overwriteAnswers.length === 0 &&
+        importDrafts.length === 0 &&
+        deleteQuestionIds.length === 0
+      ) {
+        res.status(400).json({ error: '请至少勾选一项要更新、导入或清理的题目' });
+        return;
+      }
+
+      let updatedCount = 0;
+      const updatedQuestionIds = new Set<string>();
+
+      const chapterCache = new Map<string, string>();
+      let maxChapterOrder = 0;
+      if (updateQuestions.some((x) => x.chapterTitle && x.chapterTitle.trim())) {
+        const { rows: chRows } = await db.query<{ id: string; title: string; sort_order: number }>(
+          'SELECT id, title, sort_order FROM chapters WHERE bank_id = $1',
+          [access.bank.id]
+        );
+        for (const ch of chRows) {
+          chapterCache.set(ch.title.trim(), ch.id);
+          if (ch.sort_order > maxChapterOrder) maxChapterOrder = ch.sort_order;
+        }
+      }
+
+      for (const item of updateQuestions) {
+        const qid = String(item.questionId || '').trim();
+        if (!isUuid(qid)) continue;
+        const { rows: curRows } = await db.query<{
+          type: QuestionType;
+          stem: string;
+          options: QuestionOption[];
+          answer: string;
+          explanation: string;
+          chapter_id: string | null;
+          difficulty: number;
+          tags: string[];
+        }>(
+          `SELECT type, stem, options, answer, explanation, chapter_id, difficulty, tags
+           FROM questions WHERE id = $1 AND bank_id = $2`,
+          [qid, access.bank.id]
+        );
+        if (curRows.length === 0) continue;
+        const cur = curRows[0];
+        const nextType = item.type || cur.type;
+        const rawAns = item.answer !== undefined ? String(item.answer).trim() : cur.answer;
+        const normalizedAns = rawAns ? normalizeAnswer(nextType, rawAns) : cur.answer;
+        const nextExp =
+          item.explanation !== undefined
+            ? String(item.explanation).trim()
+              ? normalizeCodeInText(String(item.explanation).trim())
+              : cur.explanation
+            : cur.explanation;
+
+        if (item.onlyAnswerAndExplanation) {
+          await db.query(
+            `UPDATE questions SET answer = $1, explanation = $2, updated_at = NOW() WHERE id = $3 AND bank_id = $4`,
+            [normalizedAns, nextExp, qid, access.bank.id]
+          );
+          updatedQuestionIds.add(qid);
+          updatedCount += 1;
+          continue;
+        }
+
+        const nextStem =
+          item.stem !== undefined && String(item.stem).trim()
+            ? normalizeCodeInText(String(item.stem).trim())
+            : cur.stem;
+        const rawOpts = Array.isArray(item.options) ? item.options : cur.options;
+        const nextOpts = (Array.isArray(rawOpts) ? rawOpts : []).map((opt) =>
+          opt.content && (opt.content.includes('```') || opt.content.includes('\n'))
+            ? { ...opt, content: normalizeCodeInText(opt.content) }
+            : opt
+        );
+        const nextDifficulty =
+          item.difficulty !== undefined ? Number(item.difficulty) || cur.difficulty : cur.difficulty;
+        const nextTags = Array.isArray(item.tags) ? item.tags : cur.tags;
+
+        let nextChapterId = cur.chapter_id;
+        const chTitle = String(item.chapterTitle ?? '').trim();
+        if (chTitle) {
+          if (chapterCache.has(chTitle)) {
+            nextChapterId = chapterCache.get(chTitle)!;
+          } else {
+            maxChapterOrder += 1;
+            const { rows: newCh } = await db.query<{ id: string }>(
+              'INSERT INTO chapters (bank_id, title, sort_order) VALUES ($1, $2, $3) RETURNING id',
+              [access.bank.id, chTitle, maxChapterOrder]
+            );
+            nextChapterId = newCh[0].id;
+            chapterCache.set(chTitle, nextChapterId);
+          }
+        }
+
+        await db.query(
+          `UPDATE questions
+           SET type = $1, stem = $2, options = $3::jsonb, answer = $4, explanation = $5,
+               chapter_id = $6, difficulty = $7, tags = $8::jsonb, updated_at = NOW()
+           WHERE id = $9 AND bank_id = $10`,
+          [
+            nextType,
+            nextStem,
+            JSON.stringify(nextOpts),
+            normalizedAns,
+            nextExp,
+            nextChapterId,
+            nextDifficulty,
+            JSON.stringify(nextTags),
+            qid,
+            access.bank.id,
+          ]
+        );
+        updatedQuestionIds.add(qid);
+        updatedCount += 1;
+      }
+
+      for (const item of overwriteAnswers) {
+        const qid = String(item.questionId || '').trim();
+        const ans = String(item.answer ?? '').trim();
+        if (!isUuid(qid) || !ans || updatedQuestionIds.has(qid)) continue;
+        const { rows: curRows } = await db.query<{ type: QuestionType; explanation: string }>(
+          `SELECT type, explanation FROM questions WHERE id = $1 AND bank_id = $2`,
+          [qid, access.bank.id]
+        );
+        if (curRows.length === 0) continue;
+        const normalized = normalizeAnswer(curRows[0].type, ans);
+        const nextExp =
+          item.explanation && item.explanation.trim()
+            ? normalizeCodeInText(item.explanation.trim())
+            : curRows[0].explanation;
+        await db.query(
+          `UPDATE questions SET answer = $1, explanation = $2, updated_at = NOW() WHERE id = $3 AND bank_id = $4`,
+          [normalized, nextExp, qid, access.bank.id]
+        );
+        updatedQuestionIds.add(qid);
+        updatedCount += 1;
+      }
+
+      let deletedCount = 0;
+      if (deleteQuestionIds.length > 0) {
+        const delRes = await db.query<{ id: string }>(
+          `DELETE FROM questions WHERE bank_id = $1 AND id = ANY($2::uuid[]) RETURNING id`,
+          [access.bank.id, deleteQuestionIds]
+        );
+        deletedCount = delRes.rows.length;
+      }
+
+      let importedCount = 0;
+      let skippedCount = 0;
+      if (importDrafts.length > 0) {
+        const insertRes = await batchInsertQuestionsToBank(db, {
+          bankId: access.bank.id,
+          items: importDrafts,
+          skipInvalid: true,
+        });
+        if (insertRes.ok) {
+          importedCount = insertRes.insertedCount;
+          skippedCount = insertRes.skippedCount;
+        }
+      }
+
+      if (updatedCount > 0 || importedCount > 0 || deletedCount > 0) {
+        await bumpBankContentVersion(
+          db,
+          access.bank.id,
+          `题库重导同步：更新 ${updatedCount} 题，新增 ${importedCount} 题${
+            deletedCount > 0 ? `，清理多余旧题 ${deletedCount} 题` : ''
+          }`
+        );
+      }
+
+      res.json({
+        updatedCount,
+        importedCount,
+        skippedCount,
+        deletedCount,
+      });
+    } catch (err) {
+      console.error('[bank compare-apply]', err);
+      res.status(500).json({ error: '同步重导结果失败' });
     }
   });
 

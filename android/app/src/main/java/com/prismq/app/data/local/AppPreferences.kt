@@ -18,6 +18,7 @@ data class UserScopedPrefs(
     val fontSize: String = "md",
     val eyeCare: Boolean = false,
     val darkMode: Boolean = false,
+    val ptaTheme: Boolean = false,
     val autoNextDelayMs: Int = 650,
     val switchAnimationMs: Int = 260
 )
@@ -38,6 +39,7 @@ class AppPreferences(private val context: Context) {
             fontSize = prefs[userFontSizeKey(userId)] ?: "md",
             eyeCare = prefs[userEyeCareKey(userId)] ?: false,
             darkMode = prefs[userDarkModeKey(userId)] ?: false,
+            ptaTheme = prefs[userPtaThemeKey(userId)] ?: false,
             autoNextDelayMs = (prefs[userAutoNextDelayKey(userId)] ?: 650).coerceIn(150, 2500),
             switchAnimationMs = (prefs[userSwitchAnimKey(userId)] ?: 260).coerceIn(0, 600)
         )
@@ -62,6 +64,11 @@ class AppPreferences(private val context: Context) {
     suspend fun saveDarkMode(userId: String, enabled: Boolean) {
         if (userId.isBlank()) return
         context.dataStore.edit { it[userDarkModeKey(userId)] = enabled }
+    }
+
+    suspend fun savePtaTheme(userId: String, enabled: Boolean) {
+        if (userId.isBlank()) return
+        context.dataStore.edit { it[userPtaThemeKey(userId)] = enabled }
     }
 
     suspend fun savePracticeTiming(userId: String, autoNextDelayMs: Int, switchAnimationMs: Int) {
@@ -111,6 +118,16 @@ class AppPreferences(private val context: Context) {
         context.dataStore.edit { it[KEY_DISMISSED_NOTICE_ID] = id }
     }
 
+    suspend fun readHybridModeEnabled(): Boolean {
+        val prefs = context.dataStore.data.first()
+        // v2.7.0 起默认回归纯原生 Jetpack Compose 界面，不自动切入 WebView 资源包壳层
+        return prefs[KEY_HYBRID_WEB_MODE_V27] ?: false
+    }
+
+    suspend fun saveHybridModeEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_HYBRID_WEB_MODE_V27] = enabled }
+    }
+
     fun clearUserTempCaches() {
         runCatching {
             val sharesDir = File(context.cacheDir, "shares")
@@ -131,6 +148,8 @@ class AppPreferences(private val context: Context) {
         private val KEY_RESOURCE_PACK_NAME = stringPreferencesKey("resource_pack_version_name")
         private val KEY_RESOURCE_PACK_SHA256 = stringPreferencesKey("resource_pack_sha256")
         private val KEY_DISMISSED_NOTICE_ID = stringPreferencesKey("dismissed_notice_id")
+        private val KEY_HYBRID_WEB_MODE = booleanPreferencesKey("hybrid_web_mode_enabled")
+        private val KEY_HYBRID_WEB_MODE_V27 = booleanPreferencesKey("hybrid_web_mode_v27")
 
         fun userScopePrefix(userId: String): String {
             val clean = userId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_")
@@ -145,6 +164,9 @@ class AppPreferences(private val context: Context) {
 
         fun userDarkModeKey(userId: String) =
             booleanPreferencesKey("u_${userScopePrefix(userId)}_dark_mode")
+
+        fun userPtaThemeKey(userId: String) =
+            booleanPreferencesKey("u_${userScopePrefix(userId)}_pta_theme")
 
         fun userAutoNextDelayKey(userId: String) =
             intPreferencesKey("u_${userScopePrefix(userId)}_auto_next_delay_ms")

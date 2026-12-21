@@ -25,18 +25,33 @@ import {
   Ban,
   ExternalLink,
   ListChecks,
+  X,
+  ClipboardPaste,
+  Image as ImageIcon,
+  FileDiff,
 } from 'lucide-react';
+import { BankCompareModal } from '../components/BankCompareModal';
+import { RichCodeText } from '../components/RichCodeText';
 import {
   QUESTION_TYPE_LABELS,
   type AiConversionJobDetail,
   type AiConversionJobSummary,
+  type AiDualModelSummary,
   type AiJobStatus,
+  type AiJobTelemetry,
+  type AiRepairChangeItem,
+  type ImportExecutionPlan,
   type ImportValidationSummary,
   type ParsedQuestionDraft,
   type QuestionBankSummary,
   type QuestionOption,
   type QuestionType,
 } from '../../shared/types.js';
+import {
+  QUESTION_SUBTYPE_LABELS,
+  resolveQuestionSubtype,
+  type QuestionSubtype,
+} from '../../shared/questionSubtypes.js';
 import {
   CANONICAL_FORMAT_SAMPLE,
   STANDARD_QUESTION_BANK_JSON_SCHEMA,
@@ -55,6 +70,7 @@ import {
   EmptyState,
   INPUT_CLS,
   LABEL_CLS,
+  Modal,
   PageHeader,
   SELECT_CLS,
   TEXTAREA_CLS,
@@ -97,9 +113,32 @@ const SOURCE_FORMAT_LABELS: Record<string, string> = {
   excel: 'Excel 标准表格',
   'word-table': 'Word 标准表格 (.docx)',
   'word-paragraph': 'Word 标准段落 (.docx)',
+  pdf: 'PDF 试题文档 (.pdf)',
+  md: 'Markdown 文档 (.md)',
+  txt: '纯文本试题 (.txt)',
+  clipboard: '剪贴板文本',
+  image: '题图原图录入',
+  'image-ocr': '题图 AI 视觉 OCR',
   json: '标准 JSON 题库',
   text: '文本格式',
 };
+
+function inferBankTitleFromText(rawText: string): string {
+  const bookMatch = rawText.match(/《([^》\n]{2,50})》/);
+  if (bookMatch?.[1]) return bookMatch[1].trim();
+  const firstLines = rawText
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.replace(/^#+\s*/, '').trim())
+    .filter(Boolean)
+    .slice(0, 6);
+  for (const line of firstLines) {
+    if (line.length >= 3 && line.length <= 42 && !/^\d+\s*[.、．)]/.test(line)) {
+      return line;
+    }
+  }
+  return '';
+}
 
 export const ImportPage: React.FC = () => {
   const { user } = useAuth();
@@ -137,12 +176,20 @@ export const ImportPage: React.FC = () => {
   const directBgFileInputRef = useRef<HTMLInputElement | null>(null);
   const skipNextDebounceRef = useRef(false);
 
+  const isAdmin = user?.role === 'admin';
+
   // AI 导题策略
   const [preserveOriginalWording, setPreserveOriginalWording] = useState(true);
   const [autoGenerateExplanation, setAutoGenerateExplanation] = useState(true);
   const [autoInferMissingAnswer, setAutoInferMissingAnswer] = useState(false);
+  const [usePlannerExecutor, setUsePlannerExecutor] = useState(
+    Boolean(user?.dualModelImportAvailable)
+  );
   const [backgroundMode, setBackgroundMode] = useState(true);
   const [autoImportOnComplete, setAutoImportOnComplete] = useState(false);
+  const [streamStage, setStreamStage] = useState<string>('');
+  const [dualModelSummary, setDualModelSummary] = useState<AiDualModelSummary | null>(null);
+  const [livePlan, setLivePlan] = useState<ImportExecutionPlan | null>(null);
 
   // AI 后台异步任务队列状态
   const [jobs, setJobs] = useState<AiConversionJobSummary[]>([]);
@@ -158,6 +205,20 @@ export const ImportPage: React.FC = () => {
   const [progressMsg, setProgressMsg] = useState('');
   const [progressPct, setProgressPct] = useState(0);
   const [repairing, setRepairing] = useState(false);
+  const [repairProgress, setRepairProgress] = useState<{
+    active: boolean;
+    phase: string;
+    message: string;
+    batchIndex: number;
+    totalBatches: number;
+    processedCount: number;
+    totalTargetCount: number;
+    repairedCount: number;
+    telemetry: AiJobTelemetry | null;
+    changes: AiRepairChangeItem[];
+    error?: string;
+  } | null>(null);
+  const repairAbortRef = useRef<AbortController | null>(null);
 
   // 右侧标准校验卡片状态
   const [drafts, setDrafts] = useState<ParsedQuestionDraft[]>([]);
@@ -165,6 +226,7 @@ export const ImportPage: React.FC = () => {
   const [filterMode, setFilterMode] = useState<'all' | 'error' | 'warning'>('all');
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [skipInvalidOnCommit, setSkipInvalidOnCommit] = useState(false);
+  const [skipDuplicatesOnCommit, setSkipDuplicatesOnCommit] = useState(true);
 
   // Tab 2 AI 出题状态
   const [topicMaterial, setTopicMaterial] = useState('');
@@ -179,9 +241,24 @@ export const ImportPage: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [committing, setCommitting] = useState(false);
+  const [showReimportCompareModal, setShowReimportCompareModal] = useState(false);
   const [copiedCanonical, setCopiedCanonical] = useState(false);
+  const [clipboardModalOpen, setClipboardModalOpen] = useState(false);
+  const [clipboardDraftText, setClipboardDraftText] = useState('');
+  const [imageTriage, setImageTriage] = useState<{
+    totalImages: number;
+    embeddedCount: number;
+    ocrCount: number;
+    hybridCount: number;
+    modelUsed?: string;
+    fallbackNotice?: string;
+  } | null>(null);
 
   const aiAvailable = Boolean(user?.hasPersonalAiKey || user?.systemAiAvailable);
+
+  useEffect(() => {
+    setUsePlannerExecutor(Boolean(user?.dualModelImportAvailable));
+  }, [user?.dualModelImportAvailable]);
 
   useEffect(() => {
     if (urlTab === 'ai-studio' || urlTab === 'ai-jobs' || urlTab === 'ai-generate' || urlTab === 'spec' || urlTab === 'standard-doc') {
@@ -346,6 +423,7 @@ export const ImportPage: React.FC = () => {
   const handleFileSelected = async (file: File) => {
     setErrorMsg('');
     setStatusMsg('');
+    setImageTriage(null);
     setProcessing(true);
     setProgressMsg(`正在读取「${file.name}」...`);
     setProgressPct(15);
@@ -368,6 +446,7 @@ export const ImportPage: React.FC = () => {
 
       setUploadedFilename(data.filename || file.name);
       setDetectedFormat(String(data.sourceFormat || ''));
+      setImageTriage(data.imageTriage ?? null);
 
       // 若用户尚未填写新题库名称，自动用文件名（去后缀）预填
       const baseTitle = String(data.filename || file.name).replace(/\.[^.]+$/, '').trim();
@@ -379,8 +458,15 @@ export const ImportPage: React.FC = () => {
         setOriginalSourceText(String(data.rawText || ''));
         applyDraftsResult(data.drafts || [], data.summary || EMPTY_SUMMARY, data.canonicalText, true);
         const fmtLabel = SOURCE_FORMAT_LABELS[String(data.sourceFormat || '')] || '标准文档';
+        const triage = data.imageTriage as typeof imageTriage;
+        const triageSuffix =
+          triage && triage.totalImages > 0
+            ? isAdmin
+              ? `（系统已自动研判 ${triage.totalImages} 张题图：OCR 识别 ${triage.ocrCount} / 保留题图+结构化 ${triage.hybridCount} / 原图直显 ${triage.embeddedCount}）`
+              : `（已智能处理 ${triage.totalImages} 张题图：文字识别 ${triage.ocrCount} 处 · 图文融合 ${triage.hybridCount} 题 · 保留配图 ${triage.embeddedCount} 张）`
+            : '';
         setStatusMsg(
-          `已按「${fmtLabel}」从「${data.filename}」规范化解析 ${data.count} 道题目（合格 ${data.summary?.validCount ?? 0} 题，待修正 ${data.summary?.errorCount ?? 0} 题），核对无误后即可直接入库。`
+          `已按「${fmtLabel}」从「${data.filename}」规范化解析 ${data.count} 道题目（合格 ${data.summary?.validCount ?? 0} 题，待修正 ${data.summary?.errorCount ?? 0} 题）${triageSuffix}，核对无误后即可直接入库。`
         );
       } else {
         const extracted = String(data.rawText || '');
@@ -404,6 +490,126 @@ export const ImportPage: React.FC = () => {
     }
   };
 
+  const importRawTextContent = async (rawText: string, sourceLabel: string) => {
+    const clean = rawText.trim();
+    if (!clean) {
+      setErrorMsg('剪贴板或粘贴文本为空，请先复制题库内容');
+      return;
+    }
+    setErrorMsg('');
+    setStatusMsg('');
+    setImageTriage(null);
+    setProcessing(true);
+    try {
+      const inferred = inferBankTitleFromText(clean);
+      if (inferred && !newBankTitle.trim()) {
+        setNewBankTitle(inferred);
+      }
+      const res = await apiFetch<{
+        count: number;
+        drafts: ParsedQuestionDraft[];
+        summary: ImportValidationSummary;
+        canonicalText?: string;
+      }>('/api/import/parse-text', {
+        method: 'POST',
+        json: {
+          text: clean,
+          defaultChapter,
+          bankId: targetBankId && targetBankId !== '__new__' ? targetBankId : undefined,
+        },
+      });
+      setUploadedFilename(inferred || sourceLabel);
+      setDetectedFormat('clipboard');
+      setOriginalSourceText(clean);
+      if (res.drafts.length > 0) {
+        applyDraftsResult(res.drafts, res.summary, res.canonicalText, true);
+        setStatusMsg(
+          `已从${sourceLabel}智能解析 ${res.count} 道试题（合格 ${res.summary.validCount} 题，待修正 ${res.summary.errorCount} 题），右侧可核对题型后直接入库。`
+        );
+      } else {
+        setViewingOriginal(false);
+        setEditorText(clean);
+        setActiveTab('ai-studio');
+        setStatusMsg(
+          `已读取${sourceLabel}内容（${clean.length} 字符），规则暂未匹配到标准题号，可点击「AI 实时整理为标准格式」一键清洗。`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '文本解析失败');
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleReadFromClipboard = async () => {
+    setErrorMsg('');
+    if (typeof navigator !== 'undefined') {
+      if (typeof navigator.clipboard?.read === 'function') {
+        try {
+          const items = await navigator.clipboard.read();
+          for (const item of items) {
+            const imgType = item.types.find((t) => t.startsWith('image/'));
+            if (imgType) {
+              const blob = await item.getType(imgType);
+              const ext = imgType.split('/')[1]?.split(';')[0] || 'png';
+              const imgFile = new File([blob], `clipboard-question.${ext}`, { type: imgType });
+              await handleFileSelected(imgFile);
+              return;
+            }
+          }
+          for (const item of items) {
+            if (item.types.includes('text/plain')) {
+              const blob = await item.getType('text/plain');
+              const txt = await blob.text();
+              if (txt.trim()) {
+                await importRawTextContent(txt, '剪贴板');
+                return;
+              }
+            }
+          }
+        } catch {
+          // 降级尝试 readText 或弹窗粘贴
+        }
+      }
+
+      if (navigator.clipboard?.readText) {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text && text.trim()) {
+            await importRawTextContent(text, '剪贴板');
+            return;
+          }
+          setClipboardDraftText('');
+          setClipboardModalOpen(true);
+          return;
+        } catch {
+          setClipboardDraftText('');
+          setClipboardModalOpen(true);
+          return;
+        }
+      }
+    }
+    setClipboardDraftText('');
+    setClipboardModalOpen(true);
+  };
+
+  const handleGlobalPaste = (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it.kind === 'file' && it.type.startsWith('image/')) {
+        const file = it.getAsFile();
+        if (file) {
+          e.preventDefault();
+          setClipboardModalOpen(false);
+          void handleFileSelected(file);
+          return;
+        }
+      }
+    }
+  };
+
   const handleAiExtractStream = async () => {
     const sourceText = (viewingOriginal ? originalSourceText : editorText).trim();
     if (!sourceText) {
@@ -414,7 +620,10 @@ export const ImportPage: React.FC = () => {
     setProcessing(true);
     setErrorMsg('');
     setStatusMsg('');
-    setProgressMsg('正在连接 DeepSeek AI 智能导题引擎...');
+    setDualModelSummary(null);
+    setLivePlan(null);
+    setStreamStage(usePlannerExecutor && user?.dualModelImportAvailable ? 'planning' : 'starting');
+    setProgressMsg('正在连接 AI 智能导题引擎...');
     setProgressPct(8);
     setOriginalSourceText(sourceText);
 
@@ -433,6 +642,7 @@ export const ImportPage: React.FC = () => {
           preserveOriginalWording,
           autoGenerateExplanation,
           autoInferMissingAnswer,
+          usePlannerExecutor,
         }),
       });
 
@@ -473,26 +683,41 @@ export const ImportPage: React.FC = () => {
           const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
 
           if (evtName === 'progress') {
+            const pPhase = String(payload.phase || '');
+            if (pPhase) setStreamStage(pPhase);
+            if (payload.plan) setLivePlan(payload.plan as ImportExecutionPlan);
             setProgressMsg(String(payload.message || '处理中...'));
             const cIdx = Number(payload.chunkIndex || 0);
             const cTotal = Number(payload.totalChunks || 1);
-            if (cTotal > 0) {
-              setProgressPct(Math.min(95, Math.max(10, Math.round((cIdx / cTotal) * 90))));
+            if (pPhase === 'planning') {
+              setProgressPct(10);
+            } else if (pPhase === 'reviewing') {
+              setProgressPct(93);
+            } else if (pPhase === 'validating') {
+              setProgressPct(96);
+            } else if (cTotal > 0) {
+              setProgressPct(Math.min(90, Math.max(12, Math.round(12 + (cIdx / cTotal) * 78))));
             }
           } else if (evtName === 'error') {
             throw new Error(String(payload.error || 'AI 提取发生错误'));
           } else if (evtName === 'done') {
             setProgressPct(100);
+            setStreamStage('done');
             const nextDrafts = (payload.drafts as ParsedQuestionDraft[]) || [];
             const nextSummary = (payload.summary as ImportValidationSummary) || EMPTY_SUMMARY;
             const nextCanonical = String(payload.canonicalText || '');
+            if (payload.dualModel) {
+              setDualModelSummary(payload.dualModel as AiDualModelSummary);
+            }
             applyDraftsResult(nextDrafts, nextSummary, nextCanonical, true);
 
             const answerKeyHint = payload.detectedAnswerKey
               ? '（已自动匹配文末集中参考答案区）'
               : '';
             setStatusMsg(
-              `DeepSeek (${String(payload.modelUsed || '')}) 已将文档清洗为规范标准格式：共识别 ${nextSummary.total} 题，其中合格 ${nextSummary.validCount} 题，待修正 ${nextSummary.errorCount} 题${answerKeyHint}。`
+              isAdmin
+                ? `${String(payload.modelUsed || 'AI')} 已将文档清洗为规范标准格式：共识别 ${nextSummary.total} 题，其中合格 ${nextSummary.validCount} 题，待修正 ${nextSummary.errorCount} 题${answerKeyHint}。`
+                : `已完成智能整理：共识别 ${nextSummary.total} 题，其中合格 ${nextSummary.validCount} 题，待修正 ${nextSummary.errorCount} 题${answerKeyHint}。`
             );
           }
         }
@@ -526,6 +751,7 @@ export const ImportPage: React.FC = () => {
       fd.append('preserveOriginalWording', String(preserveOriginalWording));
       fd.append('autoGenerateExplanation', String(autoGenerateExplanation));
       fd.append('autoInferMissingAnswer', String(autoInferMissingAnswer));
+      fd.append('usePlannerExecutor', String(usePlannerExecutor));
 
       const token = getAuthToken();
       const res = await fetch('/api/ai/jobs', {
@@ -575,6 +801,7 @@ export const ImportPage: React.FC = () => {
           preserveOriginalWording,
           autoGenerateExplanation,
           autoInferMissingAnswer,
+          usePlannerExecutor,
         },
       });
       await fetchAiJobs(true);
@@ -698,33 +925,167 @@ export const ImportPage: React.FC = () => {
     }
   };
 
+  const handleCancelRepair = () => {
+    repairAbortRef.current?.abort();
+    repairAbortRef.current = null;
+    setRepairing(false);
+    setRepairProgress((prev) =>
+      prev
+        ? {
+            ...prev,
+            active: false,
+            phase: 'cancelled',
+            message: '已手动停止一键修复/补解析',
+          }
+        : null
+    );
+  };
+
   const handleAiRepairAll = async () => {
-    if (drafts.length === 0) return;
+    if (drafts.length === 0 || repairing) return;
+    repairAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    repairAbortRef.current = abortCtrl;
+
     setRepairing(true);
     setErrorMsg('');
     setStatusMsg('');
+    setRepairProgress({
+      active: true,
+      phase: 'starting',
+      message: '正在连接 AI 引擎并扫描缺失答案/解析的题目…',
+      batchIndex: 0,
+      totalBatches: 0,
+      processedCount: 0,
+      totalTargetCount: 0,
+      repairedCount: 0,
+      telemetry: null,
+      changes: [],
+    });
+
     try {
-      const res = await apiFetch<{
-        drafts: ParsedQuestionDraft[];
-        summary: ImportValidationSummary;
-        canonicalText: string;
-        repairedCount: number;
-        modelUsed: string;
-      }>('/api/ai/repair', {
+      const token = getAuthToken();
+      const res = await fetch('/api/ai/repair-stream', {
         method: 'POST',
-        json: {
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        signal: abortCtrl.signal,
+        body: JSON.stringify({
           drafts,
           fillMissingExplanation: true,
           bankId: targetBankId !== '__new__' ? targetBankId : undefined,
-        },
+        }),
       });
-      applyDraftsResult(res.drafts, res.summary, res.canonicalText, true);
-      setStatusMsg(
-        `DeepSeek (${res.modelUsed}) 已完成质检修复：共优化修复 ${res.repairedCount} 道题目！`
-      );
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `请求失败 (HTTP ${res.status})`);
+      }
+
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('当前浏览器不支持流式响应');
+      }
+
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+
+        for (const chunk of parts) {
+          const lines = chunk.split('\n');
+          let evtName = 'message';
+          const dataLines: string[] = [];
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              evtName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          if (dataLines.length === 0) continue;
+          const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+
+          if (evtName === 'progress') {
+            const batchChanges = Array.isArray(payload.batchChanges)
+              ? (payload.batchChanges as AiRepairChangeItem[])
+              : [];
+            const tel = (payload.telemetry as AiJobTelemetry | undefined) || null;
+            setRepairProgress((prev) => ({
+              active: true,
+              phase: String(payload.phase || 'batch'),
+              message: String(payload.message || '正在补全解析与答案…'),
+              batchIndex: Number(payload.batchIndex ?? prev?.batchIndex ?? 0),
+              totalBatches: Number(payload.totalBatches ?? prev?.totalBatches ?? 0),
+              processedCount: Number(payload.processedCount ?? prev?.processedCount ?? 0),
+              totalTargetCount: Number(payload.totalTargetCount ?? prev?.totalTargetCount ?? 0),
+              repairedCount: Number(payload.repairedCount ?? prev?.repairedCount ?? 0),
+              telemetry: tel ?? prev?.telemetry ?? null,
+              changes:
+                batchChanges.length > 0
+                  ? [...(prev?.changes || []), ...batchChanges]
+                  : prev?.changes || [],
+            }));
+          } else if (evtName === 'error') {
+            throw new Error(String(payload.error || 'AI 补全解析发生错误'));
+          } else if (evtName === 'done') {
+            const nextDrafts = (payload.drafts as ParsedQuestionDraft[]) || [];
+            const nextSummary = (payload.summary as ImportValidationSummary) || EMPTY_SUMMARY;
+            const nextCanonical = String(payload.canonicalText || '');
+            const repairedCount = Number(payload.repairedCount ?? 0);
+            const finalChanges = Array.isArray(payload.changes)
+              ? (payload.changes as AiRepairChangeItem[])
+              : [];
+            const finalTel = (payload.telemetry as AiJobTelemetry | undefined) || null;
+
+            applyDraftsResult(nextDrafts, nextSummary, nextCanonical, true);
+            setRepairProgress((prev) => ({
+              active: false,
+              phase: 'done',
+              message:
+                repairedCount > 0
+                  ? `已完成全部补全：共优化修复 ${repairedCount} 道题的答案与解析`
+                  : String(payload.message || '所有题目答案与解析均已完整规范'),
+              batchIndex: prev?.totalBatches || 1,
+              totalBatches: prev?.totalBatches || 1,
+              processedCount: prev?.totalTargetCount || repairedCount,
+              totalTargetCount: prev?.totalTargetCount || repairedCount,
+              repairedCount,
+              telemetry: finalTel ?? prev?.telemetry ?? null,
+              changes: finalChanges.length > 0 ? finalChanges : prev?.changes || [],
+            }));
+            setStatusMsg(
+              `DeepSeek (${String(payload.modelUsed || '')}) 已完成质检修复：共优化修复 ${repairedCount} 道题目！`
+            );
+          }
+        }
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'AI 修复失败');
+      if ((err as { name?: string })?.name === 'AbortError') {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'AI 修复失败';
+      setErrorMsg(msg);
+      setRepairProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              active: false,
+              phase: 'error',
+              error: msg,
+            }
+          : null
+      );
     } finally {
+      repairAbortRef.current = null;
       setRepairing(false);
     }
   };
@@ -811,6 +1172,39 @@ export const ImportPage: React.FC = () => {
     mutateDraftAndSync(next);
   };
 
+  const uploadAndInsertDraftImage = async (
+    idx: number,
+    field: 'stem' | 'answer',
+    file: File
+  ) => {
+    setErrorMsg('');
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('altText', field === 'answer' ? '答案图' : '题图');
+      const token = getAuthToken();
+      const res = await fetch('/api/media/upload', {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.markdown) {
+        throw new Error(data?.error || '图片上传失败');
+      }
+      const target = drafts[idx];
+      if (!target) return;
+      const curVal = String(target[field] || '').trim();
+      const sep = field === 'answer' && target.type === 'fill' && curVal ? '|' : '\n';
+      updateDraftField(idx, {
+        [field]: curVal ? `${curVal}${sep}${data.markdown}` : String(data.markdown),
+      });
+      setStatusMsg(`已上传并插入图片到第 ${idx + 1} 题${field === 'answer' ? '答案' : '题干'}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '图片上传失败');
+    }
+  };
+
   const exportCanonicalJson = () => {
     const payload = {
       schemaVersion: STANDARD_SCHEMA_VERSION,
@@ -867,19 +1261,28 @@ export const ImportPage: React.FC = () => {
         bankId = created.id;
       }
 
-      const res = await apiFetch<{ insertedCount: number; skippedCount: number }>(
+      const res = await apiFetch<{
+        insertedCount: number;
+        skippedCount: number;
+        duplicateSkippedCount?: number;
+      }>(
         `/api/banks/${bankId}/questions/batch`,
         {
           method: 'POST',
           json: {
             questions: drafts,
             skipInvalid: skipInvalidOnCommit,
+            skipDuplicates: skipDuplicatesOnCommit,
           },
         }
       );
+      const dupSkipped = Number(res.duplicateSkippedCount ?? 0);
+      const extraParts: string[] = [];
+      if (res.skippedCount > 0) extraParts.push(`跳过 ${res.skippedCount} 道错误题`);
+      if (dupSkipped > 0) extraParts.push(`去重跳过 ${dupSkipped} 道重复题`);
       setStatusMsg(
         `成功入库 ${res.insertedCount} 道规范试题${
-          res.skippedCount > 0 ? `（已跳过 ${res.skippedCount} 道错误题）` : ''
+          extraParts.length > 0 ? `（已${extraParts.join('、')}）` : ''
         }！正在跳转至题库...`
       );
       setTimeout(() => navigate(`/banks/${bankId}`), 700);
@@ -900,8 +1303,23 @@ export const ImportPage: React.FC = () => {
       });
   }, [drafts, filterMode]);
 
+  const subtypeBreakdown = useMemo(() => {
+    const counts = new Map<QuestionSubtype, number>();
+    for (const d of drafts) {
+      const st = resolveQuestionSubtype({
+        type: d.type,
+        stem: d.stem,
+        answer: d.answer,
+        tags: d.tags,
+        chapterTitle: d.chapterTitle,
+      });
+      counts.set(st, (counts.get(st) ?? 0) + 1);
+    }
+    return Array.from(counts.entries());
+  }, [drafts]);
+
   return (
-    <div className="space-y-6 pb-20">
+    <div className="space-y-6 pb-20" onPaste={handleGlobalPaste}>
       {/* 页头与规范资源入口 */}
       <PageHeader
         title="题库导题中心（Excel / Word 标准导题 & AI 工作台）"
@@ -1143,7 +1561,7 @@ export const ImportPage: React.FC = () => {
                     <input
                       ref={standardDocInputRef}
                       type="file"
-                      accept=".xlsx,.xls,.csv,.docx,.json"
+                      accept=".xlsx,.xls,.csv,.docx,.pdf,.txt,.md,.json,.png,.jpg,.jpeg,.webp,.gif,.bmp"
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
@@ -1155,10 +1573,10 @@ export const ImportPage: React.FC = () => {
                     <p className="mt-2.5 text-sm font-bold text-slate-900">
                       {uploadedFilename
                         ? `已载入文档：${uploadedFilename}`
-                        : '点击选择或将规范化 Excel / Word 题库文档拖入此处'}
+                        : '点击选择或将 Excel / Word / PDF / 题目图片拖入此处'}
                     </p>
                     <p className="mt-1 text-xs text-slate-600">
-                      支持 <code>.xlsx</code>、<code>.xls</code>、<code>.csv</code>、<code>.docx</code>（Word 段落式或表格式均可自动识别）与 <code>.json</code>
+                      支持 <code>.xlsx</code>、<code>.docx</code> / <code>.pdf</code>（均支持内嵌插图/截图自动提取、空间排版还原与 OCR 研判）、<code>.txt/.md</code> 及 <code>.png/.jpg/.webp</code> 题目截图（亦支持直接 Ctrl+V 粘贴截图）
                     </p>
                     {detectedFormat && (
                       <div className="mt-3 inline-flex items-center gap-2">
@@ -1168,6 +1586,21 @@ export const ImportPage: React.FC = () => {
                         <Badge tone="success">已解析 {summary.total} 题</Badge>
                       </div>
                     )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-brand-200 bg-brand-50/30 px-3.5 py-2.5">
+                    <span className="text-xs text-slate-600">
+                      已从网页、PDF、Word 或聊天窗口复制题库内容？一键读取剪贴板直接生成题库。
+                    </span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={processing}
+                      onClick={() => void handleReadFromClipboard()}
+                      icon={<ClipboardPaste className="h-3.5 w-3.5 text-brand-600" />}
+                    >
+                      从剪贴板读取题库
+                    </Button>
                   </div>
 
                   {/* 导入配置：目标题库 & 默认章节 */}
@@ -1238,15 +1671,27 @@ export const ImportPage: React.FC = () => {
                   </Button>
 
                   {drafts.length > 0 && (
-                    <Button
-                      variant="success"
-                      loading={committing}
-                      disabled={summary.validCount === 0}
-                      onClick={() => void handleCommitToBank()}
-                      icon={!committing ? <Plus className="h-4 w-4" /> : undefined}
-                    >
-                      立即导入题库 ({skipInvalidOnCommit ? summary.validCount : summary.total} 题)
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {targetBankId && targetBankId !== '__new__' && banks.length > 0 && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setShowReimportCompareModal(true)}
+                          icon={<FileDiff className="h-4 w-4 text-brand-600" />}
+                        >
+                          与老题库同屏比对 / 覆盖重导
+                        </Button>
+                      )}
+                      <Button
+                        variant="success"
+                        loading={committing}
+                        disabled={summary.validCount === 0}
+                        onClick={() => void handleCommitToBank()}
+                        icon={!committing ? <Plus className="h-4 w-4" /> : undefined}
+                      >
+                        立即导入题库 ({skipInvalidOnCommit ? summary.validCount : summary.total} 题)
+                      </Button>
+                    </div>
                   )}
                 </div>
               </Card>
@@ -1267,7 +1712,7 @@ export const ImportPage: React.FC = () => {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".docx,.pdf,.txt,.md,.gift,.xlsx,.xls,.csv,.json"
+                  accept=".docx,.pdf,.txt,.md,.gift,.xlsx,.xls,.csv,.json,.png,.jpg,.jpeg,.webp,.gif,.bmp"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -1280,11 +1725,11 @@ export const ImportPage: React.FC = () => {
                   <span>
                     {uploadedFilename
                       ? `已载入：${uploadedFilename}（点击或拖入新文件替换）`
-                      : '点击或拖入文件（Word .docx / PDF / Excel / TXT / MD / GIFT / JSON）'}
+                      : '点击或拖入文件（Word / PDF / Excel / TXT / 题目图片）'}
                   </span>
                 </div>
                 <p className="mt-1 text-xs text-slate-500">
-                  Word / PDF / TXT 会先提取文本供 AI 清洗规范化；Excel / JSON 将直接转为标准试题格式
+                  支持内嵌题图与截图：系统自动研判走 AI 视觉 OCR 或直接在题目中展示原图，且严格校准单选/判断/填空格式
                 </p>
               </div>
 
@@ -1376,6 +1821,29 @@ export const ImportPage: React.FC = () => {
                   />
                   无答案时 AI 推导
                 </label>
+                <label
+                  className="flex items-center gap-1.5 cursor-pointer font-semibold text-emerald-800"
+                  title={
+                    user?.dualModelImportAvailable
+                      ? isAdmin
+                        ? '强模型做全局规划与疑难题终审，实惠模型批量分块抽取'
+                        : '自动识别复杂排版、还原截图题目并复核修正'
+                      : isAdmin
+                        ? '当前未配置独立决策者/执行者模型，可前往「系统设置」配置后启用双模型协作'
+                        : '当前暂未启用智能深度导题'
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={usePlannerExecutor}
+                    disabled={!user?.dualModelImportAvailable}
+                    onChange={(e) => setUsePlannerExecutor(e.target.checked)}
+                  />
+                  {isAdmin ? '决策者-执行者双模型导题' : '智能深度导题（推荐）'}
+                  {!user?.dualModelImportAvailable && (
+                    <span className="font-normal text-slate-400">（{isAdmin ? '未配置' : '暂未开启'}）</span>
+                  )}
+                </label>
               </div>
 
               {/* 核心操作按钮栏 */}
@@ -1383,7 +1851,7 @@ export const ImportPage: React.FC = () => {
                 <input
                   ref={directBgFileInputRef}
                   type="file"
-                  accept=".docx,.pdf,.txt,.md,.gift,.xlsx,.xls,.csv,.json"
+                  accept=".docx,.pdf,.txt,.md,.gift,.xlsx,.xls,.csv,.json,.png,.jpg,.jpeg,.webp,.gif,.bmp"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -1421,6 +1889,15 @@ export const ImportPage: React.FC = () => {
                   icon={!submittingJob ? <UploadCloud className="h-3.5 w-3.5 text-indigo-600" /> : undefined}
                 >
                   上传文件直转后台
+                </Button>
+
+                <Button
+                  variant="secondary"
+                  disabled={processing}
+                  onClick={() => void handleReadFromClipboard()}
+                  icon={<ClipboardPaste className="h-3.5 w-3.5 text-brand-600" />}
+                >
+                  从剪贴板读取题库
                 </Button>
 
                 <Button
@@ -1470,12 +1947,50 @@ export const ImportPage: React.FC = () => {
                 )}
               </div>
 
-              {/* AI 流式进度条 */}
+              {/* AI 流式进度条（支持 3 阶段决策者-执行者可视化） */}
               {processing && progressMsg && (
-                <div className="mt-3 rounded-xl border border-indigo-100 bg-indigo-50/70 p-3">
-                  <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-indigo-800">
-                    <span>{progressMsg}</span>
-                    <span className="tabular-nums">{progressPct}%</span>
+                <div className="mt-3 space-y-2 rounded-xl border border-indigo-100 bg-indigo-50/70 p-3">
+                  {usePlannerExecutor && user?.dualModelImportAvailable && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                      {(isAdmin
+                        ? [
+                            { key: 'planning', label: '① 决策者规划' },
+                            { key: 'extracting', label: '② 执行者批量抽取' },
+                            { key: 'reviewing', label: '③ 决策者疑难终审' },
+                          ]
+                        : [
+                            { key: 'planning', label: '① 分析文档结构' },
+                            { key: 'extracting', label: '② 提取规范试题' },
+                            { key: 'reviewing', label: '③ 智能复核修正' },
+                          ]
+                      ).map((step, sIdx) => {
+                        const order = ['starting', 'planning', 'extracting', 'reviewing', 'validating', 'done'];
+                        const curIdx = order.indexOf(streamStage);
+                        const stepIdx = order.indexOf(step.key);
+                        const isDone = curIdx > stepIdx;
+                        const isActive = curIdx === stepIdx || (step.key === 'planning' && streamStage === 'starting');
+                        return (
+                          <React.Fragment key={step.key}>
+                            {sIdx > 0 && <span className="text-slate-400">→</span>}
+                            <span
+                              className={`rounded-md px-2 py-0.5 ${
+                                isActive
+                                  ? 'bg-indigo-600 text-white'
+                                  : isDone
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-white text-slate-500 border border-slate-200'
+                              }`}
+                            >
+                              {step.label}
+                            </span>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-indigo-800">
+                    <span className="min-w-0 truncate">{progressMsg}</span>
+                    <span className="shrink-0 tabular-nums">{progressPct}%</span>
                   </div>
                   <div className="h-1.5 overflow-hidden rounded-full bg-indigo-100">
                     <div
@@ -1483,7 +1998,64 @@ export const ImportPage: React.FC = () => {
                       style={{ width: `${progressPct}%` }}
                     />
                   </div>
+                  {isAdmin && livePlan && (
+                    <div className="text-[11px] text-indigo-900/80">
+                      规划画像：{livePlan.documentProfile} · 推荐分块 {livePlan.recommendedChunkSize} 字
+                    </div>
+                  )}
                 </div>
+              )}
+
+              {/* 协作方案摘要（管理员展示完整遥测，普通用户仅展示简洁结果） */}
+              {!processing && dualModelSummary && dualModelSummary.enabled && (
+                isAdmin ? (
+                  <div className="mt-3 rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3 text-xs text-slate-700 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-emerald-900">
+                        双模型协作已完成（决策者规划/终审 + 执行者批量抽取）
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <Badge tone="ai">
+                          决策者 {dualModelSummary.plannerModel} · {dualModelSummary.plannerCalls}次 / {dualModelSummary.plannerTokens} tok
+                        </Badge>
+                        <Badge tone="success">
+                          执行者 {dualModelSummary.executorModel} · {dualModelSummary.executorCalls}次 / {dualModelSummary.executorTokens} tok
+                        </Badge>
+                        {dualModelSummary.reviewedCount > 0 && (
+                          <Badge tone="warning">终审修复 {dualModelSummary.reviewedCount} 题</Badge>
+                        )}
+                      </div>
+                    </div>
+                    {dualModelSummary.plan && (
+                      <div className="grid grid-cols-1 gap-1.5 text-[11px] text-slate-600 sm:grid-cols-2">
+                        <div>
+                          <span className="font-semibold text-slate-800">文档画像：</span>
+                          {dualModelSummary.plan.documentProfile}
+                        </div>
+                        <div>
+                          <span className="font-semibold text-slate-800">分块粒度：</span>
+                          {dualModelSummary.plan.recommendedChunkSize} 字/段
+                          {dualModelSummary.plan.fallbackReason && (
+                            <span className="ml-1 text-amber-700">（{dualModelSummary.plan.fallbackReason}）</span>
+                          )}
+                        </div>
+                        {dualModelSummary.plan.skipPatterns.length > 0 && (
+                          <div className="sm:col-span-2">
+                            <span className="font-semibold text-slate-800">跳过规则：</span>
+                            {dualModelSummary.plan.skipPatterns.join('；')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3 py-2 text-xs text-emerald-900">
+                    <span className="font-semibold">智能深度导题已完成</span>
+                    {dualModelSummary.reviewedCount > 0 && (
+                      <Badge tone="success">自动复核修复 {dualModelSummary.reviewedCount} 题</Badge>
+                    )}
+                  </div>
+                )
               )}
 
               {/* 带行号槽的等宽编辑器 */}
@@ -1564,15 +2136,28 @@ export const ImportPage: React.FC = () => {
                     提示 {summary.warningCount}
                   </button>
                   {summary.duplicateCount > 0 && (
-                    <Badge tone="ai" className="px-2.5 py-1 text-xs tabular-nums">
-                      重复 {summary.duplicateCount}
-                    </Badge>
+                    <div className="inline-flex items-center gap-1">
+                      <Badge tone="ai" className="px-2.5 py-1 text-xs tabular-nums">
+                        重复 {summary.duplicateCount}
+                      </Badge>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const deduped = drafts.filter((d) => !d.isDuplicate);
+                          applyDrafts(deduped, true);
+                          setStatusMsg(`已一键移除 ${drafts.length - deduped.length} 道重复题`);
+                        }}
+                        className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-700 transition hover:bg-indigo-100"
+                      >
+                        移除重复题
+                      </button>
+                    </div>
                   )}
                 </div>
 
                 {/* 右侧质检与导出快捷按钮 */}
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {drafts.length > 0 && (summary.errorCount > 0 || summary.warningCount > 0) && (
+                  {drafts.length > 0 && (
                     <Button
                       variant="ai"
                       size="sm"
@@ -1580,7 +2165,7 @@ export const ImportPage: React.FC = () => {
                       onClick={() => void handleAiRepairAll()}
                       icon={!repairing ? <Sparkles className="h-3.5 w-3.5" /> : undefined}
                     >
-                      AI 一键修复/补解析
+                      {repairing ? '正在流式补全中…' : 'AI 一键补全答案/解析'}
                     </Button>
                   )}
 
@@ -1612,6 +2197,167 @@ export const ImportPage: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {subtypeBreakdown.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 rounded-lg bg-slate-50 px-2.5 py-2 text-[11px] text-slate-600">
+                  <span className="font-semibold text-slate-700">识别题型分布：</span>
+                  {subtypeBreakdown.map(([st, cnt]) => (
+                    <Badge key={st} tone="brand" className="text-[11px] tabular-nums">
+                      {QUESTION_SUBTYPE_LABELS[st]} {cnt}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+
+              {imageTriage && imageTriage.totalImages > 0 && (
+                <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-900">
+                  {isAdmin ? (
+                    <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                      <ImageIcon className="h-3.5 w-3.5 text-sky-600" />
+                      <span>
+                        题图自动研判（共 {imageTriage.totalImages} 张）：
+                      </span>
+                      {imageTriage.ocrCount > 0 && (
+                        <Badge tone="brand">AI 视觉 OCR 纯文字化 {imageTriage.ocrCount}</Badge>
+                      )}
+                      {imageTriage.hybridCount > 0 && (
+                        <Badge tone="ai">保留题图+结构化 {imageTriage.hybridCount}</Badge>
+                      )}
+                      {imageTriage.embeddedCount > 0 && (
+                        <Badge tone="success">原图直显 {imageTriage.embeddedCount}</Badge>
+                      )}
+                      {imageTriage.modelUsed && (
+                        <span className="ml-auto font-mono text-[11px] text-sky-700">
+                          视觉模型: {imageTriage.modelUsed}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                      <ImageIcon className="h-3.5 w-3.5 text-sky-600" />
+                      <span>
+                        题图智能处理（共 {imageTriage.totalImages} 张）：文字识别 {imageTriage.ocrCount} 处 · 图文融合 {imageTriage.hybridCount} 题 · 保留配图 {imageTriage.embeddedCount} 张
+                      </span>
+                    </div>
+                  )}
+                  {imageTriage.fallbackNotice && (
+                    <p className="mt-1 text-[11px] text-amber-700">{imageTriage.fallbackNotice}</p>
+                  )}
+                </div>
+              )}
+
+              {repairProgress && (
+                <div className="mt-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2 font-semibold text-indigo-900">
+                      {repairProgress.active ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600" />
+                      ) : repairProgress.error ? (
+                        <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      )}
+                      <span className="truncate">{repairProgress.message}</span>
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-2 tabular-nums">
+                      {repairProgress.telemetry && repairProgress.telemetry.totalTokens > 0 && (
+                        <span className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                          {repairProgress.telemetry.totalTokens.toLocaleString()} tok
+                          {repairProgress.telemetry.currentTokensPerSec > 0
+                            ? ` · ${repairProgress.telemetry.currentTokensPerSec} tok/s`
+                            : ''}
+                        </span>
+                      )}
+                      {repairProgress.active ? (
+                        <button
+                          type="button"
+                          onClick={handleCancelRepair}
+                          className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-200"
+                        >
+                          停止
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setRepairProgress(null)}
+                          className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-slate-600"
+                          aria-label="收起补全详情"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {repairProgress.totalTargetCount > 0 && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-indigo-100">
+                        <div
+                          className="h-full rounded-full bg-indigo-600 transition-all"
+                          style={{
+                            width: `${
+                              repairProgress.active
+                                ? Math.min(
+                                    96,
+                                    Math.max(
+                                      8,
+                                      Math.round(
+                                        (repairProgress.processedCount /
+                                          Math.max(1, repairProgress.totalTargetCount)) *
+                                          100
+                                      )
+                                    )
+                                  )
+                                : 100
+                            }%`,
+                          }}
+                        />
+                      </div>
+                      <span className="shrink-0 text-[11px] text-indigo-700 tabular-nums">
+                        {repairProgress.processedCount}/{repairProgress.totalTargetCount} 题 · 已补全{' '}
+                        {repairProgress.repairedCount} 题
+                      </span>
+                    </div>
+                  )}
+
+                  {repairProgress.error && (
+                    <div className="mt-2 rounded bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+                      {repairProgress.error}
+                    </div>
+                  )}
+
+                  {repairProgress.changes.length > 0 && (
+                    <div className="mt-2.5 max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                      {repairProgress.changes.map((ch) => (
+                        <div
+                          key={`${ch.index}-${ch.tempId}`}
+                          className="rounded-lg border border-indigo-100 bg-white px-2.5 py-2 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-semibold text-slate-800">
+                              第 {ch.index} 题：{ch.stem}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {ch.answerFilled && (
+                                <Badge tone="brand">
+                                  答案：{ch.oldAnswer || '空'} → {ch.newAnswer}
+                                </Badge>
+                              )}
+                              {ch.explanationFilled && <Badge tone="success">已补全解析</Badge>}
+                            </div>
+                          </div>
+                          {ch.newExplanation && (
+                            <div className="mt-1 line-clamp-2 text-slate-600">
+                              新解析：{ch.newExplanation}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* 实时预览卡片滚动画布 */}
               <div className="mt-3 h-[585px] flex-1 space-y-3 overflow-y-auto pr-1">
@@ -1650,7 +2396,17 @@ export const ImportPage: React.FC = () => {
                             <span className="text-xs font-bold text-slate-600 tabular-nums">
                               #{idx + 1}
                             </span>
-                            <Badge tone="brand">{QUESTION_TYPE_LABELS[draft.type]}</Badge>
+                            <Badge tone="brand">
+                              {QUESTION_SUBTYPE_LABELS[
+                                resolveQuestionSubtype({
+                                  type: draft.type,
+                                  stem: draft.stem,
+                                  answer: draft.answer,
+                                  tags: draft.tags,
+                                  chapterTitle: draft.chapterTitle,
+                                })
+                              ]}
+                            </Badge>
                             {draft.chapterTitle && <Badge tone="neutral">{draft.chapterTitle}</Badge>}
                             {draft.sourceLine && (
                               <button
@@ -1716,9 +2472,14 @@ export const ImportPage: React.FC = () => {
                         {!isEditing ? (
                           /* 预览态 */
                           <>
-                            <p className="whitespace-pre-wrap text-sm font-medium text-slate-900">
-                              {draft.stem || '（空题干）'}
-                            </p>
+                            {draft.stem ? (
+                              <RichCodeText
+                                text={draft.stem}
+                                className="text-sm font-medium text-slate-900"
+                              />
+                            ) : (
+                              <p className="text-sm font-medium text-slate-400">（空题干）</p>
+                            )}
                             {draft.options.length > 0 && (
                               <div className="mt-2 grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-2">
                                 {draft.options.map((opt) => (
@@ -1730,24 +2491,32 @@ export const ImportPage: React.FC = () => {
                                         : 'bg-slate-50 text-slate-700'
                                     }`}
                                   >
-                                    {opt.key}. {opt.content}
+                                    {opt.key}. <RichCodeText text={opt.content} inline />
                                   </div>
                                 ))}
                               </div>
                             )}
                             <div className="mt-2.5 border-t border-slate-100 pt-2 text-xs">
-                              <span className="font-bold text-emerald-700">
-                                答案：
-                                {draft.type === 'boolean'
-                                  ? draft.answer === 'A'
-                                    ? '正确'
-                                    : draft.answer === 'B'
-                                      ? '错误'
-                                      : '未设置'
-                                  : draft.answer || '未设置'}
-                              </span>
+                              <div className="flex flex-wrap items-baseline gap-1.5 font-bold text-emerald-700">
+                                <span className="shrink-0">答案：</span>
+                                {draft.type === 'boolean' ? (
+                                  <span>
+                                    {draft.answer === 'A'
+                                      ? '正确'
+                                      : draft.answer === 'B'
+                                        ? '错误'
+                                        : '未设置'}
+                                  </span>
+                                ) : draft.answer ? (
+                                  <RichCodeText text={draft.answer} inline />
+                                ) : (
+                                  <span>未设置</span>
+                                )}
+                              </div>
                               {draft.explanation && (
-                                <p className="mt-0.5 text-slate-600">解析：{draft.explanation}</p>
+                                <div className="mt-0.5 text-slate-600">
+                                  解析：<RichCodeText text={draft.explanation} inline />
+                                </div>
                               )}
                             </div>
                           </>
@@ -1779,12 +2548,31 @@ export const ImportPage: React.FC = () => {
                               />
                             </div>
 
-                            <textarea
-                              rows={2}
-                              value={draft.stem}
-                              onChange={(e) => updateDraftField(idx, { stem: e.target.value })}
-                              className={`${TEXTAREA_CLS} p-2 text-xs font-medium`}
-                            />
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px] text-slate-600">
+                                <span>题干内容（支持 Markdown 题图 &amp; 代码块）</span>
+                                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-brand-700 hover:bg-brand-50">
+                                  <ImageIcon className="h-3 w-3" />
+                                  插入题图
+                                  <input
+                                    type="file"
+                                    accept=".png,.jpg,.jpeg,.webp,.gif,.bmp"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      if (f) void uploadAndInsertDraftImage(idx, 'stem', f);
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                              <textarea
+                                rows={2}
+                                value={draft.stem}
+                                onChange={(e) => updateDraftField(idx, { stem: e.target.value })}
+                                className={`${TEXTAREA_CLS} p-2 text-xs font-medium`}
+                              />
+                            </div>
 
                             {(draft.type === 'single' || draft.type === 'multiple') && (
                               <div className="space-y-1.5">
@@ -1877,17 +2665,36 @@ export const ImportPage: React.FC = () => {
                             )}
 
                             {(draft.type === 'fill' || draft.type === 'short') && (
-                              <input
-                                type="text"
-                                value={draft.answer}
-                                onChange={(e) => updateDraftField(idx, { answer: e.target.value })}
-                                placeholder={
-                                  draft.type === 'fill'
-                                    ? '填空答案，多空用 | 隔开'
-                                    : '参考答案要点'
-                                }
-                                className={`${INPUT_CLS} h-8 text-xs font-semibold text-emerald-700`}
-                              />
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between text-[11px] text-slate-600">
+                                  <span>{draft.type === 'fill' ? '填空答案（多空用 | 分隔）' : '参考答案'}</span>
+                                  <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-emerald-700 hover:bg-emerald-50">
+                                    <ImageIcon className="h-3 w-3" />
+                                    答案插图
+                                    <input
+                                      type="file"
+                                      accept=".png,.jpg,.jpeg,.webp,.gif,.bmp"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        const f = e.target.files?.[0];
+                                        if (f) void uploadAndInsertDraftImage(idx, 'answer', f);
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                </div>
+                                <input
+                                  type="text"
+                                  value={draft.answer}
+                                  onChange={(e) => updateDraftField(idx, { answer: e.target.value })}
+                                  placeholder={
+                                    draft.type === 'fill'
+                                      ? '填空答案，多空用 | 隔开'
+                                      : '参考答案要点'
+                                  }
+                                  className={`${INPUT_CLS} h-8 text-xs font-semibold text-emerald-700`}
+                                />
+                              </div>
                             )}
 
                             <textarea
@@ -1936,6 +2743,15 @@ export const ImportPage: React.FC = () => {
                   />
                 )}
 
+                <label className="flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={skipDuplicatesOnCommit}
+                    onChange={(e) => setSkipDuplicatesOnCommit(e.target.checked)}
+                  />
+                  自动跳过题库中已存在的重复题（按题干指纹去重）
+                </label>
+
                 {summary.errorCount > 0 && (
                   <label className="flex items-center gap-1.5 text-xs text-rose-700 cursor-pointer">
                     <input
@@ -1948,15 +2764,26 @@ export const ImportPage: React.FC = () => {
                 )}
               </div>
 
-              <Button
-                variant="success"
-                loading={committing}
-                disabled={summary.validCount === 0}
-                onClick={() => void handleCommitToBank()}
-                icon={!committing ? <Plus className="h-4 w-4" /> : undefined}
-              >
-                确认入库 ({skipInvalidOnCommit ? summary.validCount : summary.total} 题)
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                {targetBankId && targetBankId !== '__new__' && banks.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    onClick={() => setShowReimportCompareModal(true)}
+                    icon={<FileDiff className="h-4 w-4 text-brand-600" />}
+                  >
+                    与老题库同屏比对 / 覆盖重导
+                  </Button>
+                )}
+                <Button
+                  variant="success"
+                  loading={committing}
+                  disabled={summary.validCount === 0}
+                  onClick={() => void handleCommitToBank()}
+                  icon={!committing ? <Plus className="h-4 w-4" /> : undefined}
+                >
+                  确认入库 ({skipInvalidOnCommit ? summary.validCount : summary.total} 题)
+                </Button>
+              </div>
             </div>
           )}
         </div>
@@ -1998,7 +2825,7 @@ export const ImportPage: React.FC = () => {
               <input
                 ref={directBgFileInputRef}
                 type="file"
-                accept=".docx,.pdf,.txt,.md,.gift,.xlsx,.xls,.csv,.json"
+                accept=".docx,.pdf,.txt,.md,.gift,.xlsx,.xls,.csv,.json,.png,.jpg,.jpeg,.webp,.gif,.bmp"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -2430,6 +3257,59 @@ export const ImportPage: React.FC = () => {
             </pre>
           </Card>
         </div>
+      )}
+
+      <Modal
+        open={clipboardModalOpen}
+        onClose={() => setClipboardModalOpen(false)}
+        title="从剪贴板 / 文本粘贴导入题库"
+      >
+        <div className="space-y-3">
+          <p className="text-xs leading-relaxed text-slate-600">
+            浏览器剪贴板权限受限或剪贴板为空时，可在此直接粘贴从 PDF / Word / 网页复制的题库原文，或直接 Ctrl+V 粘贴题目截图图片。
+          </p>
+          <textarea
+            rows={11}
+            value={clipboardDraftText}
+            onPaste={handleGlobalPaste}
+            onChange={(e) => setClipboardDraftText(e.target.value)}
+            placeholder={`请按 Ctrl+V / 长按粘贴完整试题内容（或直接粘贴截图图片）...\n支持：《Python 数据采集与处理》综合题库及通用试题文本`}
+            className={`${TEXTAREA_CLS} font-mono text-xs leading-relaxed`}
+          />
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <Button variant="secondary" onClick={() => setClipboardModalOpen(false)}>
+              取消
+            </Button>
+            <Button
+              loading={processing}
+              disabled={!clipboardDraftText.trim()}
+              onClick={() => {
+                const raw = clipboardDraftText;
+                setClipboardModalOpen(false);
+                void importRawTextContent(raw, '粘贴文本');
+              }}
+              icon={<ClipboardPaste className="h-3.5 w-3.5" />}
+            >
+              一键解析并预览
+            </Button>
+          </div>
+        </div>
+      </Modal>
+      {targetBankId && targetBankId !== '__new__' && (
+        <BankCompareModal
+          open={showReimportCompareModal}
+          onClose={() => setShowReimportCompareModal(false)}
+          bankId={targetBankId}
+          bankTitle={banks.find((b) => b.id === targetBankId)?.title || '目标题库'}
+          initialDrafts={
+            skipInvalidOnCommit ? drafts.filter((d) => d.errors.length === 0) : drafts
+          }
+          initialFilename={uploadedFilename || '当前导题工作台草稿'}
+          onApplied={() => {
+            setShowReimportCompareModal(false);
+            navigate(`/banks/${targetBankId}`);
+          }}
+        />
       )}
     </div>
   );

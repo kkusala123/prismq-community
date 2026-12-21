@@ -24,6 +24,8 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -95,6 +97,7 @@ fun ExamAnalyticsScreen(
     var selectedRiskSub by remember { mutableStateOf<ExamSubmissionItem?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
+    var onlyWrongQuestions by remember { mutableStateOf(false) }
 
     suspend fun fetchAnalytics(silent: Boolean = false, fromPull: Boolean = false) {
         if (fromPull) isRefreshing = true
@@ -380,17 +383,93 @@ fun ExamAnalyticsScreen(
                 }
             }
 
-            // 单题正确率统计
-            if (analytics.questionStats.isNotEmpty()) {
+            // 考试知识点与题型掌握度分析
+            if (analytics.knowledgeMastery.isNotEmpty() || analytics.typeMastery.isNotEmpty()) {
                 item {
-                    Text(
-                        text = "单题正确率统计（按错题率从高到低）",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textPrimary
-                    )
+                    KsbCard {
+                        Text("考试知识点与题型薄弱分析", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                        if (analytics.typeMastery.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                analytics.typeMastery.forEach { tm ->
+                                    KsbBadge(
+                                        text = "${com.prismq.app.data.model.questionTypeLabel(tm.type)}(${tm.questionCount}题) · ${tm.masteryRate}%",
+                                        containerColor = if (tm.masteryRate < 60) palette.errorBg else palette.brandSoft,
+                                        contentColor = if (tm.masteryRate < 60) palette.error else palette.brandDark
+                                    )
+                                }
+                            }
+                        }
+                        if (analytics.knowledgeMastery.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                analytics.knowledgeMastery.forEach { kp ->
+                                    Column {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(kp.point, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                            Text(
+                                                text = "${if (kp.isWeak) "薄弱 · " else ""}${kp.masteryRate}% (错${kp.wrongTimes}人次)",
+                                                fontSize = 11.sp,
+                                                color = if (kp.isWeak) palette.error else palette.textSecondary
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        LinearProgressIndicator(
+                                            progress = { (kp.masteryRate / 100f).coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
+                                            color = if (kp.isWeak) palette.error else palette.brand,
+                                            trackColor = palette.cardElevated
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                items(analytics.questionStats.take(10), key = { it.questionId }) { qs ->
+            }
+
+            // 单题正确率统计 + 一键只看错题
+            if (analytics.questionStats.isNotEmpty()) {
+                val wrongStats = analytics.questionStats.filter { it.wrongTimes > 0 }
+                val shownStats = if (onlyWrongQuestions) wrongStats else analytics.questionStats
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "单题正确率统计",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = !onlyWrongQuestions,
+                                onClick = { onlyWrongQuestions = false },
+                                label = { Text("全部 (${analytics.questionStats.size})", fontSize = 11.sp) }
+                            )
+                            FilterChip(
+                                selected = onlyWrongQuestions,
+                                onClick = { onlyWrongQuestions = true },
+                                label = { Text("只看错题 (${wrongStats.size})", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = palette.errorBg,
+                                    selectedLabelColor = palette.error
+                                )
+                            )
+                        }
+                    }
+                }
+                items(shownStats, key = { it.questionId }) { qs ->
                     KsbCard(contentPadding = PaddingValues(12.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),

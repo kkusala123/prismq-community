@@ -3,7 +3,10 @@ import crypto from 'node:crypto';
 import { getAppConfig } from '../config.js';
 import type { DbClient, DbExecutor } from '../db/client.js';
 import { createAuthMiddlewares } from '../middleware/auth.js';
-import { gradeQuestionAnswer } from '../services/grader.js';
+import { gradeQuestionDetailed } from '../services/grader.js';
+import { detectSubmissionLanguage, judgeProgrammingSubmission } from '../services/ojJudge.js';
+import { resolveQuestionSubtype } from '../../shared/questionSubtypes.js';
+import type { OjLanguage, OjProblemConfig, OjTestPair } from '../../shared/types.js';
 import { assembleExamQuestions, getDifficultyTier, shuffleArray } from '../services/examAssembler.js';
 import {
   generateQrDataUrl,
@@ -77,7 +80,7 @@ async function loadAccessibleExamPool(
     is_shared: boolean;
   }>(
     `SELECT b.owner_id, b.visibility,
-            EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2) AS is_shared
+            EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $2 AND (b.visibility = 'public' OR bs.via <> 'subscribe')) AS is_shared
      FROM question_banks b
      WHERE b.id = $1`,
     [bankId, userId]
@@ -144,7 +147,7 @@ async function loadGlobalExamPool(
      JOIN question_banks b ON b.id = q.bank_id
      LEFT JOIN chapters c ON c.id = q.chapter_id
      WHERE b.owner_id = $1
-        OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1)
+        OR EXISTS (SELECT 1 FROM bank_shares bs WHERE bs.bank_id = b.id AND bs.user_id = $1 AND (b.visibility = 'public' OR bs.via <> 'subscribe'))
      ORDER BY q.sort_order ASC, q.created_at ASC
      LIMIT 2000`,
     [userId]
@@ -306,9 +309,48 @@ async function insertAssembledExam(
     ]
   );
 
+  const examId = inserted[0].id;
+
+  // 写入试卷生成日志（保留 3 天），便于排查组卷答案与当前题库不一致或选项乱序问题
+  try {
+    const questionsLog = snapshot.map((q, idx) => ({
+      index: idx + 1,
+      questionId: q.questionId,
+      bankId: opts.bankId || undefined,
+      type: q.type,
+      stem: q.stem,
+      options: q.options || [],
+      answer: q.answer || '',
+      explanation: q.explanation || '',
+      score: q.score,
+    }));
+    const sourceBankIds = opts.bankId ? [opts.bankId] : [];
+    await db.query(
+      `INSERT INTO exam_generation_logs (
+         exam_id, creator_id, exam_title, exam_type,
+         source_bank_ids, shuffle_questions, shuffle_options,
+         question_count, assembly_meta, questions_log
+       ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9::jsonb, $10::jsonb)`,
+      [
+        examId,
+        opts.creatorId,
+        opts.title,
+        opts.examType,
+        JSON.stringify(sourceBankIds),
+        opts.shuffleQuestions,
+        opts.shuffleOptions,
+        snapshot.length,
+        JSON.stringify(meta),
+        JSON.stringify(questionsLog),
+      ]
+    );
+  } catch (logErr) {
+    console.warn('[exam-generation-log] write failed:', logErr);
+  }
+
   return {
     data: {
-      id: inserted[0].id,
+      id: examId,
       title: opts.title,
       examType: opts.examType,
       isGlobal: opts.isGlobal,
@@ -516,23 +558,119 @@ async function gradeAndInsertSubmission(
   let correctCount = 0;
   const wrongQuestionIds: string[] = [];
 
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const programQuestionIds = Array.from(
+    new Set(
+      snapshot
+        .filter(
+          (q) =>
+            resolveQuestionSubtype({ type: q.type, stem: q.stem, answer: q.answer }) === 'program' &&
+            UUID_RE.test(q.questionId)
+        )
+        .map((q) => q.questionId)
+    )
+  );
+  const ojConfigMap = new Map<string, Partial<OjProblemConfig>>();
+  if (programQuestionIds.length > 0) {
+    try {
+      const { rows: cfgRows } = await tx.query<Record<string, unknown>>(
+        `SELECT question_id, time_limit_ms, memory_limit_mb, judge_mode,
+                sample_input, sample_output, prepend_code, template_code, append_code, test_cases
+         FROM oj_problem_configs
+         WHERE question_id = ANY($1::uuid[])`,
+        [programQuestionIds]
+      );
+      for (const r of cfgRows) {
+        const qid = String(r.question_id);
+        ojConfigMap.set(qid, {
+          questionId: qid,
+          timeLimitMs: Number(r.time_limit_ms ?? 2000),
+          memoryLimitMb: Number(r.memory_limit_mb ?? 128),
+          judgeMode: r.judge_mode === 'acm' ? 'acm' : 'oi',
+          sampleInput: String(r.sample_input || ''),
+          sampleOutput: String(r.sample_output || ''),
+          prependCode: (r.prepend_code as Partial<Record<OjLanguage, string>>) || {},
+          templateCode: (r.template_code as Partial<Record<OjLanguage, string>>) || {},
+          appendCode: (r.append_code as Partial<Record<OjLanguage, string>>) || {},
+          testCases: Array.isArray(r.test_cases) ? (r.test_cases as OjTestPair[]) : [],
+        });
+      }
+    } catch {
+      // ignore optional OJ config query error
+    }
+  }
+
   for (const q of snapshot) {
     const userAns = String(opts.answers[q.questionId] ?? '');
-    const graded = gradeQuestionAnswer(q.type, q.answer || '', userAns);
-    const earned = graded.isCorrect ? q.score : 0;
+    const subtype = resolveQuestionSubtype({
+      type: q.type,
+      stem: q.stem,
+      answer: q.answer || '',
+    });
+
+    let isCorrect = false;
+    let earned = 0;
+    let blankResults: GradingDetailItem['blankResults'];
+    let ojResult: GradingDetailItem['ojResult'];
+    let comment: string | undefined;
+
+    if (subtype === 'program' && userAns.trim()) {
+      try {
+        const ojRes = await judgeProgrammingSubmission({
+          stem: q.stem,
+          referenceAnswer: q.answer || '',
+          userCode: userAns,
+          language: detectSubmissionLanguage(userAns, q.stem, q.answer || ''),
+          maxScore: q.score,
+          config: ojConfigMap.get(q.questionId) || null,
+        });
+        earned = Number(Math.min(q.score, Math.max(0, ojRes.score)).toFixed(1));
+        isCorrect = ojRes.verdict === 'AC' || (q.score > 0 && earned >= q.score);
+        ojResult = {
+          verdict: ojRes.verdict,
+          passCount: ojRes.passCount,
+          totalCount: ojRes.totalCount,
+          timeMs: ojRes.timeMs,
+        };
+        comment = ojRes.feedback;
+      } catch {
+        const detail = gradeQuestionDetailed(
+          { type: q.type, stem: q.stem, answer: q.answer || '' },
+          userAns
+        );
+        earned = Number((q.score * detail.scoreRatio).toFixed(1));
+        isCorrect = detail.isCorrect;
+        blankResults = detail.blankResults;
+        comment = detail.comment;
+      }
+    } else {
+      const detail = gradeQuestionDetailed(
+        { type: q.type, stem: q.stem, answer: q.answer || '' },
+        userAns
+      );
+      earned = Number((q.score * detail.scoreRatio).toFixed(1));
+      isCorrect = detail.isCorrect;
+      blankResults = detail.blankResults;
+      comment = detail.comment;
+    }
+
     totalEarned += earned;
-    if (graded.isCorrect) {
+    if (isCorrect) {
       correctCount += 1;
     } else {
       wrongQuestionIds.push(q.questionId);
     }
     gradingDetail[q.questionId] = {
-      isCorrect: graded.isCorrect,
+      isCorrect,
       earnedScore: earned,
       maxScore: q.score,
       userAnswer: userAns,
       correctAnswer: q.answer || '',
       explanation: q.explanation || '',
+      subtype,
+      ...(blankResults ? { blankResults } : {}),
+      ...(ojResult ? { ojResult } : {}),
+      ...(comment ? { comment } : {}),
     };
   }
 
@@ -2089,12 +2227,17 @@ export function createExamsRouter(db: DbClient): Router {
         }
         const wrongTimes = totalSubs - correctTimes;
         const correctRate = totalSubs > 0 ? Math.round((correctTimes / totalSubs) * 100) : 0;
+        const tags = Array.isArray(q.tags)
+          ? q.tags.map((t) => String(t).trim()).filter(Boolean)
+          : [];
         return {
           index: idx + 1,
           questionId: q.questionId,
           type: q.type,
           stem: q.stem,
+          answer: q.answer || '',
           chapterTitle: q.chapterTitle || '未分类',
+          tags,
           score: q.score,
           correctTimes,
           wrongTimes,
@@ -2103,19 +2246,89 @@ export function createExamsRouter(db: DbClient): Router {
         };
       });
 
-      // 按章节聚合知识点掌握度
+      // 按章节聚合掌握度
       const chapterMap = new Map<string, { totalChecks: number; correctChecks: number }>();
+      // 按标签/知识点聚合薄弱度（无标签时回退章节名称）
+      const knowledgeMap = new Map<
+        string,
+        { questionCount: number; correctTimes: number; wrongTimes: number; totalChecks: number }
+      >();
+      // 按题型聚合掌握度
+      const typeMap = new Map<
+        QuestionType,
+        { questionCount: number; correctTimes: number; wrongTimes: number; totalChecks: number }
+      >();
+
       for (const qs of questionStats) {
         const key = qs.chapterTitle || '未分类';
         const prev = chapterMap.get(key) || { totalChecks: 0, correctChecks: 0 };
         prev.totalChecks += totalSubs;
         prev.correctChecks += qs.correctTimes;
         chapterMap.set(key, prev);
+
+        const kpList =
+          qs.tags.length > 0 ? qs.tags : [qs.chapterTitle && qs.chapterTitle !== '未分类' ? qs.chapterTitle : '综合知识点'];
+        for (const kp of kpList) {
+          const kPrev = knowledgeMap.get(kp) || {
+            questionCount: 0,
+            correctTimes: 0,
+            wrongTimes: 0,
+            totalChecks: 0,
+          };
+          kPrev.questionCount += 1;
+          kPrev.correctTimes += qs.correctTimes;
+          kPrev.wrongTimes += qs.wrongTimes;
+          kPrev.totalChecks += totalSubs;
+          knowledgeMap.set(kp, kPrev);
+        }
+
+        const tPrev = typeMap.get(qs.type) || {
+          questionCount: 0,
+          correctTimes: 0,
+          wrongTimes: 0,
+          totalChecks: 0,
+        };
+        tPrev.questionCount += 1;
+        tPrev.correctTimes += qs.correctTimes;
+        tPrev.wrongTimes += qs.wrongTimes;
+        tPrev.totalChecks += totalSubs;
+        typeMap.set(qs.type, tPrev);
       }
+
       const chapterMastery = Array.from(chapterMap.entries()).map(([chapter, val]) => ({
         chapter,
         masteryRate: val.totalChecks > 0 ? Math.round((val.correctChecks / val.totalChecks) * 100) : 0,
       }));
+
+      const knowledgeMastery = Array.from(knowledgeMap.entries())
+        .map(([point, val]) => {
+          const masteryRate =
+            val.totalChecks > 0 ? Math.round((val.correctTimes / val.totalChecks) * 100) : 0;
+          return {
+            point,
+            questionCount: val.questionCount,
+            correctTimes: val.correctTimes,
+            wrongTimes: val.wrongTimes,
+            masteryRate,
+            isWeak: val.totalChecks > 0 && masteryRate < 60,
+          };
+        })
+        .sort((a, b) => a.masteryRate - b.masteryRate || b.wrongTimes - a.wrongTimes);
+
+      const typeOrder: QuestionType[] = ['single', 'multiple', 'boolean', 'fill', 'short'];
+      const typeMastery = typeOrder
+        .filter((t) => typeMap.has(t))
+        .map((t) => {
+          const val = typeMap.get(t)!;
+          return {
+            type: t,
+            questionCount: val.questionCount,
+            correctTimes: val.correctTimes,
+            wrongTimes: val.wrongTimes,
+            masteryRate:
+              val.totalChecks > 0 ? Math.round((val.correctTimes / val.totalChecks) * 100) : 0,
+          };
+        });
 
       res.json({
         exam: {
@@ -2151,6 +2364,8 @@ export function createExamsRouter(db: DbClient): Router {
         submissions,
         questionStats: [...questionStats].sort((a, b) => b.errorRate - a.errorRate),
         chapterMastery,
+        knowledgeMastery,
+        typeMastery,
       });
     } catch (err) {
       console.error('[exam analytics]', err);

@@ -179,80 +179,16 @@ fun BanksScreen(
                 .fillMaxSize()
                 .padding(innerPad)
         ) {
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
             ) {
                 KsbSegmentedControl(
                     items = scopeTabs,
                     selectedKey = activeScope,
                     onSelect = { activeScope = it }
                 )
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = keyword,
-                        onValueChange = { keyword = it },
-                        placeholder = { Text("搜索题库名称...", fontSize = 13.sp, color = palette.textMuted) },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = palette.textMuted) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = palette.brand,
-                            unfocusedBorderColor = Color.Transparent,
-                            focusedContainerColor = palette.card,
-                            unfocusedContainerColor = palette.card
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                    KsbOutlineButton(text = "筛选", onClick = { loadBanks() })
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    KsbOutlineButton(
-                        text = "导入题库",
-                        onClick = onOpenImport,
-                        modifier = Modifier.weight(1f)
-                    )
-                    KsbOutlineButton(
-                        text = "分享码加入",
-                        onClick = {
-                            joinError = null
-                            showJoinShareDialog = true
-                        },
-                        contentColor = palette.ai,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                if (categories.size > 1) {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        categories.forEach { cat ->
-                            FilterChip(
-                                selected = selectedCategory == cat,
-                                onClick = { selectedCategory = cat },
-                                shape = RoundedCornerShape(50),
-                                label = { Text(cat, fontSize = 12.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = palette.brandSoft,
-                                    selectedLabelColor = palette.brandDark
-                                )
-                            )
-                        }
-                    }
-                }
             }
 
             if (loading && banks.isEmpty()) {
@@ -265,9 +201,78 @@ fun BanksScreen(
                 ) {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 88.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        item(key = "banks_header_controls") {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = keyword,
+                                        onValueChange = { keyword = it },
+                                        placeholder = { Text("搜索题库名称...", fontSize = 13.sp, color = palette.textMuted) },
+                                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = palette.textMuted) },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = palette.brand,
+                                            unfocusedBorderColor = Color.Transparent,
+                                            focusedContainerColor = palette.card,
+                                            unfocusedContainerColor = palette.card
+                                        ),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    KsbOutlineButton(text = "筛选", onClick = { loadBanks() })
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    KsbOutlineButton(
+                                        text = "导入题库",
+                                        onClick = onOpenImport,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    KsbOutlineButton(
+                                        text = "分享码加入",
+                                        onClick = {
+                                            joinError = null
+                                            showJoinShareDialog = true
+                                        },
+                                        contentColor = palette.ai,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                if (categories.size > 1) {
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        categories.forEach { cat ->
+                                            FilterChip(
+                                                selected = selectedCategory == cat,
+                                                onClick = { selectedCategory = cat },
+                                                shape = RoundedCornerShape(50),
+                                                label = { Text(cat, fontSize = 12.sp) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = palette.brandSoft,
+                                                    selectedLabelColor = palette.brandDark
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     if (errorMsg != null) {
                         item { KsbBanner(text = errorMsg!!, isError = true) }
                     }

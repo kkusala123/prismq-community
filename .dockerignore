@@ -1,5 +1,6 @@
 node_modules
 dist
+dist-oj
 data
 .env
 .git

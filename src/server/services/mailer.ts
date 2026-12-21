@@ -240,7 +240,7 @@ function buildFromHeader(cfg: EffectiveMailConfig): {
   headers: Record<string, string>;
 } {
   const email = (cfg.fromEmail || cfg.smtpUser).trim();
-  const domain = email.split('@')[1]?.trim().toLowerCase() || 'prismq.example.com';
+  const domain = email.split('@')[1]?.trim().toLowerCase() || 'example.com';
   const safeName = cfg.fromName.replace(/["<>]/g, '').trim() || '棱题 PrismQ';
   const replyTo = email.toLowerCase().startsWith('noreply@') ? `admin@${domain}` : email;
   return {

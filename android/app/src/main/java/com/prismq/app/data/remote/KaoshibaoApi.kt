@@ -550,6 +550,21 @@ interface KaoshibaoApi {
     @GET("api/admin/audit-logs")
     suspend fun getAdminAuditLogs(@Query("limit") limit: Int = 80): AdminAuditLogsResponse
 
+    @GET("api/admin/security-events")
+    suspend fun getAdminSecurityEvents(@Query("limit") limit: Int = 50): com.prismq.app.data.model.AdminSecurityEventsResponse
+
+    @GET("api/admin/exam-generation-logs")
+    suspend fun getAdminExamGenerationLogs(@Query("limit") limit: Int = 20): com.prismq.app.data.model.AdminExamGenerationLogsResponse
+
+    @GET("api/admin/ai-ops/snapshot")
+    suspend fun getAdminAiOpsSnapshot(): com.prismq.app.data.model.AdminAiOpsSnapshotResponse
+
+    @POST("api/admin/ai-ops")
+    suspend fun runAdminAiOps(@Body body: com.prismq.app.data.model.AdminAiOpsRequest): com.prismq.app.data.model.AdminAiOpsResponse
+
+    @POST("api/admin/logs/prune")
+    suspend fun pruneAdminExpiredLogs(): com.prismq.app.data.model.AdminPruneLogsResult
+
     /* -------------------- App Update Push -------------------- */
 
     @GET("api/app-update/latest")

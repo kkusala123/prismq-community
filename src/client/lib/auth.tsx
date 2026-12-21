@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { PublicUser } from '../../shared/types.js';
-import { apiFetch, getAuthToken, setAuthToken } from './api';
+import { ApiError, apiFetch, getAuthToken, setAuthToken } from './api';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -72,9 +72,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const data = await apiFetch<{ user: PublicUser }>('/api/auth/me');
       setUser(data.user);
-    } catch {
-      setAuthToken(null);
-      setUser(null);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setAuthToken(null);
+        setUser(null);
+      }
     } finally {
       setLoading(false);
     }

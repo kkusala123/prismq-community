@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
+  ShieldAlert,
   ShieldCheck,
   Users,
   Clock,
@@ -26,25 +27,44 @@ import {
   Check,
   Mail,
   Send,
+  Activity,
+  Eye,
+  Gauge,
+  Zap,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { BankAnswerAuditModal } from '../components/BankAnswerAuditModal';
-import type {
-  AdminAiJobItem,
-  AdminAuditLogItem,
-  AdminBankItem,
-  AdminExamItem,
-  AdminOverview,
-  AdminUsageResponse,
-  AdminUserItem,
-  AppUpdateReleaseInfo,
-  AppUpdateSyncResult,
-  ExamQuickPresetConfig,
-  MailConfigView,
-  MailProvider,
-  ResourcePackInfo,
-  SystemPolicy,
+import {
+  AI_CALL_FEATURE_LABELS,
+  QUESTION_TYPE_LABELS,
+  type AdminAiCallLogItem,
+  type AdminAiCallLogsSummary,
+  type AdminAiJobCategory,
+  type AdminAiJobDetail,
+  type AdminAiJobItem,
+  type AdminAiJobsSummary,
+  type AdminAiOpsResponse,
+  type AdminAiOpsSnapshot,
+  type AdminAuditLogItem,
+  type AdminBankItem,
+  type AdminExamGenerationLogItem,
+  type AdminExamGenerationLogsResponse,
+  type AdminExamItem,
+  type AdminOverview,
+  type AdminSecurityEventsResponse,
+  type AdminUsageResponse,
+  type AdminUserItem,
+  type AiCallFeature,
+  type AppUpdateReleaseInfo,
+  type AppUpdateSyncResult,
+  type EmbeddingConfigPublic,
+  type EmbeddingIndexStatus,
+  type ExamQuickPresetConfig,
+  type MailConfigView,
+  type MailProvider,
+  type ResourcePackInfo,
+  type SystemPolicy,
 } from '../../shared/types.js';
 import {
   Alert,
@@ -63,7 +83,7 @@ import {
   type TabItem,
 } from '../components/ui';
 
-type AdminTab = 'overview' | 'users' | 'usage' | 'banks' | 'exams' | 'audit';
+type AdminTab = 'overview' | 'users' | 'usage' | 'banks' | 'exams' | 'audit' | 'ai_ops';
 
 function formatDuration(totalSeconds: number): string {
   const sec = Math.max(0, Math.round(totalSeconds || 0));
@@ -88,6 +108,32 @@ function formatDateTime(iso: string | null | undefined): string {
   } catch {
     return iso;
   }
+}
+
+function formatFullDateTime(iso: string | null | undefined): string {
+  if (!iso) return '未知';
+  try {
+    return new Date(iso).toLocaleString('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function renderFriendlyEmail(email: string | null | undefined): React.ReactNode {
+  const val = String(email || '').trim();
+  if (!val || val.endsWith('@noemail.invalid')) {
+    return <span className="text-slate-400">未绑定邮箱（无邮箱注册）</span>;
+  }
+  if (val.endsWith('@wechat.invalid')) {
+    return <span className="text-slate-400">微信登录（未绑定邮箱）</span>;
+  }
+  return val;
 }
 
 const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -118,9 +164,14 @@ export const AdminPage: React.FC = () => {
   const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
-  const [banner, setBanner] = useState<{ tone: 'success' | 'error' | 'info'; message: string } | null>(
-    null
-  );
+  const [banner, setBannerState] = useState<{
+    id: number;
+    tone: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+  const setBanner = (next: { tone: 'success' | 'error' | 'info'; message: string } | null) => {
+    setBannerState(next ? { ...next, id: Date.now() + Math.random() } : null);
+  };
 
   // 总览数据
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -151,6 +202,7 @@ export const AdminPage: React.FC = () => {
   const [resSilentUpdate, setResSilentUpdate] = useState(true);
   const [resZipFile, setResZipFile] = useState<File | null>(null);
   const [publishingResPack, setPublishingResPack] = useState(false);
+  const [publishingWebPack, setPublishingWebPack] = useState(false);
   const [uploadingResZip, setUploadingResZip] = useState(false);
 
   // 邮件发信配置状态
@@ -220,12 +272,58 @@ export const AdminPage: React.FC = () => {
 
   // 全站考场与 AI 任务
   const [exams, setExams] = useState<AdminExamItem[]>([]);
+  const [examGenLogs, setExamGenLogs] = useState<AdminExamGenerationLogItem[]>([]);
+  const [examGenLogDetail, setExamGenLogDetail] = useState<AdminExamGenerationLogItem | null>(null);
+  const [pruningLogs, setPruningLogs] = useState(false);
   const [aiJobs, setAiJobs] = useState<AdminAiJobItem[]>([]);
+  const [aiJobsSummary, setAiJobsSummary] = useState<AdminAiJobsSummary | null>(null);
+  const [aiJobCategoryFilter, setAiJobCategoryFilter] = useState<'all' | AdminAiJobCategory>('all');
+  const [aiJobStatusFilter, setAiJobStatusFilter] = useState<string>('all');
+  const [aiJobDetailTarget, setAiJobDetailTarget] = useState<{
+    category: AdminAiJobCategory;
+    id: string;
+  } | null>(null);
+  const [aiJobDetail, setAiJobDetail] = useState<AdminAiJobDetail | null>(null);
+  const [loadingAiJobDetail, setLoadingAiJobDetail] = useState(false);
+  const [aiJobDetailTab, setAiJobDetailTab] = useState<'changes' | 'telemetry' | 'meta'>('changes');
+  const [aiAuditFilter, setAiAuditFilter] = useState<
+    'all' | 'applied' | 'incorrect' | 'suspect' | 'correct'
+  >('all');
+  const [aiCallLogs, setAiCallLogs] = useState<AdminAiCallLogItem[]>([]);
+  const [aiCallLogsSummary, setAiCallLogsSummary] = useState<AdminAiCallLogsSummary | null>(null);
+  const [loadingAiCallLogs, setLoadingAiCallLogs] = useState(false);
+  const [aiCallFeatureFilter, setAiCallFeatureFilter] = useState<'all' | AiCallFeature>('all');
+  const [aiCallStatusFilter, setAiCallStatusFilter] = useState<'all' | 'ok' | 'error'>('all');
+  const [aiCallDaysFilter, setAiCallDaysFilter] = useState<'1' | '7' | '30' | 'all'>('30');
+  const [aiCallUserFilter, setAiCallUserFilter] = useState<string>('');
+  const [aiCallSearch, setAiCallSearch] = useState('');
   const [loadingOps, setLoadingOps] = useState(false);
 
-  // 审计日志
+  // 审计日志 & 安全防护事件
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogItem[]>([]);
   const [loadingAudit, setLoadingAudit] = useState(false);
+  const [securityEventsData, setSecurityEventsData] = useState<AdminSecurityEventsResponse | null>(
+    null
+  );
+  const [loadingSecurityEvents, setLoadingSecurityEvents] = useState(false);
+
+  // AI 运维（使用系统公共 AI API）
+  const [aiOpsSnapshot, setAiOpsSnapshot] = useState<AdminAiOpsSnapshot | null>(null);
+  const [loadingAiOpsSnapshot, setLoadingAiOpsSnapshot] = useState(false);
+  const [aiOpsPrompt, setAiOpsPrompt] = useState('');
+  const [runningAiOps, setRunningAiOps] = useState(false);
+  const [aiOpsHistory, setAiOpsHistory] = useState<AdminAiOpsResponse[]>([]);
+
+  // BGE-M3 语义向量模型与索引管理
+  const [embConfig, setEmbConfig] = useState<EmbeddingConfigPublic | null>(null);
+  const [embStatus, setEmbStatus] = useState<EmbeddingIndexStatus | null>(null);
+  const [embEnabled, setEmbEnabled] = useState(false);
+  const [embBaseUrl, setEmbBaseUrl] = useState('http://127.0.0.1:8788/v1');
+  const [embModel, setEmbModel] = useState('bge-m3');
+  const [embApiKey, setEmbApiKey] = useState('');
+  const [savingEmb, setSavingEmb] = useState(false);
+  const [testingEmb, setTestingEmb] = useState(false);
+  const [rebuildingEmb, setRebuildingEmb] = useState(false);
 
   const loadAppUpdateInfo = async () => {
     try {
@@ -289,6 +387,107 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const loadEmbeddingInfo = async () => {
+    try {
+      const [cfgRes, idxRes] = await Promise.all([
+        apiFetch<{ config: EmbeddingConfigPublic }>('/api/admin/embedding-config'),
+        apiFetch<{ status: EmbeddingIndexStatus }>('/api/admin/embedding-index/status'),
+      ]);
+      setEmbConfig(cfgRes.config);
+      setEmbEnabled(cfgRes.config.enabled);
+      setEmbBaseUrl(cfgRes.config.baseUrl || 'http://127.0.0.1:8788/v1');
+      setEmbModel(cfgRes.config.model || 'bge-m3');
+      setEmbApiKey('');
+      setEmbStatus(idxRes.status);
+    } catch {
+      // ignore optional widget errors
+    }
+  };
+
+  const handleSaveEmbeddingConfig = async () => {
+    setSavingEmb(true);
+    try {
+      const res = await apiFetch<{ config: EmbeddingConfigPublic }>('/api/admin/embedding-config', {
+        method: 'PUT',
+        json: {
+          enabled: embEnabled,
+          baseUrl: embBaseUrl.trim(),
+          model: embModel.trim() || 'bge-m3',
+          ...(embApiKey.trim() ? { apiKey: embApiKey.trim() } : {}),
+        },
+      });
+      setEmbConfig(res.config);
+      setEmbApiKey('');
+      setBanner({
+        tone: 'success',
+        message: `已保存语义向量模型配置（${res.config.model} · ${res.config.enabled ? '已启用' : '已停用'}）`,
+      });
+      await loadEmbeddingInfo();
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '保存语义向量配置失败',
+      });
+    } finally {
+      setSavingEmb(false);
+    }
+  };
+
+  const handleTestEmbedding = async () => {
+    setTestingEmb(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; model: string; dim: number; latencyMs: number }>(
+        '/api/admin/embedding-config/test',
+        {
+          method: 'POST',
+          json: {
+            baseUrl: embBaseUrl.trim(),
+            model: embModel.trim() || 'bge-m3',
+            ...(embApiKey.trim() ? { apiKey: embApiKey.trim() } : {}),
+          },
+        }
+      );
+      setBanner({
+        tone: 'success',
+        message: `BGE-M3 连通性测试成功：模型 ${res.model} · 向量维度 ${res.dim} · 耗时 ${res.latencyMs}ms`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Embedding 接口连通性测试失败',
+      });
+    } finally {
+      setTestingEmb(false);
+    }
+  };
+
+  const handleRebuildEmbeddings = async (force = false) => {
+    setRebuildingEmb(true);
+    try {
+      const res = await apiFetch<{ started: boolean; alreadyRunning: boolean; status: EmbeddingIndexStatus }>(
+        '/api/admin/embedding-index/rebuild',
+        {
+          method: 'POST',
+          json: { force },
+        }
+      );
+      setEmbStatus(res.status);
+      setBanner({
+        tone: 'success',
+        message: res.alreadyRunning
+          ? '后台向量索引任务正在运行中，请稍候刷新查看进度'
+          : '已启动全站题目语义向量索引后台构建任务，完成后将自动激活语义搜题、相似题推荐、薄弱聚类与 AI RAG 增强。',
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '启动全站向量索引构建失败',
+      });
+    } finally {
+      setRebuildingEmb(false);
+    }
+  };
+
   const loadOverview = async () => {
     setLoadingOverview(true);
     try {
@@ -296,6 +495,7 @@ export const AdminPage: React.FC = () => {
         apiFetch<AdminOverview>('/api/admin/overview'),
         loadAppUpdateInfo(),
         loadMailConfig(),
+        loadEmbeddingInfo(),
       ]);
       setOverview(res);
     } catch (err) {
@@ -413,6 +613,48 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handlePublishWebBundlePack = async () => {
+    setPublishingWebPack(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        latest: ResourcePackInfo;
+        pushedClients: number;
+      }>('/api/app-update/admin/resource-pack/publish-web-bundle', {
+        method: 'POST',
+        json: {
+          releaseNotes:
+            resReleaseNotes.trim() || '同步最新前端页面、刷题与考试逻辑（免重装热更新）',
+          silentUpdate: resSilentUpdate,
+          minAppVersionCode: 26,
+          config: {
+            noticeBanner: {
+              id: `notice_${Date.now()}`,
+              enabled: resBannerEnabled,
+              title: resBannerTitle.trim() || '系统公告',
+              message: resBannerMsg.trim(),
+              tone: resBannerTone,
+              dismissible: true,
+            },
+            examPresets: resPackPresets.length > 0 ? resPackPresets : undefined,
+          },
+        },
+      });
+      await loadAppUpdateInfo();
+      setBanner({
+        tone: 'success',
+        message: `全量页面离线包 #${res.latest.versionCode}（含 ${res.latest.webFileCount ?? 0} 个页面资源，${(res.latest.fileSize / 1024).toFixed(1)} KB）已打包并热推至 ${res.pushedClients} 个客户端！`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '打包前端离线资源包失败',
+      });
+    } finally {
+      setPublishingWebPack(false);
+    }
+  };
+
   const handleUploadResourceZip = async () => {
     if (!resZipFile) {
       setBanner({ tone: 'error', message: '请先选择要上传的 .zip 资源热更新包' });
@@ -508,15 +750,143 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const loadAiJobsOnly = async (
+    silent = false,
+    categoryOverride?: 'all' | AdminAiJobCategory,
+    statusOverride?: string
+  ) => {
+    const cat = categoryOverride ?? aiJobCategoryFilter;
+    const st = statusOverride ?? aiJobStatusFilter;
+    try {
+      const qs = new URLSearchParams();
+      qs.set('category', cat);
+      qs.set('status', st);
+      const jobRes = await apiFetch<{ jobs: AdminAiJobItem[]; summary: AdminAiJobsSummary }>(
+        `/api/admin/ai-jobs?${qs.toString()}`
+      );
+      setAiJobs(jobRes.jobs);
+      setAiJobsSummary(jobRes.summary ?? null);
+    } catch (err) {
+      if (!silent) {
+        setBanner({
+          tone: 'error',
+          message: err instanceof Error ? err.message : '加载 AI 任务列表失败',
+        });
+      }
+    }
+  };
+
+  const loadAiJobDetail = async (
+    category: AdminAiJobCategory,
+    id: string,
+    silent = false
+  ) => {
+    if (!silent) setLoadingAiJobDetail(true);
+    try {
+      const res = await apiFetch<{ job: AdminAiJobDetail }>(
+        `/api/admin/ai-jobs/${category}/${id}`
+      );
+      setAiJobDetail(res.job);
+    } catch (err) {
+      if (!silent) {
+        setBanner({
+          tone: 'error',
+          message: err instanceof Error ? err.message : '加载 AI 任务详情失败',
+        });
+      }
+    } finally {
+      if (!silent) setLoadingAiJobDetail(false);
+    }
+  };
+
+  const openAiJobDetailModal = (job: AdminAiJobItem) => {
+    setAiJobDetailTarget({ category: job.category, id: job.id });
+    setAiJobDetail(null);
+    setAiJobDetailTab('changes');
+    setAiAuditFilter('all');
+    void loadAiJobDetail(job.category, job.id, false);
+  };
+
+  const loadAiCallLogs = async (
+    silent = false,
+    overrides?: {
+      feature?: 'all' | AiCallFeature;
+      status?: 'all' | 'ok' | 'error';
+      days?: '1' | '7' | '30' | 'all';
+      userId?: string;
+      q?: string;
+    }
+  ) => {
+    if (!silent) setLoadingAiCallLogs(true);
+    try {
+      const feat = overrides?.feature ?? aiCallFeatureFilter;
+      const st = overrides?.status ?? aiCallStatusFilter;
+      const days = overrides?.days ?? aiCallDaysFilter;
+      const uid = overrides?.userId ?? aiCallUserFilter;
+      const kw = overrides?.q ?? aiCallSearch;
+
+      const qs = new URLSearchParams();
+      qs.set('feature', feat);
+      qs.set('status', st);
+      qs.set('days', days);
+      qs.set('limit', '100');
+      if (uid) qs.set('userId', uid);
+      if (kw.trim()) qs.set('q', kw.trim());
+
+      const res = await apiFetch<{
+        logs: AdminAiCallLogItem[];
+        summary: AdminAiCallLogsSummary;
+      }>(`/api/admin/ai-call-logs?${qs.toString()}`);
+      setAiCallLogs(res.logs);
+      setAiCallLogsSummary(res.summary);
+    } catch (err) {
+      if (!silent) {
+        setBanner({
+          tone: 'error',
+          message: err instanceof Error ? err.message : '加载全站 AI API 调用日志失败',
+        });
+      }
+    } finally {
+      if (!silent) setLoadingAiCallLogs(false);
+    }
+  };
+
   const loadOps = async () => {
     setLoadingOps(true);
     try {
-      const [examRes, jobRes] = await Promise.all([
+      const qs = new URLSearchParams();
+      qs.set('category', aiJobCategoryFilter);
+      qs.set('status', aiJobStatusFilter);
+      const callQs = new URLSearchParams();
+      callQs.set('feature', aiCallFeatureFilter);
+      callQs.set('status', aiCallStatusFilter);
+      callQs.set('days', aiCallDaysFilter);
+      callQs.set('limit', '100');
+      if (aiCallUserFilter) callQs.set('userId', aiCallUserFilter);
+      if (aiCallSearch.trim()) callQs.set('q', aiCallSearch.trim());
+
+      const [examRes, jobRes, callRes, genLogRes] = await Promise.all([
         apiFetch<{ exams: AdminExamItem[] }>('/api/admin/exams'),
-        apiFetch<{ jobs: AdminAiJobItem[] }>('/api/admin/ai-jobs'),
+        apiFetch<{ jobs: AdminAiJobItem[]; summary: AdminAiJobsSummary }>(
+          `/api/admin/ai-jobs?${qs.toString()}`
+        ),
+        apiFetch<{ logs: AdminAiCallLogItem[]; summary: AdminAiCallLogsSummary }>(
+          `/api/admin/ai-call-logs?${callQs.toString()}`
+        ).catch(() => null),
+        apiFetch<AdminExamGenerationLogsResponse>('/api/admin/exam-generation-logs?limit=30').catch(
+          () => null
+        ),
       ]);
       setExams(examRes.exams);
       setAiJobs(jobRes.jobs);
+      setAiJobsSummary(jobRes.summary ?? null);
+      if (callRes) {
+        setAiCallLogs(callRes.logs);
+        setAiCallLogsSummary(callRes.summary);
+      }
+      if (genLogRes) {
+        setExamGenLogs(genLogRes.logs);
+      }
     } catch (err) {
       setBanner({
         tone: 'error',
@@ -524,6 +894,68 @@ export const AdminPage: React.FC = () => {
       });
     } finally {
       setLoadingOps(false);
+    }
+  };
+
+  const loadSecurityEvents = async () => {
+    setLoadingSecurityEvents(true);
+    try {
+      const res = await apiFetch<AdminSecurityEventsResponse>(
+        '/api/admin/security-events?limit=80'
+      );
+      setSecurityEventsData(res);
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '加载安全拦截日志失败',
+      });
+    } finally {
+      setLoadingSecurityEvents(false);
+    }
+  };
+
+  const loadAiOpsSnapshot = async () => {
+    setLoadingAiOpsSnapshot(true);
+    try {
+      const res = await apiFetch<{ snapshot: AdminAiOpsSnapshot }>('/api/admin/ai-ops/snapshot');
+      setAiOpsSnapshot(res.snapshot);
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '加载 AI 运维快照失败',
+      });
+    } finally {
+      setLoadingAiOpsSnapshot(false);
+    }
+  };
+
+  const runAiOps = async (mode: 'inspect' | 'chat', customPrompt?: string) => {
+    const promptToSend = (customPrompt ?? aiOpsPrompt).trim();
+    if (mode === 'chat' && !promptToSend) {
+      setBanner({ tone: 'info', message: '请输入需要咨询的运维问题' });
+      return;
+    }
+    setRunningAiOps(true);
+    try {
+      const res = await apiFetch<AdminAiOpsResponse>('/api/admin/ai-ops', {
+        method: 'POST',
+        json: {
+          mode,
+          prompt: mode === 'chat' ? promptToSend : undefined,
+        },
+      });
+      setAiOpsSnapshot(res.snapshot);
+      setAiOpsHistory((prev) => [res, ...prev]);
+      if (mode === 'chat' && !customPrompt) {
+        setAiOpsPrompt('');
+      }
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'AI 运维分析调用失败',
+      });
+    } finally {
+      setRunningAiOps(false);
     }
   };
 
@@ -542,6 +974,29 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handlePruneExpiredLogs = async () => {
+    setPruningLogs(true);
+    try {
+      const res = await apiFetch<{
+        retentionDays: number;
+        deleted: { total: number };
+      }>('/api/admin/logs/prune', { method: 'POST' });
+      setBanner({
+        tone: 'success',
+        message: `已完成过期日志清理（仅清理超过 ${res.retentionDays} 天的调用/安全/组卷等运行日志，系统审计日志永久保留）：共清理 ${res.deleted.total} 条。`,
+      });
+      void loadSecurityEvents();
+      void loadAuditLogs();
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '清理过期日志失败',
+      });
+    } finally {
+      setPruningLogs(false);
+    }
+  };
+
   useEffect(() => {
     void loadOverview();
   }, []);
@@ -551,7 +1006,12 @@ export const AdminPage: React.FC = () => {
     else if (activeTab === 'usage') void loadUsage();
     else if (activeTab === 'banks') void loadBanks();
     else if (activeTab === 'exams') void loadOps();
-    else if (activeTab === 'audit') void loadAuditLogs();
+    else if (activeTab === 'audit') {
+      void loadAuditLogs();
+      void loadSecurityEvents();
+    } else if (activeTab === 'ai_ops') {
+      void loadAiOpsSnapshot();
+    }
   }, [activeTab]);
 
   useEffect(() => {
@@ -565,6 +1025,37 @@ export const AdminPage: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'banks') void loadBanks();
   }, [bankVisFilter]);
+
+  useEffect(() => {
+    if (activeTab === 'exams') {
+      void loadAiJobsOnly(false, aiJobCategoryFilter, aiJobStatusFilter);
+    }
+  }, [aiJobCategoryFilter, aiJobStatusFilter]);
+
+  useEffect(() => {
+    if (activeTab === 'exams') {
+      void loadAiCallLogs(false);
+    }
+  }, [aiCallFeatureFilter, aiCallStatusFilter, aiCallDaysFilter, aiCallUserFilter]);
+
+  useEffect(() => {
+    const hasActiveListJob = aiJobs.some((j) => j.status === 'running' || j.status === 'queued');
+    const hasActiveDetail =
+      Boolean(aiJobDetailTarget) &&
+      (!aiJobDetail || aiJobDetail.status === 'running' || aiJobDetail.status === 'queued');
+    if (activeTab !== 'exams' && !aiJobDetailTarget) return;
+    if (!hasActiveListJob && !hasActiveDetail) return;
+
+    const timer = window.setInterval(() => {
+      if (activeTab === 'exams') {
+        void loadAiJobsOnly(true);
+      }
+      if (aiJobDetailTarget && (!aiJobDetail || aiJobDetail.status === 'running' || aiJobDetail.status === 'queued')) {
+        void loadAiJobDetail(aiJobDetailTarget.category, aiJobDetailTarget.id, true);
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [activeTab, aiJobs, aiJobDetailTarget, aiJobDetail, aiJobCategoryFilter, aiJobStatusFilter]);
 
   const handleToggleRegistration = async () => {
     if (!overview) return;
@@ -934,11 +1425,35 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handleCancelAiJob = async (job: AdminAiJobItem) => {
+    if (!window.confirm(`确定立即终止 AI 任务「${job.title || job.sourceFilename || job.id}」吗？`)) {
+      return;
+    }
+    try {
+      await apiFetch(`/api/admin/ai-jobs/${job.category}/${job.id}/cancel`, { method: 'POST' });
+      setBanner({ tone: 'success', message: '已终止该 AI 任务。' });
+      void loadAiJobsOnly(true);
+      void loadOverview();
+      if (aiJobDetailTarget?.id === job.id) {
+        void loadAiJobDetail(job.category, job.id, false);
+      }
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : '终止 AI 任务失败',
+      });
+    }
+  };
+
   const handleDeleteAiJob = async (job: AdminAiJobItem) => {
     try {
-      await apiFetch(`/api/admin/ai-jobs/${job.id}`, { method: 'DELETE' });
+      await apiFetch(`/api/admin/ai-jobs/${job.category}/${job.id}`, { method: 'DELETE' });
       setBanner({ tone: 'success', message: '已清理该 AI 任务记录。' });
-      void loadOps();
+      if (aiJobDetailTarget?.id === job.id) {
+        setAiJobDetailTarget(null);
+        setAiJobDetail(null);
+      }
+      void loadAiJobsOnly(true);
       void loadOverview();
     } catch (err) {
       setBanner({
@@ -970,6 +1485,7 @@ export const AdminPage: React.FC = () => {
       badge: overview?.exams.totalExams,
     },
     { key: 'audit', label: '审计日志', icon: <History className="h-3.5 w-3.5" /> },
+    { key: 'ai_ops', label: 'AI 运维', icon: <Sparkles className="h-3.5 w-3.5" /> },
   ];
 
   const maxOverviewSec = Math.max(
@@ -997,7 +1513,11 @@ export const AdminPage: React.FC = () => {
               if (activeTab === 'usage') void loadUsage();
               if (activeTab === 'banks') void loadBanks();
               if (activeTab === 'exams') void loadOps();
-              if (activeTab === 'audit') void loadAuditLogs();
+              if (activeTab === 'audit') {
+                void loadAuditLogs();
+                void loadSecurityEvents();
+              }
+              if (activeTab === 'ai_ops') void loadAiOpsSnapshot();
             }}
           >
             刷新数据
@@ -1005,7 +1525,17 @@ export const AdminPage: React.FC = () => {
         }
       />
 
-      {banner && <Alert tone={banner.tone}>{banner.message}</Alert>}
+      {banner && (
+        <Alert
+          key={banner.id}
+          tone={banner.tone}
+          floating
+          autoDismissMs={banner.tone === 'error' ? 5000 : 3500}
+          onDismiss={() => setBannerState((curr) => (curr?.id === banner.id ? null : curr))}
+        >
+          {banner.message}
+        </Alert>
+      )}
 
       <Tabs items={tabItems} activeKey={activeTab} onChange={setActiveTab} className="w-full sm:w-auto" />
 
@@ -1342,6 +1872,11 @@ export const AdminPage: React.FC = () => {
                           <Badge tone={resPackLatest.silentUpdate ? 'brand' : 'warning'} className="ml-2">
                             {resPackLatest.silentUpdate ? '静默无感热更' : '弹窗确认'}
                           </Badge>
+                          {resPackLatest.hasWebBundle && (
+                            <Badge tone="success" className="ml-1.5">
+                              含全量页面资源 · {resPackLatest.webFileCount ?? 0} 文件
+                            </Badge>
+                          )}
                         </div>
                         <div>
                           压缩包：{resPackLatest.fileName}（{(resPackLatest.fileSize / 1024).toFixed(1)} KB） · 最低 APK versionCode：{resPackLatest.minAppVersionCode}
@@ -1444,16 +1979,28 @@ export const AdminPage: React.FC = () => {
                         静默无感热更新（后台自动下载校验切换，无需重装）
                       </label>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      className="w-full"
-                      loading={publishingResPack}
-                      icon={<Sparkles className="h-3.5 w-3.5" />}
-                      onClick={() => void handlePublishResourcePack()}
-                    >
-                      一键打包 .zip 并实时热推送到客户端
-                    </Button>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="w-full"
+                        loading={publishingResPack}
+                        icon={<Sparkles className="h-3.5 w-3.5" />}
+                        onClick={() => void handlePublishResourcePack()}
+                      >
+                        仅推送配置/公告预设
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        className="w-full"
+                        loading={publishingWebPack}
+                        icon={<Globe className="h-3.5 w-3.5" />}
+                        onClick={() => void handlePublishWebBundlePack()}
+                      >
+                        打包全量页面热更包
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </Card>
@@ -1504,7 +2051,7 @@ export const AdminPage: React.FC = () => {
                         type="email"
                         value={mailFromEmail}
                         onChange={(e) => setMailFromEmail(e.target.value)}
-                        placeholder="noreply@prismq.example.com"
+                        placeholder="noreply@example.com"
                         className={INPUT_CLS}
                       />
                     </div>
@@ -1614,6 +2161,135 @@ export const AdminPage: React.FC = () => {
                   </div>
                 </div>
               </Card>
+
+              {/* BGE-M3 语义向量与检索配置卡片 */}
+              <Card padding="lg">
+                <CardHeader
+                  title="BGE-M3 语义向量模型与全站索引"
+                  subtitle="用于全局语义搜题、相似题「举一反三」、错题薄弱知识点聚类与 AI 讲题 RAG 增强"
+                  icon={<Sparkles className="h-4 w-4 text-indigo-600" />}
+                  action={
+                    <div className="flex items-center gap-2">
+                      {embStatus && (
+                        <Badge tone={embStatus.running ? 'warning' : embStatus.indexedQuestions > 0 ? 'success' : 'neutral'}>
+                          {embStatus.running
+                            ? `索引中 ${embStatus.processedInCurrentRun}/${embStatus.totalInCurrentRun || embStatus.totalQuestions}`
+                            : `已索引 ${embStatus.indexedQuestions} / ${embStatus.totalQuestions} 题`}
+                        </Badge>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<RefreshCw className="h-3.5 w-3.5" />}
+                        onClick={() => void loadEmbeddingInfo()}
+                      >
+                        刷新
+                      </Button>
+                    </div>
+                  }
+                />
+
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+                    <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={embEnabled}
+                        onChange={(e) => setEmbEnabled(e.target.checked)}
+                      />
+                      启用语义向量检索与 AI RAG 增强
+                    </label>
+                    <span className="text-slate-500">
+                      状态：{embConfig?.enabled ? '已启用' : '未启用'}
+                      {embStatus?.lastIndexedAt
+                        ? ` · 最近索引 ${new Date(embStatus.lastIndexedAt).toLocaleString()}`
+                        : ''}
+                    </span>
+                  </div>
+
+                  {embStatus?.lastError && (
+                    <Alert tone="error">最近索引构建异常：{embStatus.lastError}</Alert>
+                  )}
+
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                    <div>
+                      <label className={LABEL_CLS}>Embedding Base URL</label>
+                      <input
+                        type="text"
+                        value={embBaseUrl}
+                        onChange={(e) => setEmbBaseUrl(e.target.value)}
+                        placeholder="http://127.0.0.1:8788/v1"
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div>
+                      <label className={LABEL_CLS}>模型名称</label>
+                      <input
+                        type="text"
+                        value={embModel}
+                        onChange={(e) => setEmbModel(e.target.value)}
+                        placeholder="bge-m3"
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div>
+                      <label className={LABEL_CLS}>
+                        API Key{embConfig?.hasApiKey ? `（已配：${embConfig.apiKeyMasked}，留空保持）` : ''}
+                      </label>
+                      <input
+                        type="password"
+                        value={embApiKey}
+                        onChange={(e) => setEmbApiKey(e.target.value)}
+                        placeholder={embConfig?.apiKeyMasked || '输入接口 API Key'}
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        loading={savingEmb}
+                        icon={<Check className="h-3.5 w-3.5" />}
+                        onClick={() => void handleSaveEmbeddingConfig()}
+                      >
+                        保存向量配置
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={testingEmb}
+                        icon={<Zap className="h-3.5 w-3.5" />}
+                        onClick={() => void handleTestEmbedding()}
+                      >
+                        测试 BGE-M3 连通性
+                      </Button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="ai"
+                        loading={rebuildingEmb || Boolean(embStatus?.running)}
+                        icon={<Sparkles className="h-3.5 w-3.5" />}
+                        onClick={() => void handleRebuildEmbeddings(false)}
+                      >
+                        增量构建全站向量索引
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        loading={rebuildingEmb || Boolean(embStatus?.running)}
+                        onClick={() => void handleRebuildEmbeddings(true)}
+                      >
+                        全量强制重建
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </Card>
             </>
           ) : null}
         </div>
@@ -1711,7 +2387,8 @@ export const AdminPage: React.FC = () => {
                           {isSelf && <Badge tone="ai">当前登录</Badge>}
                         </div>
                         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
-                          <span>邮箱：{u.email}</span>
+                          <span>邮箱：{renderFriendlyEmail(u.email)}</span>
+                          <span>注册时间：{formatFullDateTime(u.createdAt)}</span>
                           <span>
                             题库/题目：{u.bankCount} 库 / {u.questionCount} 题
                           </span>
@@ -2204,61 +2881,631 @@ export const AdminPage: React.FC = () => {
 
           <Card>
             <CardHeader
-              title="全站后台 AI 转换任务监控"
-              subtitle={`最近 ${aiJobs.length} 条后台任务，不泄露用户原文或 API Key`}
-              icon={<Cpu className="h-4 w-4" />}
+              title="试卷生成日志与答案一致性复查（保留 3 天）"
+              subtitle="记录每次组卷抽题的快照答案与选项乱序状态，并与当前题库实时答案比对，快速排查“考卷答案与刷题不一致”"
+              icon={<Eye className="h-4 w-4" />}
             />
-            {aiJobs.length === 0 ? (
-              <EmptyState icon={<Cpu className="h-8 w-8" />} title="暂无后台 AI 任务" />
+            {examGenLogs.length === 0 ? (
+              <EmptyState icon={<Eye className="h-8 w-8" />} title="近 3 天暂无组卷日志" />
             ) : (
               <div className="divide-y divide-slate-100">
-                {aiJobs.map((job) => (
+                {examGenLogs.map((log) => (
                   <div
-                    key={job.id}
-                    className="flex flex-col justify-between gap-2 py-2.5 sm:flex-row sm:items-center"
+                    key={log.id}
+                    className="flex flex-col justify-between gap-2.5 py-3 sm:flex-row sm:items-center"
                   >
-                    <div className="min-w-0 space-y-1 text-xs">
+                    <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-slate-900">
-                          {job.sourceFilename || '文本直传清洗任务'}
+                        <span className="text-sm font-bold text-slate-900">
+                          {log.examTitle || '未命名考卷'}
                         </span>
-                        <Badge
-                          tone={
-                            job.status === 'completed'
-                              ? 'success'
-                              : job.status === 'failed'
-                                ? 'danger'
-                                : job.status === 'running' || job.status === 'queued'
-                                  ? 'ai'
-                                  : 'neutral'
-                          }
-                        >
-                          {job.status} ({job.progressPct}%)
+                        {log.mismatchCount > 0 ? (
+                          <Badge tone="danger">
+                            答案有变动 {log.mismatchCount} 题
+                          </Badge>
+                        ) : (
+                          <Badge tone="success">与题库一致</Badge>
+                        )}
+                        {log.deletedQuestionCount > 0 && (
+                          <Badge tone="warning">原题已删 {log.deletedQuestionCount} 题</Badge>
+                        )}
+                        <Badge tone="neutral">
+                          {log.shuffleOptions ? '选项乱序' : '原选项顺序'}
                         </Badge>
-                        {job.modelUsed && <span className="font-mono text-slate-500">{job.modelUsed}</span>}
                       </div>
-                      <div className="flex flex-wrap gap-x-4 text-slate-600 tabular-nums">
-                        <span>
-                          发起人：{job.nickname || job.username} (@{job.username})
-                        </span>
-                        <span>{job.sourceCharCount} 字符</span>
-                        <span>导入 {job.importedCount} 题</span>
-                        <span>创建时间：{formatDateTime(job.createdAt)}</span>
+                      <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-slate-600 tabular-nums">
+                        <span>创建人：{log.creatorName}</span>
+                        <span>抽题：{log.questionCount} 题</span>
+                        <span>生成时间：{formatFullDateTime(log.createdAt)}</span>
                       </div>
-                      {job.errorMessage && (
-                        <div className="text-[11px] text-rose-600">{job.errorMessage}</div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={<Eye className="h-3.5 w-3.5" />}
+                      onClick={() => setExamGenLogDetail(log)}
+                    >
+                      逐题复查
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="全站 AI 任务精细化监控（导题 + 校题）"
+              subtitle="实时追踪 Token 消耗、当前生成速度、模型调用时间线与逐题更改明细（不泄露 API Key）"
+              icon={<Cpu className="h-4 w-4" />}
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={aiJobCategoryFilter}
+                    onChange={(e) =>
+                      setAiJobCategoryFilter(e.target.value as 'all' | AdminAiJobCategory)
+                    }
+                    className={`${SELECT_CLS} h-8 text-xs`}
+                  >
+                    <option value="all">全部任务类型</option>
+                    <option value="extract">AI 导题清洗</option>
+                    <option value="audit">AI 题库校题</option>
+                  </select>
+                  <select
+                    value={aiJobStatusFilter}
+                    onChange={(e) => setAiJobStatusFilter(e.target.value)}
+                    className={`${SELECT_CLS} h-8 text-xs`}
+                  >
+                    <option value="all">全部状态</option>
+                    <option value="active">仅运行/排队中</option>
+                    <option value="completed">已完成</option>
+                    <option value="failed">失败</option>
+                    <option value="cancelled">已取消</option>
+                  </select>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<RefreshCw className="h-3.5 w-3.5" />}
+                    onClick={() => void loadAiJobsOnly(false)}
+                  >
+                    刷新
+                  </Button>
+                </div>
+              }
+            />
+
+            {aiJobsSummary && (
+              <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-3 dark:border-indigo-500/30 dark:bg-indigo-950/30">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
+                    <span>活跃任务 & 实时速率</span>
+                    <Activity className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {aiJobsSummary.activeTokensPerSec > 0
+                      ? `${aiJobsSummary.activeTokensPerSec} tok/s`
+                      : aiJobsSummary.running > 0
+                        ? '等待输出…'
+                        : '0 tok/s'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                    运行 {aiJobsSummary.running} · 排队 {aiJobsSummary.queued} · 失败{' '}
+                    {aiJobsSummary.failed}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-brand-200/80 bg-brand-50/50 p-3 dark:border-brand-500/30 dark:bg-brand-950/30">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-brand-700 dark:text-brand-300">
+                    <span>累计 Token 用量</span>
+                    <Zap className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {aiJobsSummary.totalTokens.toLocaleString()}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                    入 {aiJobsSummary.totalPromptTokens.toLocaleString()} / 出{' '}
+                    {aiJobsSummary.totalCompletionTokens.toLocaleString()}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3 dark:border-emerald-500/30 dark:bg-emerald-950/30">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    <span>全站平均生成速度</span>
+                    <Gauge className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {aiJobsSummary.avgTokensPerSec > 0
+                      ? `${aiJobsSummary.avgTokensPerSec} tok/s`
+                      : '—'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                    导题 {aiJobsSummary.extractCount} 次 · 校题 {aiJobsSummary.auditCount} 次
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-amber-200/80 bg-amber-50/50 p-3 dark:border-amber-500/30 dark:bg-amber-950/30">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                    <span>已落库更改统计</span>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums dark:text-white">
+                    {aiJobsSummary.totalImportedCount + aiJobsSummary.totalAppliedCount} 项
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                    导入 {aiJobsSummary.totalImportedCount} 题 · 校题修正{' '}
+                    {aiJobsSummary.totalAppliedCount} 题
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {aiJobs.length === 0 ? (
+              <EmptyState icon={<Cpu className="h-8 w-8" />} title="当前筛选下暂无后台 AI 任务" />
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {aiJobs.map((job) => {
+                  const tel = job.telemetry;
+                  const isActive = job.status === 'running' || job.status === 'queued';
+                  const speedText =
+                    tel.currentTokensPerSec > 0
+                      ? `${tel.currentTokensPerSec} tok/s`
+                      : tel.avgTokensPerSec > 0
+                        ? `${tel.avgTokensPerSec} tok/s`
+                        : tel.inFlight
+                          ? `生成中 ${(tel.inFlightElapsedMs / 1000).toFixed(1)}s`
+                          : '—';
+                  const sourceLabel =
+                    tel.configSource === 'personal'
+                      ? '个人 Key'
+                      : tel.configSource === 'system'
+                        ? '系统配置'
+                        : tel.configSource === 'env'
+                          ? '环境变量'
+                          : '';
+                  return (
+                    <div
+                      key={`${job.category}-${job.id}`}
+                      className="flex flex-col justify-between gap-3 py-3 lg:flex-row lg:items-center"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge tone={job.category === 'audit' ? 'warning' : 'brand'}>
+                            {job.category === 'audit' ? 'AI 校题' : 'AI 导题'}
+                          </Badge>
+                          <span className="font-bold text-slate-900">
+                            {job.title || job.sourceFilename || '后台 AI 任务'}
+                          </span>
+                          <Badge
+                            tone={
+                              job.status === 'completed'
+                                ? 'success'
+                                : job.status === 'failed'
+                                  ? 'danger'
+                                  : isActive
+                                    ? 'ai'
+                                    : 'neutral'
+                            }
+                          >
+                            {job.status} ({job.progressPct}%)
+                          </Badge>
+                          {job.modelUsed && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                              {job.modelUsed}
+                            </span>
+                          )}
+                          {sourceLabel && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                              {sourceLabel}
+                            </span>
+                          )}
+                          {tel.inFlight && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-600" />
+                              请求中 {(tel.inFlightElapsedMs / 1000).toFixed(1)}s
+                            </span>
+                          )}
+                        </div>
+
+                        {isActive && (
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+                              <div
+                                className="h-full rounded-full bg-brand-600 transition-all"
+                                style={{ width: `${Math.min(100, Math.max(4, job.progressPct))}%` }}
+                              />
+                            </div>
+                            <span className="shrink-0 text-[11px] text-slate-500 tabular-nums">
+                              {job.currentStep}/{job.totalSteps || '?'}
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-600 tabular-nums">
+                          <span>
+                            发起人：{job.nickname || job.username} (@{job.username})
+                          </span>
+                          {job.category === 'extract' ? (
+                            <span>
+                              {job.sourceCharCount.toLocaleString()} 字符 · 识别{' '}
+                              {job.extractedCount} 题 · 已入库 {job.importedCount} 题
+                              {job.skippedCount > 0 ? `（跳过 ${job.skippedCount}）` : ''}
+                            </span>
+                          ) : (
+                            <span>
+                              核验 {job.processedCount}/{job.totalQuestions} 题 · 错答{' '}
+                              <strong className="text-rose-600">{job.incorrectCount}</strong> · 存疑{' '}
+                              <strong className="text-amber-600">{job.suspectCount}</strong> · 已修正{' '}
+                              <strong className="text-emerald-600">{job.appliedCount}</strong> 题
+                            </span>
+                          )}
+                          <span>
+                            Token:{' '}
+                            <strong className="text-slate-900">
+                              {tel.totalTokens.toLocaleString()}
+                            </strong>
+                            {tel.totalTokens > 0
+                              ? ` (入 ${tel.promptTokens.toLocaleString()} / 出 ${tel.completionTokens.toLocaleString()}${tel.estimated ? ' · 估算' : ''})`
+                              : ''}
+                          </span>
+                          <span>
+                            速度: <strong className="text-indigo-700">{speedText}</strong>
+                            {tel.avgTokensPerSec > 0 && tel.currentTokensPerSec > 0
+                              ? ` (均 ${tel.avgTokensPerSec})`
+                              : ''}
+                            {tel.callCount > 0 ? ` · ${tel.callCount} 次调用` : ''}
+                          </span>
+                          <span>创建：{formatDateTime(job.createdAt)}</span>
+                        </div>
+
+                        {job.progressMessage && (
+                          <div className="text-[11px] text-slate-500">{job.progressMessage}</div>
+                        )}
+                        {job.errorMessage && (
+                          <div className="text-[11px] text-rose-600">{job.errorMessage}</div>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon={<Eye className="h-3.5 w-3.5" />}
+                          onClick={() => openAiJobDetailModal(job)}
+                        >
+                          精细详情
+                        </Button>
+                        {isActive ? (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            icon={<Power className="h-3.5 w-3.5" />}
+                            onClick={() => void handleCancelAiJob(job)}
+                          >
+                            终止
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon={<Trash2 className="h-3.5 w-3.5" />}
+                            onClick={() => void handleDeleteAiJob(job)}
+                          >
+                            清理
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="全站 AI API 调用日志与 Token 用量统计"
+              subtitle="精准追踪全站用户「AI 一键解析」、一键补全解析/答案、导题、校题、评级等全部模型调用与 Token 消耗"
+              icon={<Activity className="h-4 w-4" />}
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={aiCallDaysFilter}
+                    onChange={(e) =>
+                      setAiCallDaysFilter(e.target.value as '1' | '7' | '30' | 'all')
+                    }
+                    className={`${SELECT_CLS} h-8 text-xs`}
+                  >
+                    <option value="1">今天</option>
+                    <option value="7">近 7 天</option>
+                    <option value="30">近 30 天</option>
+                    <option value="all">全部历史</option>
+                  </select>
+                  <select
+                    value={aiCallFeatureFilter}
+                    onChange={(e) =>
+                      setAiCallFeatureFilter(e.target.value as 'all' | AiCallFeature)
+                    }
+                    className={`${SELECT_CLS} h-8 text-xs`}
+                  >
+                    <option value="all">全部 AI 功能</option>
+                    {(Object.keys(AI_CALL_FEATURE_LABELS) as AiCallFeature[]).map((k) => (
+                      <option key={k} value={k}>
+                        {AI_CALL_FEATURE_LABELS[k]}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={aiCallStatusFilter}
+                    onChange={(e) =>
+                      setAiCallStatusFilter(e.target.value as 'all' | 'ok' | 'error')
+                    }
+                    className={`${SELECT_CLS} h-8 text-xs`}
+                  >
+                    <option value="all">全部状态</option>
+                    <option value="ok">仅成功</option>
+                    <option value="error">仅失败</option>
+                  </select>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void loadAiCallLogs(false);
+                    }}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={aiCallSearch}
+                      onChange={(e) => setAiCallSearch(e.target.value)}
+                      placeholder="搜用户/题目/模型..."
+                      className={`${INPUT_CLS} h-8 w-36 text-xs`}
+                    />
+                    <Button type="submit" size="sm" variant="secondary">
+                      筛选
+                    </Button>
+                  </form>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<RefreshCw className="h-3.5 w-3.5" />}
+                    onClick={() => void loadAiCallLogs(false)}
+                  >
+                    刷新
+                  </Button>
+                </div>
+              }
+            />
+
+            {aiCallLogsSummary && (
+              <div className="mb-4 space-y-3">
+                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  <div className="rounded-xl border border-brand-200/80 bg-brand-50/40 p-3">
+                    <div className="text-[11px] font-semibold text-brand-700">
+                      区间调用总次数 / 今日
+                    </div>
+                    <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums">
+                      {aiCallLogsSummary.totalCalls.toLocaleString()} 次
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums">
+                      今日 {aiCallLogsSummary.todayCalls} 次 · 成功 {aiCallLogsSummary.okCalls} ·
+                      失败 {aiCallLogsSummary.errorCalls}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3">
+                    <div className="text-[11px] font-semibold text-indigo-700">
+                      区间 Token 总消耗 / 今日
+                    </div>
+                    <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums">
+                      {aiCallLogsSummary.totalTokens.toLocaleString()} tok
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums">
+                      今日 {aiCallLogsSummary.todayTokens.toLocaleString()} · 入{' '}
+                      {aiCallLogsSummary.totalPromptTokens.toLocaleString()} / 出{' '}
+                      {aiCallLogsSummary.totalCompletionTokens.toLocaleString()}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3">
+                    <div className="text-[11px] font-semibold text-emerald-700">
+                      全站平均生成速率 & 延时
+                    </div>
+                    <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums">
+                      {aiCallLogsSummary.avgTokensPerSec > 0
+                        ? `${aiCallLogsSummary.avgTokensPerSec} tok/s`
+                        : '—'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums">
+                      平均单次延时{' '}
+                      {aiCallLogsSummary.avgLatencyMs >= 1000
+                        ? `${(aiCallLogsSummary.avgLatencyMs / 1000).toFixed(2)}s`
+                        : `${aiCallLogsSummary.avgLatencyMs}ms`}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-amber-200/80 bg-amber-50/40 p-3">
+                    <div className="text-[11px] font-semibold text-amber-800">
+                      AI 一键解析专题统计
+                    </div>
+                    {(() => {
+                      const explainStat = aiCallLogsSummary.byFeature.find(
+                        (f) => f.feature === 'explain'
+                      );
+                      return (
+                        <>
+                          <div className="mt-1 text-lg font-extrabold text-slate-900 tabular-nums">
+                            {explainStat ? `${explainStat.callCount} 次` : '0 次'}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-600 tabular-nums">
+                            消耗 {(explainStat?.totalTokens ?? 0).toLocaleString()} tok
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                {aiCallLogsSummary.byFeature.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[11px] font-semibold text-slate-500">按功能分布：</span>
+                    <button
+                      type="button"
+                      onClick={() => setAiCallFeatureFilter('all')}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                        aiCallFeatureFilter === 'all'
+                          ? 'bg-slate-800 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      全部
+                    </button>
+                    {aiCallLogsSummary.byFeature.map((fs) => (
+                      <button
+                        key={fs.feature}
+                        type="button"
+                        onClick={() =>
+                          setAiCallFeatureFilter(
+                            aiCallFeatureFilter === fs.feature ? 'all' : fs.feature
+                          )
+                        }
+                        className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition tabular-nums ${
+                          aiCallFeatureFilter === fs.feature
+                            ? 'bg-brand-600 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {fs.label} · {fs.callCount}次 ({fs.totalTokens.toLocaleString()} tok)
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {aiCallLogsSummary.byUser.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                    <div className="mb-2 flex items-center justify-between text-xs">
+                      <span className="font-bold text-slate-700">
+                        用户 Token 消耗排行（点击用户可筛选该用户的调用日志）
+                      </span>
+                      {aiCallUserFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setAiCallUserFilter('')}
+                          className="text-[11px] font-semibold text-brand-600 hover:underline"
+                        >
+                          清除用户筛选
+                        </button>
                       )}
                     </div>
-                    {job.status !== 'running' && job.status !== 'queued' && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        icon={<Trash2 className="h-3.5 w-3.5" />}
-                        onClick={() => void handleDeleteAiJob(job)}
-                      >
-                        清理
-                      </Button>
-                    )}
+                    <div className="flex flex-wrap gap-2">
+                      {aiCallLogsSummary.byUser.map((u) => {
+                        const selected = aiCallUserFilter === u.userId;
+                        return (
+                          <button
+                            key={u.userId}
+                            type="button"
+                            onClick={() =>
+                              setAiCallUserFilter(selected ? '' : u.userId)
+                            }
+                            className={`rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition tabular-nums ${
+                              selected
+                                ? 'border-brand-600 bg-brand-600 text-white'
+                                : 'border-slate-200 bg-white text-slate-700 hover:border-brand-300'
+                            }`}
+                          >
+                            <div className="font-bold">
+                              {u.nickname} (@{u.username})
+                            </div>
+                            <div className={selected ? 'text-white/90' : 'text-slate-500'}>
+                              {u.totalTokens.toLocaleString()} tok · {u.callCount}次（一键解析{' '}
+                              {u.explainCount}）
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {loadingAiCallLogs && aiCallLogs.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500">
+                正在加载全站 AI API 调用日志...
+              </div>
+            ) : aiCallLogs.length === 0 ? (
+              <EmptyState
+                icon={<Activity className="h-8 w-8" />}
+                title="当前筛选下暂无 AI API 调用记录"
+                description="当用户使用 AI 一键解析、一键补解析、导题、校题或评级后，这里会精确记录每次调用与 Token 消耗。"
+              />
+            ) : (
+              <div className="max-h-[480px] divide-y divide-slate-100 overflow-y-auto pr-1">
+                {aiCallLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="flex flex-col justify-between gap-2 py-2.5 text-xs lg:flex-row lg:items-center"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge
+                          tone={
+                            log.feature === 'explain'
+                              ? 'ai'
+                              : log.feature === 'repair'
+                                ? 'warning'
+                                : 'brand'
+                          }
+                        >
+                          {log.featureLabel}
+                        </Badge>
+                        <Badge tone={log.status === 'ok' ? 'success' : 'danger'}>
+                          {log.status === 'ok' ? '成功' : '异常'}
+                        </Badge>
+                        <span className="font-semibold text-slate-900">
+                          {log.nickname}
+                          {log.username ? ` (@${log.username})` : ''}
+                        </span>
+                        {log.model && (
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                            {log.model}
+                          </span>
+                        )}
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                          {log.configSource === 'personal'
+                            ? '个人 Key'
+                            : log.configSource === 'system'
+                              ? '系统配置'
+                              : log.configSource === 'env'
+                                ? '环境变量'
+                                : '未知通道'}
+                          {log.endpointHost ? ` · ${log.endpointHost}` : ''}
+                        </span>
+                      </div>
+                      {log.targetLabel && (
+                        <div className="truncate text-[11px] text-slate-600">
+                          目标：{log.targetLabel}
+                        </div>
+                      )}
+                      {log.errorMessage && (
+                        <div className="text-[11px] text-rose-600">错误：{log.errorMessage}</div>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-3 text-[11px] text-slate-600 tabular-nums">
+                      <span>
+                        Token:{' '}
+                        <strong className="text-slate-900">
+                          {log.totalTokens.toLocaleString()}
+                        </strong>{' '}
+                        (入 {log.promptTokens.toLocaleString()} / 出{' '}
+                        {log.completionTokens.toLocaleString()}
+                        {log.estimated ? ' · 估算' : ''})
+                      </span>
+                      <span className="font-semibold text-indigo-700">
+                        {log.tokensPerSec > 0 ? `${log.tokensPerSec} tok/s` : '—'}
+                      </span>
+                      <span>{log.latencyMs}ms</span>
+                      <span className="text-slate-400">{formatDateTime(log.createdAt)}</span>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2267,38 +3514,397 @@ export const AdminPage: React.FC = () => {
         </div>
       )}
 
-      {/* -------------------- TAB 6: 审计日志 -------------------- */}
+      {/* -------------------- TAB 6: 审计日志 & 安全防护 -------------------- */}
       {activeTab === 'audit' && (
-        <Card>
-          <CardHeader
-            title="管理员操作审计日志"
-            subtitle="记录最近 80 条管理员敏感变更，便于合规溯源"
-            icon={<History className="h-4 w-4" />}
-          />
-          {loadingAudit ? (
-            <div className="py-10 text-center text-sm text-slate-500">加载审计日志...</div>
-          ) : auditLogs.length === 0 ? (
-            <EmptyState icon={<History className="h-8 w-8" />} title="暂无管理员操作记录" />
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {auditLogs.map((log) => (
-                <div
-                  key={log.id}
-                  className="flex flex-col justify-between gap-1.5 py-2.5 text-xs sm:flex-row sm:items-center"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge tone="neutral">{AUDIT_ACTION_LABELS[log.action] || log.action}</Badge>
-                    <span className="font-semibold text-slate-800">{log.actorName || '系统'}</span>
-                    <span className="text-slate-600">→ {log.targetLabel || log.targetId}</span>
-                  </div>
-                  <span className="text-[11px] text-slate-500 tabular-nums">
-                    {formatDateTime(log.createdAt)}
-                  </span>
+        <div className="space-y-5">
+          <Card>
+            <CardHeader
+              title="全站安全防护与上传查毒监控"
+              subtitle="实时监控 ClamAV 杀毒引擎、Office 宏/木马/Zip 炸弹拦截、扫描器探测与防爆破记录"
+              icon={<ShieldAlert className="h-4 w-4" />}
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  {securityEventsData ? (
+                    <>
+                      <Badge
+                        tone={
+                          securityEventsData.clamav.online
+                            ? 'success'
+                            : securityEventsData.clamav.enabled
+                              ? 'warning'
+                              : 'neutral'
+                        }
+                      >
+                        {securityEventsData.clamav.online
+                          ? `ClamAV 在线 (${securityEventsData.clamav.host}:${securityEventsData.clamav.port})`
+                          : securityEventsData.clamav.enabled
+                            ? 'ClamAV 离线（已安全降级放行）'
+                            : 'ClamAV 未启用（本地结构+宏查杀生效中）'}
+                      </Badge>
+                      {securityEventsData.oj ? (
+                        <Badge
+                          tone={
+                            securityEventsData.oj.online
+                              ? securityEventsData.oj.mode === 'remote'
+                                ? 'success'
+                                : 'brand'
+                              : 'warning'
+                          }
+                        >
+                          {securityEventsData.oj.mode === 'remote'
+                            ? securityEventsData.oj.online
+                              ? `kaoshibao-oj 沙箱在线 (${securityEventsData.oj.languages.length} 语言)`
+                              : 'kaoshibao-oj 沙箱离线'
+                            : `本地 OJ 沙箱 (${securityEventsData.oj.languages.length} 语言)`}
+                        </Badge>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void loadSecurityEvents()}
+                    disabled={loadingSecurityEvents}
+                    icon={
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${loadingSecurityEvents ? 'animate-spin' : ''}`}
+                      />
+                    }
+                  >
+                    刷新监控
+                  </Button>
                 </div>
-              ))}
+              }
+            />
+
+            {securityEventsData ? (
+              <div className="mb-4 space-y-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                    <div className="text-[11px] text-slate-500">近 30 天累计拦截</div>
+                    <div className="mt-0.5 text-lg font-bold text-slate-900 tabular-nums">
+                      {securityEventsData.summary.totalCount} 次
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                    <div className="text-[11px] text-slate-500">今日新增拦截</div>
+                    <div className="mt-0.5 text-lg font-bold text-slate-900 tabular-nums">
+                      {securityEventsData.summary.todayCount} 次
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-rose-200 bg-rose-50/70 px-3.5 py-2.5">
+                    <div className="text-[11px] text-rose-700">高危拦截（病毒/宏/炸弹）</div>
+                    <div className="mt-0.5 text-lg font-bold text-rose-700 tabular-nums">
+                      {securityEventsData.summary.highSeverityCount} 次
+                    </div>
+                  </div>
+                </div>
+
+                {securityEventsData.summary.byType.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {securityEventsData.summary.byType.map((item) => (
+                      <Badge key={item.eventType} tone="neutral">
+                        {item.label}：{item.count}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            {loadingSecurityEvents && !securityEventsData ? (
+              <div className="py-6 text-center text-xs text-slate-500">加载安全监控日志...</div>
+            ) : !securityEventsData || securityEventsData.events.length === 0 ? (
+              <EmptyState
+                icon={<ShieldCheck className="h-8 w-8" />}
+                title="暂无安全拦截记录"
+                description="上传查毒（宏/木马/Zip炸弹）、路径扫描拦截与防爆破保护均已正常运行"
+              />
+            ) : (
+              <div className="divide-y divide-slate-100 text-xs">
+                {securityEventsData.events.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="flex flex-col justify-between gap-1.5 py-2.5 sm:flex-row sm:items-center"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge
+                          tone={
+                            ev.severity === 'high'
+                              ? 'danger'
+                              : ev.severity === 'warn'
+                                ? 'warning'
+                                : 'neutral'
+                          }
+                        >
+                          {ev.eventLabel}
+                        </Badge>
+                        <span className="font-semibold text-slate-800">{ev.username}</span>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {ev.clientIp || 'unknown'}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {ev.method} {ev.path}
+                        </span>
+                      </div>
+                      {ev.detail && (
+                        <div className="truncate text-[11px] text-slate-600" title={ev.detail}>
+                          {ev.detail}
+                        </div>
+                      )}
+                    </div>
+                    <span className="shrink-0 text-[11px] text-slate-500 tabular-nums">
+                      {formatDateTime(ev.createdAt)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="管理员操作审计日志"
+              subtitle="永久保留系统管理敏感变更（其他运行/组卷/安全/AI调用日志默认自动保留 3 天）"
+              icon={<History className="h-4 w-4" />}
+              action={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={pruningLogs}
+                  icon={<Trash2 className="h-3.5 w-3.5" />}
+                  onClick={() => void handlePruneExpiredLogs()}
+                >
+                  立即清理 3 天前过期日志
+                </Button>
+              }
+            />
+            {loadingAudit ? (
+              <div className="py-10 text-center text-sm text-slate-500">加载审计日志...</div>
+            ) : auditLogs.length === 0 ? (
+              <EmptyState icon={<History className="h-8 w-8" />} title="暂无管理员操作记录" />
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {auditLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="flex flex-col justify-between gap-1.5 py-2.5 text-xs sm:flex-row sm:items-center"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone="neutral">{AUDIT_ACTION_LABELS[log.action] || log.action}</Badge>
+                      <span className="font-semibold text-slate-800">{log.actorName || '系统'}</span>
+                      <span className="text-slate-600">→ {log.targetLabel || log.targetId}</span>
+                    </div>
+                    <span className="text-[11px] text-slate-500 tabular-nums">
+                      {formatDateTime(log.createdAt)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* -------------------- TAB 7: AI 运维（系统公共 AI API） -------------------- */}
+      {activeTab === 'ai_ops' && (
+        <div className="space-y-5">
+          <Card>
+            <CardHeader
+              title="AI 智能运维中心（系统公共 AI API）"
+              subtitle="直接读取服务器实时只读健康快照（用户增长、AI 调用与 Token、ClamAV 与安全拦截）并调用系统全局 AI 接口进行分析"
+              icon={<Sparkles className="h-4 w-4" />}
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  {aiOpsSnapshot ? (
+                    <Badge tone={aiOpsSnapshot.systemAiConfigured ? 'ai' : 'warning'}>
+                      {aiOpsSnapshot.systemAiConfigured
+                        ? `系统公共 API · ${aiOpsSnapshot.systemAiModel}`
+                        : '系统公共 AI API 未配置'}
+                    </Badge>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void loadAiOpsSnapshot()}
+                    disabled={loadingAiOpsSnapshot}
+                    icon={
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${loadingAiOpsSnapshot ? 'animate-spin' : ''}`}
+                      />
+                    }
+                  >
+                    刷新快照
+                  </Button>
+                </div>
+              }
+            />
+
+            {loadingAiOpsSnapshot && !aiOpsSnapshot ? (
+              <div className="py-6 text-center text-xs text-slate-500">正在采集全站运行快照...</div>
+            ) : aiOpsSnapshot ? (
+              <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <div className="text-[11px] text-slate-500">用户规模 / 近7天新增</div>
+                  <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+                    {aiOpsSnapshot.totalUsers} 人 · +{aiOpsSnapshot.recent7dNewUsers}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                    7日活跃 {aiOpsSnapshot.activeUsers7d} · 禁用 {aiOpsSnapshot.disabledUsers}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <div className="text-[11px] text-slate-500">近7天 AI 调用 / 异常</div>
+                  <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+                    {aiOpsSnapshot.aiCalls7d} 次 · 失败 {aiOpsSnapshot.aiFailedCalls7d}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                    Token {aiOpsSnapshot.aiTokens7d.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <div className="text-[11px] text-slate-500">安全拦截 / 杀毒引擎</div>
+                  <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+                    7日 {aiOpsSnapshot.securityEvents7d} 次（高危 {aiOpsSnapshot.highSecurityEvents7d}）
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    ClamAV：{aiOpsSnapshot.clamavOnline ? '在线' : aiOpsSnapshot.clamavEnabled ? '离线降级' : '未启用'}
+                    {' · '}
+                    OJ 沙箱：{aiOpsSnapshot.ojOnline ? (aiOpsSnapshot.ojMode === 'remote' ? 'kaoshibao-oj 在线' : '本地在线') : '离线'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <div className="text-[11px] text-slate-500">内容资产与引擎</div>
+                  <div className="mt-0.5 text-base font-bold text-slate-900 tabular-nums">
+                    {aiOpsSnapshot.totalBanks} 库 / {aiOpsSnapshot.totalQuestions} 题
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                    考场 {aiOpsSnapshot.totalExams} 场 · DB {aiOpsSnapshot.dbEngine}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="space-y-3 rounded-xl border border-indigo-100 bg-indigo-50/40 p-3.5 sm:p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-indigo-950">
+                  快捷运维指令（统一走「总览看板」配置的系统公共 AI API，不消耗个人额度）
+                </div>
+                <Button
+                  variant="ai"
+                  size="sm"
+                  loading={runningAiOps}
+                  disabled={!aiOpsSnapshot?.systemAiConfigured}
+                  icon={<Activity className="h-3.5 w-3.5" />}
+                  onClick={() => void runAiOps('inspect')}
+                >
+                  一键全站智能巡检
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  '分析近期用户注册趋势、活跃留存与异常账号',
+                  '排查近7天 AI 调用失败原因与 Token 消耗分布',
+                  '复盘近期安全拦截事件与 ClamAV 杀毒状态',
+                  '评估当前题库与考试数据规模及潜在运维风险',
+                ].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    disabled={runningAiOps || !aiOpsSnapshot?.systemAiConfigured}
+                    onClick={() => {
+                      setAiOpsPrompt(q);
+                      void runAiOps('chat', q);
+                    }}
+                    className="rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-700 transition hover:border-indigo-400 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runAiOps('chat');
+                }}
+                className="flex flex-col gap-2 sm:flex-row"
+              >
+                <input
+                  type="text"
+                  value={aiOpsPrompt}
+                  onChange={(e) => setAiOpsPrompt(e.target.value)}
+                  placeholder="例如：对比最近新注册用户的活跃情况，或分析安全拦截 IP 来源..."
+                  className={`${INPUT_CLS} flex-1 bg-white`}
+                  disabled={runningAiOps}
+                />
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="md"
+                  loading={runningAiOps}
+                  disabled={!aiOpsSnapshot?.systemAiConfigured || !aiOpsPrompt.trim()}
+                  icon={<Send className="h-3.5 w-3.5" />}
+                >
+                  发送给 AI 运维
+                </Button>
+              </form>
+
+              {aiOpsSnapshot && !aiOpsSnapshot.systemAiConfigured && (
+                <div className="text-[11px] text-amber-700">
+                  提示：当前尚未配置系统公共 AI API Key，请先切换到「总览看板」底部的「全站公共 AI 服务」完成配置后再使用 AI 运维功能。
+                </div>
+              )}
             </div>
-          )}
-        </Card>
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="AI 运维分析与巡检报告记录"
+              subtitle="本次会话中产生的运维问答与巡检报告（均同步计入 AI API 调用审计日志）"
+              icon={<Cpu className="h-4 w-4" />}
+            />
+            {aiOpsHistory.length === 0 ? (
+              <EmptyState
+                icon={<Sparkles className="h-8 w-8" />}
+                title="尚未发起 AI 运维分析"
+                description="点击上方「一键全站智能巡检」或任意快捷问题即可生成实时分析报告"
+              />
+            ) : (
+              <div className="space-y-4">
+                {aiOpsHistory.map((item, idx) => (
+                  <div
+                    key={`${item.generatedAt}-${idx}`}
+                    className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs"
+                  >
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge tone={item.mode === 'inspect' ? 'ai' : 'brand'}>
+                          {item.mode === 'inspect' ? '全站智能巡检' : '运维问答'}
+                        </Badge>
+                        <span className="font-semibold text-slate-800">{item.prompt}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 tabular-nums">
+                        <span>{item.model}</span>
+                        <span>·</span>
+                        <span>{item.usage.totalTokens} tokens</span>
+                        <span>·</span>
+                        <span>{(item.usage.latencyMs / 1000).toFixed(1)}s</span>
+                        <span>·</span>
+                        <span>{formatDateTime(item.generatedAt)}</span>
+                      </div>
+                    </div>
+                    <div className="whitespace-pre-wrap text-xs leading-relaxed text-slate-700 sm:text-sm">
+                      {item.answer}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
       )}
 
       {/* ==================== 弹窗区 ==================== */}
@@ -2506,6 +4112,640 @@ export const AdminPage: React.FC = () => {
         autoStart={false}
         onApplied={() => void loadBanks()}
       />
+
+      <Modal
+        open={Boolean(aiJobDetailTarget)}
+        onClose={() => {
+          setAiJobDetailTarget(null);
+          setAiJobDetail(null);
+        }}
+        size="2xl"
+        title={
+          aiJobDetail
+            ? `AI 任务精细化诊断 · ${aiJobDetail.title}`
+            : '正在加载 AI 任务精细化详情...'
+        }
+      >
+        {loadingAiJobDetail && !aiJobDetail ? (
+          <div className="py-12 text-center text-sm text-slate-500">
+            正在读取任务遥测、Token 明细与变更记录...
+          </div>
+        ) : aiJobDetail ? (
+          <div className="space-y-4">
+            {/* 1. 顶部操作与状态条 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone={aiJobDetail.category === 'audit' ? 'warning' : 'brand'}>
+                  {aiJobDetail.category === 'audit' ? 'AI 题库校题' : 'AI 导题清洗'}
+                </Badge>
+                <Badge
+                  tone={
+                    aiJobDetail.status === 'completed'
+                      ? 'success'
+                      : aiJobDetail.status === 'failed'
+                        ? 'danger'
+                        : aiJobDetail.status === 'running' || aiJobDetail.status === 'queued'
+                          ? 'ai'
+                          : 'neutral'
+                  }
+                >
+                  {aiJobDetail.status} ({aiJobDetail.progressPct}%)
+                </Badge>
+                <span className="text-slate-600">
+                  发起人：{aiJobDetail.nickname || aiJobDetail.username} (@{aiJobDetail.username})
+                </span>
+                {aiJobDetail.telemetry.inFlight && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-600" />
+                    当前请求进行中 · 已耗时{' '}
+                    {(aiJobDetail.telemetry.inFlightElapsedMs / 1000).toFixed(1)}s
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<RefreshCw className="h-3.5 w-3.5" />}
+                  onClick={() =>
+                    void loadAiJobDetail(aiJobDetail.category, aiJobDetail.id, false)
+                  }
+                >
+                  刷新
+                </Button>
+                {(aiJobDetail.status === 'running' || aiJobDetail.status === 'queued') && (
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    icon={<Power className="h-3.5 w-3.5" />}
+                    onClick={() => void handleCancelAiJob(aiJobDetail)}
+                  >
+                    终止任务
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* 2. 核心遥测 3 卡看板 */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-xl border border-brand-200/80 bg-brand-50/40 p-3.5">
+                <div className="text-[11px] font-semibold text-brand-700">Token 消耗明细</div>
+                <div className="mt-1 text-xl font-extrabold text-slate-900 tabular-nums">
+                  {aiJobDetail.telemetry.totalTokens.toLocaleString()} tok
+                </div>
+                <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-slate-600 tabular-nums">
+                  <span>输入：{aiJobDetail.telemetry.promptTokens.toLocaleString()}</span>
+                  <span>输出：{aiJobDetail.telemetry.completionTokens.toLocaleString()}</span>
+                  <span>
+                    来源：{aiJobDetail.telemetry.estimated ? '字符估算' : '上游 usage 精确统计'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3.5">
+                <div className="text-[11px] font-semibold text-emerald-700">当前 & 平均 Token 速度</div>
+                <div className="mt-1 flex items-baseline gap-2 text-xl font-extrabold text-slate-900 tabular-nums">
+                  <span>
+                    {aiJobDetail.telemetry.currentTokensPerSec > 0
+                      ? `${aiJobDetail.telemetry.currentTokensPerSec} tok/s`
+                      : aiJobDetail.telemetry.inFlight
+                        ? '流等待中…'
+                        : '0 tok/s'}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-500">
+                    均值 {aiJobDetail.telemetry.avgTokensPerSec} · 峰值{' '}
+                    {aiJobDetail.telemetry.peakTokensPerSec}
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-slate-600 tabular-nums">
+                  <span>
+                    调用 {aiJobDetail.telemetry.callCount} 次（错{' '}
+                    {aiJobDetail.telemetry.errorCount}）
+                  </span>
+                  <span>
+                    总延时{' '}
+                    {aiJobDetail.telemetry.totalLatencyMs >= 1000
+                      ? `${(aiJobDetail.telemetry.totalLatencyMs / 1000).toFixed(2)}s`
+                      : `${aiJobDetail.telemetry.totalLatencyMs}ms`}
+                  </span>
+                  {aiJobDetail.telemetry.lastLatencyMs > 0 && (
+                    <span>最近一次 {aiJobDetail.telemetry.lastLatencyMs}ms</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+                <div className="text-[11px] font-semibold text-slate-600">模型与执行阶段</div>
+                <div className="mt-1 truncate font-mono text-sm font-bold text-slate-900">
+                  {aiJobDetail.telemetry.modelActual || aiJobDetail.modelUsed || '未指定'}
+                </div>
+                <div className="mt-1 space-y-0.5 text-[11px] text-slate-600">
+                  <div>
+                    API 通道：
+                    {aiJobDetail.telemetry.configSource === 'personal'
+                      ? '用户个人 Key'
+                      : aiJobDetail.telemetry.configSource === 'system'
+                        ? '系统默认配置'
+                        : aiJobDetail.telemetry.configSource === 'env'
+                          ? '环境变量配置'
+                          : '未知'}
+                    {aiJobDetail.telemetry.endpointHost
+                      ? ` (${aiJobDetail.telemetry.endpointHost})`
+                      : ''}
+                  </div>
+                  <div className="truncate">
+                    当前阶段：{aiJobDetail.telemetry.currentPhase || aiJobDetail.progressMessage || '—'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. 子视图切换 */}
+            <Tabs
+              activeKey={aiJobDetailTab}
+              onChange={setAiJobDetailTab}
+              items={[
+                {
+                  key: 'changes',
+                  label:
+                    aiJobDetail.category === 'audit'
+                      ? `已做出的更改 (${aiJobDetail.auditItems.length})`
+                      : `导题与入库产出 (${aiJobDetail.draftTotalCount})`,
+                },
+                {
+                  key: 'telemetry',
+                  label: `Token 与调用时间线 (${aiJobDetail.telemetry.events.length})`,
+                },
+                { key: 'meta', label: '任务参数与诊断日志' },
+              ]}
+            />
+
+            {/* Tab A: 已做出的更改 */}
+            {aiJobDetailTab === 'changes' &&
+              (aiJobDetail.category === 'audit' ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      {(
+                        [
+                          { key: 'all', label: `全部 (${aiJobDetail.auditItems.length})` },
+                          {
+                            key: 'applied',
+                            label: `已落库修正 (${aiJobDetail.auditItems.filter((i) => i.applied).length})`,
+                          },
+                          {
+                            key: 'incorrect',
+                            label: `疑似错答 (${aiJobDetail.incorrectCount})`,
+                          },
+                          {
+                            key: 'suspect',
+                            label: `存疑 (${aiJobDetail.suspectCount})`,
+                          },
+                          {
+                            key: 'correct',
+                            label: `正确 (${aiJobDetail.correctCount})`,
+                          },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.key}
+                          type="button"
+                          onClick={() => setAiAuditFilter(f.key)}
+                          className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                            aiAuditFilter === f.key
+                              ? 'bg-brand-600 text-white'
+                              : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                    {aiJobDetail.bankId && (
+                      <Link
+                        to={`/banks/${aiJobDetail.bankId}`}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-brand-600 hover:underline"
+                      >
+                        前往题库：{aiJobDetail.bankTitle || aiJobDetail.bankId}
+                        <ExternalLink className="h-3 w-3" />
+                      </Link>
+                    )}
+                  </div>
+
+                  {(() => {
+                    const filteredAudit = aiJobDetail.auditItems.filter((item) => {
+                      if (aiAuditFilter === 'applied') return item.applied;
+                      if (aiAuditFilter === 'incorrect') return item.verdict === 'incorrect';
+                      if (aiAuditFilter === 'suspect') return item.verdict === 'suspect';
+                      if (aiAuditFilter === 'correct') return item.verdict === 'correct';
+                      return true;
+                    });
+                    if (filteredAudit.length === 0) {
+                      return (
+                        <EmptyState
+                          icon={<CheckCircle2 className="h-7 w-7" />}
+                          title="当前筛选条件下无校题记录"
+                        />
+                      );
+                    }
+                    return (
+                      <div className="max-h-[420px] space-y-2.5 overflow-y-auto pr-1">
+                        {filteredAudit.map((item, idx) => {
+                          const origAns = item.originalAnswer ?? item.currentAnswer;
+                          const changedAnswer =
+                            Boolean(item.suggestedAnswer) && origAns !== item.suggestedAnswer;
+                          return (
+                            <div
+                              key={`${item.questionId}-${idx}`}
+                              className={`rounded-xl border p-3 text-xs ${
+                                item.applied
+                                  ? 'border-emerald-200 bg-emerald-50/40'
+                                  : item.verdict === 'incorrect'
+                                    ? 'border-rose-200 bg-rose-50/40'
+                                    : item.verdict === 'suspect'
+                                      ? 'border-amber-200 bg-amber-50/40'
+                                      : 'border-slate-200 bg-white'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <Badge tone="neutral">
+                                    {QUESTION_TYPE_LABELS[item.type] || item.type}
+                                  </Badge>
+                                  {item.applied && (
+                                    <Badge tone="success">已自动/手动写入题库</Badge>
+                                  )}
+                                  {!item.applied && item.verdict === 'incorrect' && (
+                                    <Badge tone="danger">AI 判定错答（未覆盖）</Badge>
+                                  )}
+                                  {!item.applied && item.verdict === 'suspect' && (
+                                    <Badge tone="warning">存疑待复核</Badge>
+                                  )}
+                                  {!item.applied && item.verdict === 'correct' && (
+                                    <Badge tone="success">原答案正确</Badge>
+                                  )}
+                                  <span className="text-[11px] text-slate-500 tabular-nums">
+                                    置信度 {item.confidence}%
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="mt-1.5 font-medium text-slate-900">
+                                {idx + 1}. {item.stem}
+                              </div>
+
+                              {(changedAnswer || item.applied) && (
+                                <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-white/90 px-2.5 py-1.5">
+                                  <span className="font-semibold text-slate-500">答案变更：</span>
+                                  <span className="rounded bg-rose-100 px-1.5 py-0.5 font-mono text-rose-700 line-through">
+                                    原：{origAns || '空'}
+                                  </span>
+                                  <span className="text-slate-400">→</span>
+                                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono font-bold text-emerald-800">
+                                    新：{item.suggestedAnswer || item.currentAnswer}
+                                  </span>
+                                </div>
+                              )}
+
+                              {item.reason && (
+                                <div className="mt-1.5 text-[11px] text-slate-700">
+                                  <span className="font-semibold">AI 依据：</span>
+                                  {item.reason}
+                                </div>
+                              )}
+                              {item.suggestedExplanation && (
+                                <div className="mt-1 rounded-lg bg-slate-100/80 px-2.5 py-1.5 text-[11px] text-slate-700">
+                                  <span className="font-semibold">建议/写入解析：</span>
+                                  {item.suggestedExplanation}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-3 tabular-nums">
+                      <span>
+                        识别总计：<strong>{aiJobDetail.draftTotalCount}</strong> 题
+                      </span>
+                      {aiJobDetail.resultSummary && (
+                        <>
+                          <span className="text-emerald-700">
+                            合格 {aiJobDetail.resultSummary.validCount}
+                          </span>
+                          <span className="text-rose-700">
+                            异常 {aiJobDetail.resultSummary.errorCount}
+                          </span>
+                          <span className="text-amber-700">
+                            重复 {aiJobDetail.resultSummary.duplicateCount}
+                          </span>
+                        </>
+                      )}
+                      <span>
+                        已写入题库：<strong>{aiJobDetail.importedCount}</strong> 题
+                        {aiJobDetail.skippedCount > 0
+                          ? `（跳过 ${aiJobDetail.skippedCount}）`
+                          : ''}
+                      </span>
+                    </div>
+                    {(aiJobDetail.importedBankId || aiJobDetail.bankId) && (
+                      <Link
+                        to={`/banks/${aiJobDetail.importedBankId || aiJobDetail.bankId}`}
+                        className="inline-flex items-center gap-1 font-semibold text-brand-600 hover:underline"
+                      >
+                        查看目标题库：
+                        {aiJobDetail.importedBankTitle || aiJobDetail.bankTitle || '进入题库'}
+                        <ExternalLink className="h-3 w-3" />
+                      </Link>
+                    )}
+                  </div>
+
+                  {aiJobDetail.typeBreakdown.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {aiJobDetail.typeBreakdown.map((tb) => (
+                        <Badge key={tb.type} tone="brand">
+                          {tb.label} {tb.count}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+
+                  {aiJobDetail.draftPreviews.length === 0 ? (
+                    <EmptyState
+                      icon={<Cpu className="h-7 w-7" />}
+                      title="暂无提取出的试题变更记录"
+                    />
+                  ) : (
+                    <div className="max-h-[400px] space-y-2 overflow-y-auto pr-1">
+                      {aiJobDetail.draftPreviews.map((draft) => (
+                        <div
+                          key={draft.index}
+                          className={`rounded-xl border p-3 text-xs ${
+                            !draft.valid
+                              ? 'border-rose-200 bg-rose-50/40'
+                              : draft.duplicate
+                                ? 'border-amber-200 bg-amber-50/40'
+                                : 'border-slate-200 bg-white'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge tone="brand">
+                                {QUESTION_TYPE_LABELS[draft.type] || draft.type}
+                              </Badge>
+                              {draft.chapterTitle && (
+                                <Badge tone="neutral">{draft.chapterTitle}</Badge>
+                              )}
+                              {draft.duplicate && <Badge tone="warning">重复已去重</Badge>}
+                              {!draft.valid && <Badge tone="danger">校验异常</Badge>}
+                            </div>
+                            <span className="font-mono text-[11px] font-bold text-emerald-700">
+                              答案：{draft.answer || '空'}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 font-medium text-slate-900">
+                            {draft.index}. {draft.stem}
+                          </div>
+                          {draft.explanation && (
+                            <div className="mt-1 line-clamp-2 text-[11px] text-slate-600">
+                              解析：{draft.explanation}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                      {aiJobDetail.draftTotalCount > aiJobDetail.draftPreviews.length && (
+                        <div className="py-2 text-center text-[11px] text-slate-500">
+                          仅预览前 {aiJobDetail.draftPreviews.length} 题（共{' '}
+                          {aiJobDetail.draftTotalCount} 题）
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+
+            {/* Tab B: Token 与调用时间线 */}
+            {aiJobDetailTab === 'telemetry' && (
+              <div className="space-y-2.5">
+                {aiJobDetail.telemetry.events.length === 0 ? (
+                  <EmptyState
+                    icon={<Gauge className="h-7 w-7" />}
+                    title="暂无分步 LLM 调用时间线"
+                    description="该任务可能正在排队等待首段请求、尚在执行，或是旧版本产出的历史任务。"
+                  />
+                ) : (
+                  <div className="max-h-[420px] divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200 bg-white">
+                    {aiJobDetail.telemetry.events.map((ev) => (
+                      <div
+                        key={ev.seq}
+                        className="flex flex-col justify-between gap-2 px-3.5 py-2.5 text-xs sm:flex-row sm:items-center"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-slate-700">#{ev.seq}</span>
+                            <Badge tone={ev.status === 'ok' ? 'success' : 'danger'}>
+                              {ev.status === 'ok' ? '成功' : '异常'}
+                            </Badge>
+                            <span className="font-semibold text-slate-900">{ev.label}</span>
+                            {ev.model && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                                {ev.model}
+                              </span>
+                            )}
+                            {ev.finishReason && (
+                              <span className="text-[10px] text-slate-500">
+                                finish: {ev.finishReason}
+                              </span>
+                            )}
+                          </div>
+                          {ev.errorMessage && (
+                            <div className="text-[11px] text-rose-600">{ev.errorMessage}</div>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 flex-wrap items-center gap-3 text-[11px] text-slate-600 tabular-nums">
+                          <span>
+                            总 <strong>{ev.totalTokens.toLocaleString()}</strong> tok (入{' '}
+                            {ev.promptTokens.toLocaleString()} / 出{' '}
+                            {ev.completionTokens.toLocaleString()})
+                          </span>
+                          <span className="font-semibold text-indigo-700">
+                            {ev.tokensPerSec} tok/s
+                          </span>
+                          <span>{ev.latencyMs}ms</span>
+                          <span className="text-slate-400">{formatDateTime(ev.timestamp)}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Tab C: 诊断与运行参数 */}
+            {aiJobDetailTab === 'meta' && (
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-2 tabular-nums">
+                  <div>
+                    <span className="text-slate-500">任务 ID：</span>
+                    <span className="font-mono text-slate-900">{aiJobDetail.id}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">创建时间：</span>
+                    <span className="text-slate-900">{formatDateTime(aiJobDetail.createdAt)}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">开始执行：</span>
+                    <span className="text-slate-900">
+                      {aiJobDetail.startedAt ? formatDateTime(aiJobDetail.startedAt) : '尚未开始'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">结束时间：</span>
+                    <span className="text-slate-900">
+                      {aiJobDetail.finishedAt ? formatDateTime(aiJobDetail.finishedAt) : '进行中'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">总耗时：</span>
+                    <span className="font-semibold text-slate-900">
+                      {aiJobDetail.durationMs !== null
+                        ? aiJobDetail.durationMs >= 1000
+                          ? `${(aiJobDetail.durationMs / 1000).toFixed(2)}s`
+                          : `${aiJobDetail.durationMs}ms`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">最近状态：</span>
+                    <span className="text-slate-900">{aiJobDetail.progressMessage || '—'}</span>
+                  </div>
+                </div>
+
+                {aiJobDetail.category === 'extract' && (
+                  <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                    <div className="mb-2 font-bold text-slate-800">导题运行参数</div>
+                    <div className="flex flex-wrap gap-2">
+                      <Badge tone={aiJobDetail.autoImport ? 'success' : 'neutral'}>
+                        自动入库：{aiJobDetail.autoImport ? '是' : '否'}
+                      </Badge>
+                      <Badge tone={aiJobDetail.detectedAnswerKey ? 'brand' : 'neutral'}>
+                        检测到附带答案区：{aiJobDetail.detectedAnswerKey ? '是' : '否'}
+                      </Badge>
+                      <Badge tone="neutral">
+                        保留原题干措辞：
+                        {aiJobDetail.options?.preserveOriginalWording === false ? '否' : '是'}
+                      </Badge>
+                      <Badge tone="neutral">
+                        自动补全解析：
+                        {aiJobDetail.options?.autoGenerateExplanation === false ? '否' : '是'}
+                      </Badge>
+                      <Badge tone="neutral">
+                        缺答案 AI 推理：
+                        {aiJobDetail.options?.autoInferMissingAnswer ? '是' : '否'}
+                      </Badge>
+                    </div>
+                  </div>
+                )}
+
+                {aiJobDetail.category === 'audit' && (
+                  <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+                    <div className="mb-2 font-bold text-slate-800">校题策略参数</div>
+                    <Badge tone={aiJobDetail.autoApplyHighConfidence ? 'warning' : 'neutral'}>
+                      高置信度错题自动覆盖写入：
+                      {aiJobDetail.autoApplyHighConfidence ? '已开启 (≥90%)' : '仅人工确认'}
+                    </Badge>
+                  </div>
+                )}
+
+                {aiJobDetail.errorMessage && (
+                  <Alert tone="error">错误信息：{aiJobDetail.errorMessage}</Alert>
+                )}
+              </div>
+            )}
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
+        open={Boolean(examGenLogDetail)}
+        onClose={() => setExamGenLogDetail(null)}
+        size="2xl"
+        title={
+          examGenLogDetail
+            ? `组卷日志逐题复查 · ${examGenLogDetail.examTitle}`
+            : '组卷日志逐题复查'
+        }
+      >
+        {examGenLogDetail ? (
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-600 tabular-nums">
+              <span>创建人：{examGenLogDetail.creatorName}</span>
+              <span>·</span>
+              <span>抽题 {examGenLogDetail.questionCount} 题</span>
+              <span>·</span>
+              <span>{examGenLogDetail.shuffleOptions ? '开启了选项乱序' : '未开启选项乱序'}</span>
+              <span>·</span>
+              <span>生成于 {formatFullDateTime(examGenLogDetail.createdAt)}</span>
+            </div>
+
+            {examGenLogDetail.mismatchCount > 0 && (
+              <Alert tone="error">
+                检测到 {examGenLogDetail.mismatchCount} 道题的「组卷快照答案」与「当前题库最新答案」不一致（通常是因为组卷后题库答案被修改过，或当时使用了旧题库快照）。
+              </Alert>
+            )}
+
+            <div className="max-h-[60vh] divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 px-3">
+              {examGenLogDetail.questions.map((q) => (
+                <div key={`${q.questionId}-${q.index}`} className="space-y-1.5 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-bold text-slate-700">#{q.index}</span>
+                      <Badge tone="neutral">{QUESTION_TYPE_LABELS[q.type] || q.type}</Badge>
+                      {q.answerMismatch ? (
+                        <Badge tone="danger">答案不一致</Badge>
+                      ) : q.liveAnswer === null ? (
+                        <Badge tone="warning">原题已被删除</Badge>
+                      ) : (
+                        <Badge tone="success">一致</Badge>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                      <span className="rounded bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-800">
+                        考卷快照答案：{q.answer || '空'}
+                      </span>
+                      <span
+                        className={`rounded px-2 py-0.5 font-semibold ${
+                          q.answerMismatch
+                            ? 'bg-rose-50 text-rose-700'
+                            : 'bg-emerald-50 text-emerald-700'
+                        }`}
+                      >
+                        当前题库答案：{q.liveAnswer === null ? '已删除' : q.liveAnswer || '空'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-xs font-medium text-slate-800">{q.stem}</div>
+                  {q.options.length > 0 && (
+                    <div className="grid grid-cols-1 gap-1 pt-0.5 text-[11px] text-slate-600 sm:grid-cols-2">
+                      {q.options.map((opt) => (
+                        <div key={opt.key} className="truncate">
+                          <span className="font-mono font-semibold text-slate-700">{opt.key}.</span>{' '}
+                          {opt.content}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </Modal>
     </div>
   );
 };

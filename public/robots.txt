@@ -1,3 +1,10 @@
 User-agent: *
 Disallow: /api/
+Disallow: /banks/
 Disallow: /banks/share/
+Disallow: /practice/
+Disallow: /exams/
+Disallow: /oj/
+Disallow: /admin/
+Disallow: /share/
+Disallow: /s/

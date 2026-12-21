@@ -882,16 +882,6 @@ export async function syncLatestApkFromGitHub(
       };
     }
 
-    if (!cfg.githubRepo) {
-      return {
-        ok: false,
-        updated: false,
-        pushedClients: 0,
-        latest: prevState.latest,
-        error: '未配置 GitHub 仓库（GITHUB_REPO），请上传本地 APK 或先配置仓库',
-      };
-    }
-
     try {
       const apiUrl = `https://api.github.com/repos/${cfg.githubRepo}/releases/latest`;
       const headers: Record<string, string> = {

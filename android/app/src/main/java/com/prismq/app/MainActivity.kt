@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -61,6 +62,7 @@ class MainActivity : ComponentActivity() {
         CrashRecorder.install(applicationContext)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        configureFullscreenEdgeToEdge()
         enableHighestRefreshRate()
         handleUpdateIntent(intent)
         val integrity = AppIntegrityShield.verify(applicationContext)
@@ -80,7 +82,10 @@ class MainActivity : ComponentActivity() {
                     controller.isAppearanceLightNavigationBars = !darkTheme
                 }
             }
-            KaoshibaoTheme(darkTheme = darkTheme) {
+            KaoshibaoTheme(
+                darkTheme = darkTheme,
+                ptaTheme = mainViewModel.effectivePtaTheme
+            ) {
                 if (blockedByIntegrity) {
                     Scaffold { pad ->
                         Column(
@@ -225,6 +230,20 @@ class MainActivity : ComponentActivity() {
         if (data != null && data.scheme == "prismq" && data.host == "share") {
             val pathCode = data.lastPathSegment ?: data.getQueryParameter("code") ?: data.toString()
             mainViewModel.enqueuePendingShareCode(pathCode)
+        }
+    }
+
+    private fun configureFullscreenEdgeToEdge() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
         }
     }
 

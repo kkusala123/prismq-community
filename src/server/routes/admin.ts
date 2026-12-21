@@ -13,21 +13,233 @@ import {
   sendMail,
 } from '../services/mailer.js';
 import {
+  callEmbeddingApi,
+  getEmbeddingIndexStatus,
+  getStoredEmbeddingConfig,
+  saveStoredEmbeddingConfig,
+  startRebuildAllEmbeddingsBackground,
+  toPublicEmbeddingConfig,
+} from '../services/embeddings.js';
+import {
+  AI_CALL_FEATURE_LABELS,
   isPresent,
+  QUESTION_TYPE_LABELS,
+  SECURITY_EVENT_LABELS,
   sanitizeDisplayName,
+  type AdminAiCallFeatureStat,
+  type AdminAiCallLogItem,
+  type AdminAiCallLogsSummary,
+  type AdminAiCallUserRank,
+  type AdminAiJobCategory,
+  type AdminAiJobDetail,
+  type AdminAiJobExtractedDraftPreview,
   type AdminAiJobItem,
+  type AdminAiJobsSummary,
+  type AdminAiOpsResponse,
+  type AdminAiOpsSnapshot,
   type AdminAuditLogItem,
   type AdminBankItem,
+  type AdminExamGenerationLogItem,
+  type AdminExamGenerationLogsResponse,
   type AdminExamItem,
   type AdminOverview,
+  type AdminSecurityEventItem,
+  type AdminSecurityEventsResponse,
   type AdminUsageDailyPoint,
   type AdminUsageResponse,
   type AdminUsageUserRank,
   type AdminUserItem,
+  type AiCallFeature,
+  type AiJobTelemetry,
+  type BankAuditResultItem,
+  type ExamGenerationLogQuestionItem,
+  type ImportValidationSummary,
+  type ParsedQuestionDraft,
   type QuestionOption,
   type QuestionType,
+  type SecurityEventType,
   type UserRole,
 } from '../../shared/types.js';
+import { getAiJobManager } from '../services/aiJobs.js';
+import { getBankAuditJobManager } from '../services/bankAuditJobs.js';
+import {
+  AiTelemetryCollector,
+  callDeepSeekChat,
+  getSystemAIConfig,
+  normalizeAiJobTelemetry,
+  runWithAiCallContext,
+  runWithAiTelemetry,
+} from '../services/deepseek.js';
+import { normalizeAnswer } from '../services/grader.js';
+import { DEFAULT_LOG_RETENTION_DAYS, pruneExpiredLogs } from '../services/logRetention.js';
+import { getClamAvConfig, pingClamAv } from '../services/uploadSecurity.js';
+import { getOjEngineStatus } from '../services/ojJudge.js';
+
+export type AdminAiOpsChatRunner = (
+  config: { baseUrl: string; apiKey: string; model: string; source?: 'personal' | 'system' | 'env' },
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  options?: { temperature?: number; maxTokens?: number }
+) => Promise<{ content: string; latencyMs: number; finishReason?: string }>;
+
+let adminAiOpsChatRunnerForTesting: AdminAiOpsChatRunner | null = null;
+
+export function setAdminAiOpsChatRunnerForTesting(fn: AdminAiOpsChatRunner | null): void {
+  adminAiOpsChatRunnerForTesting = fn;
+}
+
+function parseAdminJsonValue<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return raw as T;
+}
+
+function toIsoOrNull(val: unknown): string | null {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(String(val));
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function computeJobDurationMs(
+  startedAt: string | null,
+  finishedAt: string | null,
+  createdAt: string,
+  status: string
+): number | null {
+  const startIso = startedAt || createdAt;
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) return null;
+  if (finishedAt) {
+    const endMs = Date.parse(finishedAt);
+    return Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : null;
+  }
+  if (status === 'running' || status === 'queued') {
+    return Math.max(0, Date.now() - startMs);
+  }
+  return null;
+}
+
+function resolveJobTelemetry(
+  storedRaw: unknown,
+  liveTelemetry: AiJobTelemetry | null,
+  status: string
+): AiJobTelemetry {
+  const stored = normalizeAiJobTelemetry(storedRaw);
+  if (liveTelemetry && (status === 'running' || status === 'queued' || liveTelemetry.callCount >= stored.callCount)) {
+    return liveTelemetry;
+  }
+  return stored;
+}
+
+function mapExtractRowToAdminItem(
+  r: Record<string, unknown>,
+  liveTel: AiJobTelemetry | null
+): AdminAiJobItem {
+  const uname = String(r.username || '');
+  const status = String(r.status || 'queued');
+  const createdAt = toIsoOrNull(r.created_at) || new Date().toISOString();
+  const startedAt = toIsoOrNull(r.started_at);
+  const finishedAt = toIsoOrNull(r.finished_at);
+  const updatedAt = toIsoOrNull(r.updated_at);
+  const resultSummary = parseAdminJsonValue<Partial<ImportValidationSummary>>(r.result_summary, {});
+  const sourceFilename = String(r.source_filename || '');
+  const newBankTitle = String(r.new_bank_title || '');
+  const importedBankId = r.imported_bank_id ? String(r.imported_bank_id) : null;
+  const targetBankId = r.target_bank_id ? String(r.target_bank_id) : null;
+  const bankTitle = String(
+    r.imported_bank_title || r.target_bank_title || newBankTitle || ''
+  );
+
+  return {
+    id: String(r.id),
+    category: 'extract',
+    userId: String(r.user_id),
+    username: uname,
+    nickname: sanitizeDisplayName(r.nickname, uname),
+    jobType: String(r.job_type || 'extract'),
+    status,
+    title: sourceFilename || newBankTitle || '文本直传清洗任务',
+    bankId: importedBankId || targetBankId,
+    bankTitle,
+    sourceFilename,
+    sourceCharCount: Number(r.source_char_count ?? 0),
+    progressPct: Number(r.progress_pct ?? 0),
+    currentStep: Number(r.current_chunk ?? 0),
+    totalSteps: Number(r.total_chunks ?? 0),
+    progressMessage: String(r.progress_message || ''),
+    modelUsed: String(r.model_used || ''),
+    extractedCount: Number(resultSummary.total ?? 0),
+    importedCount: Number(r.imported_count ?? 0),
+    skippedCount: Number(r.skipped_count ?? 0),
+    totalQuestions: 0,
+    processedCount: 0,
+    correctCount: 0,
+    suspectCount: 0,
+    incorrectCount: 0,
+    appliedCount: 0,
+    errorMessage: String(r.error_message || ''),
+    createdAt,
+    startedAt,
+    finishedAt,
+    updatedAt,
+    durationMs: computeJobDurationMs(startedAt, finishedAt, createdAt, status),
+    telemetry: resolveJobTelemetry(r.telemetry, liveTel, status),
+  };
+}
+
+function mapAuditRowToAdminItem(
+  r: Record<string, unknown>,
+  liveTel: AiJobTelemetry | null
+): AdminAiJobItem {
+  const uname = String(r.username || '');
+  const status = String(r.status || 'queued');
+  const createdAt = toIsoOrNull(r.created_at) || new Date().toISOString();
+  const startedAt = toIsoOrNull(r.started_at);
+  const finishedAt = toIsoOrNull(r.finished_at);
+  const updatedAt = toIsoOrNull(r.updated_at);
+  const bankTitle = String(r.bank_title || '');
+
+  return {
+    id: String(r.id),
+    category: 'audit',
+    userId: String(r.user_id),
+    username: uname,
+    nickname: sanitizeDisplayName(r.nickname, uname),
+    jobType: 'audit',
+    status,
+    title: bankTitle ? `题库 AI 校题 · ${bankTitle}` : '题库 AI 校题任务',
+    bankId: r.bank_id ? String(r.bank_id) : null,
+    bankTitle,
+    sourceFilename: bankTitle,
+    sourceCharCount: 0,
+    progressPct: Number(r.progress_pct ?? 0),
+    currentStep: Number(r.processed_count ?? 0),
+    totalSteps: Number(r.total_questions ?? 0),
+    progressMessage: String(r.progress_message || ''),
+    modelUsed: String(r.model_used || ''),
+    extractedCount: 0,
+    importedCount: 0,
+    skippedCount: 0,
+    totalQuestions: Number(r.total_questions ?? 0),
+    processedCount: Number(r.processed_count ?? 0),
+    correctCount: Number(r.correct_count ?? 0),
+    suspectCount: Number(r.suspect_count ?? 0),
+    incorrectCount: Number(r.incorrect_count ?? 0),
+    appliedCount: Number(r.applied_count ?? 0),
+    errorMessage: String(r.error_message || ''),
+    createdAt,
+    startedAt,
+    finishedAt,
+    updatedAt,
+    durationMs: computeJobDurationMs(startedAt, finishedAt, createdAt, status),
+    telemetry: resolveJobTelemetry(r.telemetry, liveTel, status),
+  };
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -143,10 +355,11 @@ export function createAdminRouter(db: DbClient): Router {
         ),
         db.query<Record<string, unknown>>(
           `SELECT
-             COUNT(*) AS total,
-             COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END), 0) AS running,
-             COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
-           FROM ai_conversion_jobs`
+             (SELECT COUNT(*) FROM ai_conversion_jobs) + (SELECT COUNT(*) FROM bank_audit_jobs) AS total,
+             (SELECT COUNT(*) FROM ai_conversion_jobs WHERE status IN ('queued', 'running')) +
+               (SELECT COUNT(*) FROM bank_audit_jobs WHERE status IN ('queued', 'running')) AS running,
+             (SELECT COUNT(*) FROM ai_conversion_jobs WHERE status = 'failed') +
+               (SELECT COUNT(*) FROM bank_audit_jobs WHERE status = 'failed') AS failed`
         ),
         db.query<Record<string, unknown>>(
           `SELECT
@@ -683,6 +896,10 @@ export function createAdminRouter(db: DbClient): Router {
         rankJoinParts.push(`d.usage_date >= $${rankParams.length}`);
       }
       const rankWhereParts: string[] = ['1 = 1'];
+      if (userIdFilter && isUuid(userIdFilter)) {
+        rankParams.push(userIdFilter);
+        rankWhereParts.push(`u.id = $${rankParams.length}`);
+      }
       if (q) {
         rankParams.push(`%${q}%`);
         rankWhereParts.push(
@@ -1178,43 +1395,369 @@ export function createAdminRouter(db: DbClient): Router {
     }
   });
 
-  router.get('/ai-jobs', async (_req, res) => {
+  router.get('/ai-jobs', async (req, res) => {
     try {
-      const { rows } = await db.query<Record<string, unknown>>(
-        `SELECT
-           j.id, j.user_id, j.job_type, j.status, j.source_filename, j.source_char_count,
-           j.progress_pct, j.model_used, j.imported_count, j.error_message, j.created_at, j.finished_at,
-           u.username, u.nickname
-         FROM ai_conversion_jobs j
-         JOIN users u ON u.id = j.user_id
-         ORDER BY j.created_at DESC
-         LIMIT 100`
+      const categoryFilter = String(req.query.category || 'all').trim();
+      const statusFilter = String(req.query.status || 'all').trim();
+      const limitParam = Number(req.query.limit ?? 100);
+      const limit = Number.isFinite(limitParam) ? Math.min(200, Math.max(1, Math.floor(limitParam))) : 100;
+
+      const aiManager = getAiJobManager(db);
+      const auditManager = getBankAuditJobManager(db);
+
+      const [extractRes, auditRes] = await Promise.all([
+        db.query<Record<string, unknown>>(
+          `SELECT
+             j.id, j.user_id, j.job_type, j.status, j.source_filename, j.source_char_count,
+             j.target_bank_id, j.new_bank_title, j.progress_pct, j.current_chunk, j.total_chunks,
+             j.progress_message, j.model_used, j.result_summary,
+             j.imported_bank_id, j.imported_count, j.skipped_count, j.telemetry, j.error_message,
+             j.created_at, j.started_at, j.finished_at, j.updated_at,
+             u.username, u.nickname,
+             tb.title AS target_bank_title,
+             ib.title AS imported_bank_title
+           FROM ai_conversion_jobs j
+           JOIN users u ON u.id = j.user_id
+           LEFT JOIN question_banks tb ON tb.id = j.target_bank_id
+           LEFT JOIN question_banks ib ON ib.id = j.imported_bank_id
+           ORDER BY j.created_at DESC
+           LIMIT 100`
+        ),
+        db.query<Record<string, unknown>>(
+          `SELECT
+             a.id, a.bank_id, a.user_id, a.status, a.total_questions, a.processed_count,
+             a.correct_count, a.suspect_count, a.incorrect_count, a.applied_count,
+             a.progress_pct, a.progress_message, a.model_used, a.telemetry, a.error_message,
+             a.created_at, a.started_at, a.finished_at, a.updated_at,
+             u.username, u.nickname,
+             qb.title AS bank_title
+           FROM bank_audit_jobs a
+           JOIN users u ON u.id = a.user_id
+           LEFT JOIN question_banks qb ON qb.id = a.bank_id
+           ORDER BY a.created_at DESC
+           LIMIT 100`
+        ),
+      ]);
+
+      const extractItems = extractRes.rows.map((r) =>
+        mapExtractRowToAdminItem(r, aiManager.getLiveTelemetry(String(r.id)))
+      );
+      const auditItems = auditRes.rows.map((r) =>
+        mapAuditRowToAdminItem(r, auditManager.getLiveTelemetry(String(r.id)))
       );
 
-      const jobs: AdminAiJobItem[] = rows.map((r) => {
-        const uname = String(r.username || '');
-        return {
-          id: String(r.id),
-          userId: String(r.user_id),
-          username: uname,
-          nickname: sanitizeDisplayName(r.nickname, uname),
-          jobType: String(r.job_type || 'extract'),
-          status: String(r.status),
-          sourceFilename: String(r.source_filename || ''),
-          sourceCharCount: Number(r.source_char_count ?? 0),
-          progressPct: Number(r.progress_pct ?? 0),
-          modelUsed: String(r.model_used || ''),
-          importedCount: Number(r.imported_count ?? 0),
-          errorMessage: String(r.error_message || ''),
-          createdAt: new Date(String(r.created_at)).toISOString(),
-          finishedAt: r.finished_at ? new Date(String(r.finished_at)).toISOString() : null,
-        };
-      });
+      const allJobs = [...extractItems, ...auditItems].sort(
+        (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+      );
 
-      res.json({ jobs });
+      let totalLatencyMs = 0;
+      let totalCompletionTokens = 0;
+      let totalPromptTokens = 0;
+      let totalTokens = 0;
+      let activeTokensPerSec = 0;
+      let running = 0;
+      let queued = 0;
+      let completed = 0;
+      let failed = 0;
+      let cancelled = 0;
+      let totalImportedCount = 0;
+      let totalAppliedCount = 0;
+
+      for (const job of allJobs) {
+        if (job.status === 'running') {
+          running += 1;
+          activeTokensPerSec += job.telemetry.currentTokensPerSec || 0;
+        } else if (job.status === 'queued') {
+          queued += 1;
+        } else if (job.status === 'completed') {
+          completed += 1;
+        } else if (job.status === 'failed') {
+          failed += 1;
+        } else if (job.status === 'cancelled') {
+          cancelled += 1;
+        }
+        totalPromptTokens += job.telemetry.promptTokens || 0;
+        totalCompletionTokens += job.telemetry.completionTokens || 0;
+        totalTokens += job.telemetry.totalTokens || 0;
+        totalLatencyMs += job.telemetry.totalLatencyMs || 0;
+        totalImportedCount += job.importedCount || 0;
+        totalAppliedCount += job.appliedCount || 0;
+      }
+
+      const summary: AdminAiJobsSummary = {
+        total: allJobs.length,
+        running,
+        queued,
+        completed,
+        failed,
+        cancelled,
+        extractCount: extractItems.length,
+        auditCount: auditItems.length,
+        totalPromptTokens,
+        totalCompletionTokens,
+        totalTokens,
+        activeTokensPerSec: Math.round(activeTokensPerSec * 10) / 10,
+        avgTokensPerSec:
+          totalLatencyMs > 0
+            ? Math.round((totalCompletionTokens / (totalLatencyMs / 1000)) * 10) / 10
+            : 0,
+        totalImportedCount,
+        totalAppliedCount,
+      };
+
+      const filteredJobs = allJobs
+        .filter((j) => {
+          if (categoryFilter === 'extract' || categoryFilter === 'audit') {
+            if (j.category !== categoryFilter) return false;
+          }
+          if (statusFilter && statusFilter !== 'all') {
+            if (statusFilter === 'active') {
+              return j.status === 'running' || j.status === 'queued';
+            }
+            if (j.status !== statusFilter) return false;
+          }
+          return true;
+        })
+        .slice(0, limit);
+
+      res.json({ jobs: filteredJobs, summary });
     } catch (err) {
       console.error('[admin list ai jobs]', err);
       res.status(500).json({ error: '获取全站 AI 任务列表失败' });
+    }
+  });
+
+  router.get('/ai-jobs/:category/:id', async (req, res) => {
+    try {
+      const category = String(req.params.category || '') as AdminAiJobCategory;
+      const jobId = String(req.params.id || '');
+      if ((category !== 'extract' && category !== 'audit') || !isUuid(jobId)) {
+        res.status(404).json({ error: 'AI 任务不存在' });
+        return;
+      }
+
+      if (category === 'extract') {
+        const { rows } = await db.query<Record<string, unknown>>(
+          `SELECT
+             j.id, j.user_id, j.job_type, j.status, j.source_filename, j.source_char_count,
+             j.options, j.target_bank_id, j.new_bank_title, j.auto_import,
+             j.progress_pct, j.current_chunk, j.total_chunks, j.progress_message,
+             j.model_used, j.detected_answer_key, j.result_drafts, j.result_summary,
+             j.imported_bank_id, j.imported_count, j.skipped_count, j.telemetry, j.error_message,
+             j.created_at, j.started_at, j.finished_at, j.updated_at,
+             u.username, u.nickname,
+             tb.title AS target_bank_title,
+             ib.title AS imported_bank_title
+           FROM ai_conversion_jobs j
+           JOIN users u ON u.id = j.user_id
+           LEFT JOIN question_banks tb ON tb.id = j.target_bank_id
+           LEFT JOIN question_banks ib ON ib.id = j.imported_bank_id
+           WHERE j.id = $1`,
+          [jobId]
+        );
+        if (rows.length === 0) {
+          res.status(404).json({ error: 'AI 任务不存在' });
+          return;
+        }
+        const r = rows[0];
+        const baseItem = mapExtractRowToAdminItem(
+          r,
+          getAiJobManager(db).getLiveTelemetry(jobId)
+        );
+        const drafts = parseAdminJsonValue<ParsedQuestionDraft[]>(r.result_drafts, []);
+        const summary = parseAdminJsonValue<ImportValidationSummary>(r.result_summary, {
+          total: drafts.length,
+          validCount: 0,
+          errorCount: 0,
+          warningCount: 0,
+          duplicateCount: 0,
+        });
+        const typeCounts = new Map<QuestionType, number>();
+        for (const d of drafts) {
+          typeCounts.set(d.type, (typeCounts.get(d.type) ?? 0) + 1);
+        }
+        const typeBreakdown = Array.from(typeCounts.entries()).map(([type, count]) => ({
+          type,
+          label: QUESTION_TYPE_LABELS[type] || type,
+          count,
+        }));
+        const draftPreviews: AdminAiJobExtractedDraftPreview[] = drafts
+          .slice(0, 200)
+          .map((d, idx) => ({
+            index: idx + 1,
+            type: d.type,
+            stem: String(d.stem || ''),
+            answer: String(d.answer || ''),
+            explanation: String(d.explanation || ''),
+            chapterTitle: String(d.chapterTitle || ''),
+            optionCount: Array.isArray(d.options) ? d.options.length : 0,
+            valid: !Array.isArray(d.errors) || d.errors.length === 0,
+            duplicate: Boolean(d.isDuplicate),
+            warnings: Array.isArray(d.warnings) ? d.warnings : [],
+            errors: Array.isArray(d.errors) ? d.errors : [],
+          }));
+
+        const detail: AdminAiJobDetail = {
+          ...baseItem,
+          extractedCount: Math.max(baseItem.extractedCount, drafts.length),
+          autoImport: Boolean(r.auto_import),
+          newBankTitle: String(r.new_bank_title || ''),
+          importedBankId: r.imported_bank_id ? String(r.imported_bank_id) : null,
+          importedBankTitle: String(r.imported_bank_title || ''),
+          detectedAnswerKey: Boolean(r.detected_answer_key),
+          options: parseAdminJsonValue<Record<string, unknown>>(r.options, {}),
+          resultSummary: summary,
+          typeBreakdown,
+          draftPreviews,
+          draftTotalCount: drafts.length,
+          autoApplyHighConfidence: false,
+          auditItems: [],
+        };
+        res.json({ job: detail });
+        return;
+      }
+
+      const { rows } = await db.query<Record<string, unknown>>(
+        `SELECT
+           a.id, a.bank_id, a.user_id, a.status, a.total_questions, a.processed_count,
+           a.correct_count, a.suspect_count, a.incorrect_count, a.applied_count,
+           a.auto_apply_high_confidence, a.progress_pct, a.progress_message, a.model_used,
+           a.items, a.telemetry, a.error_message,
+           a.created_at, a.started_at, a.finished_at, a.updated_at,
+           u.username, u.nickname,
+           qb.title AS bank_title
+         FROM bank_audit_jobs a
+         JOIN users u ON u.id = a.user_id
+         LEFT JOIN question_banks qb ON qb.id = a.bank_id
+         WHERE a.id = $1`,
+        [jobId]
+      );
+      if (rows.length === 0) {
+        res.status(404).json({ error: 'AI 校题任务不存在' });
+        return;
+      }
+      const r = rows[0];
+      const baseItem = mapAuditRowToAdminItem(
+        r,
+        getBankAuditJobManager(db).getLiveTelemetry(jobId)
+      );
+      const auditItems = parseAdminJsonValue<BankAuditResultItem[]>(r.items, []);
+      const detail: AdminAiJobDetail = {
+        ...baseItem,
+        autoImport: false,
+        newBankTitle: '',
+        importedBankId: null,
+        importedBankTitle: '',
+        detectedAnswerKey: false,
+        options: {},
+        resultSummary: null,
+        typeBreakdown: [],
+        draftPreviews: [],
+        draftTotalCount: 0,
+        autoApplyHighConfidence: Boolean(r.auto_apply_high_confidence),
+        auditItems,
+      };
+      res.json({ job: detail });
+    } catch (err) {
+      console.error('[admin get ai job detail]', err);
+      res.status(500).json({ error: '获取 AI 任务详情失败' });
+    }
+  });
+
+  router.post('/ai-jobs/:category/:id/cancel', async (req, res) => {
+    try {
+      const category = String(req.params.category || '') as AdminAiJobCategory;
+      const jobId = String(req.params.id || '');
+      if ((category !== 'extract' && category !== 'audit') || !isUuid(jobId)) {
+        res.status(404).json({ error: 'AI 任务不存在' });
+        return;
+      }
+
+      const result =
+        category === 'extract'
+          ? await getAiJobManager(db).adminCancelJob(jobId)
+          : await getBankAuditJobManager(db).adminCancelJob(jobId);
+
+      if (!result) {
+        res.status(404).json({ error: 'AI 任务不存在' });
+        return;
+      }
+
+      await writeAuditLog(
+        db,
+        req.user!,
+        'cancel_ai_job',
+        category === 'extract' ? 'ai_job' : 'bank_audit_job',
+        jobId,
+        `${category}:${jobId}`
+      );
+      res.json({ ok: true, status: result.status });
+    } catch (err) {
+      console.error('[admin cancel ai job]', err);
+      res.status(500).json({ error: '终止 AI 任务失败' });
+    }
+  });
+
+  router.delete('/ai-jobs/:category/:id', async (req, res) => {
+    try {
+      const category = String(req.params.category || '') as AdminAiJobCategory;
+      const jobId = String(req.params.id || '');
+      if ((category !== 'extract' && category !== 'audit') || !isUuid(jobId)) {
+        res.status(404).json({ error: 'AI 任务不存在' });
+        return;
+      }
+
+      if (category === 'extract') {
+        const { rows } = await db.query<{ id: string; status: string; source_filename: string }>(
+          'SELECT id, status, source_filename FROM ai_conversion_jobs WHERE id = $1',
+          [jobId]
+        );
+        if (rows.length === 0) {
+          res.status(404).json({ error: 'AI 任务不存在' });
+          return;
+        }
+        if (rows[0].status === 'running' || rows[0].status === 'queued') {
+          res.status(400).json({ error: '运行或排队中的 AI 任务请先终止后再清理' });
+          return;
+        }
+        await db.query('DELETE FROM ai_conversion_jobs WHERE id = $1', [rows[0].id]);
+        await writeAuditLog(
+          db,
+          req.user!,
+          'delete_ai_job',
+          'ai_job',
+          rows[0].id,
+          rows[0].source_filename || rows[0].id
+        );
+        res.json({ ok: true });
+        return;
+      }
+
+      const { rows } = await db.query<{ id: string; status: string }>(
+        'SELECT id, status FROM bank_audit_jobs WHERE id = $1',
+        [jobId]
+      );
+      if (rows.length === 0) {
+        res.status(404).json({ error: 'AI 校题任务不存在' });
+        return;
+      }
+      if (rows[0].status === 'running' || rows[0].status === 'queued') {
+        res.status(400).json({ error: '运行或排队中的 AI 校题任务请先终止后再清理' });
+        return;
+      }
+      await db.query('DELETE FROM bank_audit_jobs WHERE id = $1', [rows[0].id]);
+      await writeAuditLog(
+        db,
+        req.user!,
+        'delete_ai_job',
+        'bank_audit_job',
+        rows[0].id,
+        rows[0].id
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[admin delete ai job by category]', err);
+      res.status(500).json({ error: '删除 AI 任务记录失败' });
     }
   });
 
@@ -1234,7 +1777,7 @@ export function createAdminRouter(db: DbClient): Router {
         return;
       }
       if (rows[0].status === 'running' || rows[0].status === 'queued') {
-        res.status(400).json({ error: '运行或排队中的 AI 任务请先等待完成或由发起人取消后再清理' });
+        res.status(400).json({ error: '运行或排队中的 AI 任务请先终止后再清理' });
         return;
       }
       await db.query('DELETE FROM ai_conversion_jobs WHERE id = $1', [rows[0].id]);
@@ -1250,6 +1793,245 @@ export function createAdminRouter(db: DbClient): Router {
     } catch (err) {
       console.error('[admin delete ai job]', err);
       res.status(500).json({ error: '删除 AI 任务记录失败' });
+    }
+  });
+
+  router.get('/ai-call-logs', async (req, res) => {
+    try {
+      const featureFilter = String(req.query.feature || 'all').trim();
+      const statusFilter = String(req.query.status || 'all').trim();
+      const userIdFilter = String(req.query.userId || '').trim();
+      const q = String(req.query.q || '').trim();
+      const daysParam = String(req.query.days || '30').trim();
+      const limitParam = Number(req.query.limit ?? 80);
+      const limit = Number.isFinite(limitParam) ? Math.min(200, Math.max(1, Math.floor(limitParam))) : 80;
+
+      let windowStartIso: string | null = null;
+      if (daysParam === '1') {
+        windowStartIso = getChinaDayUtcStartIso(getChinaDateOffset(0));
+      } else if (daysParam === '7') {
+        windowStartIso = getChinaDayUtcStartIso(getChinaDateOffset(6));
+      } else if (daysParam !== 'all') {
+        windowStartIso = getChinaDayUtcStartIso(getChinaDateOffset(29));
+      }
+      const todayStartIso = getChinaDayUtcStartIso(getChinaDateString());
+
+      const baseWhere = windowStartIso ? 'WHERE l.created_at >= $1::timestamptz' : '';
+      const baseParams = windowStartIso ? [windowStartIso] : [];
+
+      const aggParams = windowStartIso ? [todayStartIso, windowStartIso] : [todayStartIso];
+      const aggWhere = windowStartIso ? 'WHERE created_at >= $2::timestamptz' : '';
+
+      const logClauses: string[] = [];
+      const logParams: unknown[] = [];
+      const pushParam = (val: unknown) => {
+        logParams.push(val);
+        return `$${logParams.length}`;
+      };
+
+      if (windowStartIso) {
+        logClauses.push(`l.created_at >= ${pushParam(windowStartIso)}::timestamptz`);
+      }
+      if (featureFilter && featureFilter !== 'all') {
+        logClauses.push(`l.feature = ${pushParam(featureFilter)}`);
+      }
+      if (statusFilter === 'ok' || statusFilter === 'error') {
+        logClauses.push(`l.status = ${pushParam(statusFilter)}`);
+      }
+      if (userIdFilter && isUuid(userIdFilter)) {
+        logClauses.push(`l.user_id = ${pushParam(userIdFilter)}`);
+      }
+      if (q) {
+        const pat = `%${q}%`;
+        const p = pushParam(pat);
+        logClauses.push(
+          `(COALESCE(u.username, '') ILIKE ${p} OR COALESCE(u.nickname, '') ILIKE ${p} OR l.model ILIKE ${p} OR l.target_label ILIKE ${p} OR l.error_message ILIKE ${p})`
+        );
+      }
+
+      const logWhereSql = logClauses.length > 0 ? `WHERE ${logClauses.join(' AND ')}` : '';
+      const limitPlaceholder = pushParam(limit);
+
+      const [featureAggRes, userRankRes, logsRes] = await Promise.all([
+        db.query<Record<string, unknown>>(
+          `SELECT
+             feature,
+             status,
+             COUNT(*) AS cnt,
+             COALESCE(SUM(prompt_tokens), 0) AS pt,
+             COALESCE(SUM(completion_tokens), 0) AS ct,
+             COALESCE(SUM(total_tokens), 0) AS tt,
+             COALESCE(SUM(latency_ms), 0) AS lat,
+             COALESCE(SUM(CASE WHEN created_at >= $1::timestamptz THEN 1 ELSE 0 END), 0) AS today_cnt,
+             COALESCE(SUM(CASE WHEN created_at >= $1::timestamptz THEN total_tokens ELSE 0 END), 0) AS today_tt
+           FROM ai_api_call_logs
+           ${aggWhere}
+           GROUP BY feature, status`,
+          aggParams
+        ),
+        db.query<Record<string, unknown>>(
+          `SELECT
+             l.user_id,
+             COALESCE(u.username, 'system') AS username,
+             MAX(u.nickname) AS nickname,
+             COUNT(*) AS cnt,
+             COALESCE(SUM(CASE WHEN l.feature = 'explain' THEN 1 ELSE 0 END), 0) AS explain_cnt,
+             COALESCE(SUM(l.prompt_tokens), 0) AS pt,
+             COALESCE(SUM(l.completion_tokens), 0) AS ct,
+             COALESCE(SUM(l.total_tokens), 0) AS tt,
+             MAX(l.created_at) AS last_call_at
+           FROM ai_api_call_logs l
+           LEFT JOIN users u ON u.id = l.user_id
+           ${baseWhere ? `${baseWhere} AND l.user_id IS NOT NULL` : 'WHERE l.user_id IS NOT NULL'}
+           GROUP BY l.user_id, u.username
+           ORDER BY tt DESC, cnt DESC
+           LIMIT 20`,
+          baseParams
+        ),
+        db.query<Record<string, unknown>>(
+          `SELECT
+             l.id, l.user_id, l.feature, l.target_type, l.target_id, l.target_label,
+             l.model, l.config_source, l.endpoint_host,
+             l.prompt_tokens, l.completion_tokens, l.total_tokens, l.estimated,
+             l.latency_ms, l.tokens_per_sec, l.status, l.finish_reason, l.error_message,
+             l.created_at,
+             u.username, u.nickname
+           FROM ai_api_call_logs l
+           LEFT JOIN users u ON u.id = l.user_id
+           ${logWhereSql}
+           ORDER BY l.created_at DESC
+           LIMIT ${limitPlaceholder}`,
+          logParams
+        ),
+      ]);
+
+      let totalCalls = 0;
+      let okCalls = 0;
+      let errorCalls = 0;
+      let todayCalls = 0;
+      let todayTokens = 0;
+      let totalPromptTokens = 0;
+      let totalCompletionTokens = 0;
+      let totalTokens = 0;
+      let totalLatencyMs = 0;
+
+      const featureMap = new Map<AiCallFeature, AdminAiCallFeatureStat>();
+      for (const r of featureAggRes.rows) {
+        const rawFeat = String(r.feature || 'other') as AiCallFeature;
+        const feature: AiCallFeature =
+          rawFeat in AI_CALL_FEATURE_LABELS ? rawFeat : 'other';
+        const cnt = Number(r.cnt ?? 0);
+        const pt = Number(r.pt ?? 0);
+        const ct = Number(r.ct ?? 0);
+        const tt = Number(r.tt ?? 0);
+        const lat = Number(r.lat ?? 0);
+        const tCnt = Number(r.today_cnt ?? 0);
+        const tTt = Number(r.today_tt ?? 0);
+
+        totalCalls += cnt;
+        if (String(r.status) === 'error') {
+          errorCalls += cnt;
+        } else {
+          okCalls += cnt;
+        }
+        todayCalls += tCnt;
+        todayTokens += tTt;
+        totalPromptTokens += pt;
+        totalCompletionTokens += ct;
+        totalTokens += tt;
+        totalLatencyMs += lat;
+
+        const existing = featureMap.get(feature) || {
+          feature,
+          label: AI_CALL_FEATURE_LABELS[feature],
+          callCount: 0,
+          totalTokens: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+        };
+        existing.callCount += cnt;
+        existing.totalTokens += tt;
+        existing.promptTokens += pt;
+        existing.completionTokens += ct;
+        featureMap.set(feature, existing);
+      }
+
+      const byFeature = Array.from(featureMap.values()).sort(
+        (a, b) => b.totalTokens - a.totalTokens || b.callCount - a.callCount
+      );
+
+      const byUser: AdminAiCallUserRank[] = userRankRes.rows.map((r) => {
+        const uname = String(r.username || '');
+        return {
+          userId: String(r.user_id),
+          username: uname,
+          nickname: sanitizeDisplayName(r.nickname, uname),
+          callCount: Number(r.cnt ?? 0),
+          explainCount: Number(r.explain_cnt ?? 0),
+          promptTokens: Number(r.pt ?? 0),
+          completionTokens: Number(r.ct ?? 0),
+          totalTokens: Number(r.tt ?? 0),
+          lastCallAt: toIsoOrNull(r.last_call_at) || new Date().toISOString(),
+        };
+      });
+
+      const logs: AdminAiCallLogItem[] = logsRes.rows.map((r) => {
+        const rawFeat = String(r.feature || 'other') as AiCallFeature;
+        const feature: AiCallFeature =
+          rawFeat in AI_CALL_FEATURE_LABELS ? rawFeat : 'other';
+        const uname = String(r.username || '');
+        const rawSrc = String(r.config_source || 'unknown');
+        return {
+          id: String(r.id),
+          userId: r.user_id ? String(r.user_id) : null,
+          username: uname,
+          nickname: uname ? sanitizeDisplayName(r.nickname, uname) : '系统任务',
+          feature,
+          featureLabel: AI_CALL_FEATURE_LABELS[feature],
+          targetType: String(r.target_type || ''),
+          targetId: String(r.target_id || ''),
+          targetLabel: String(r.target_label || ''),
+          model: String(r.model || ''),
+          configSource:
+            rawSrc === 'personal' || rawSrc === 'system' || rawSrc === 'env'
+              ? rawSrc
+              : 'unknown',
+          endpointHost: String(r.endpoint_host || ''),
+          promptTokens: Number(r.prompt_tokens ?? 0),
+          completionTokens: Number(r.completion_tokens ?? 0),
+          totalTokens: Number(r.total_tokens ?? 0),
+          estimated: Boolean(r.estimated),
+          latencyMs: Number(r.latency_ms ?? 0),
+          tokensPerSec: Number(r.tokens_per_sec ?? 0),
+          status: String(r.status) === 'error' ? 'error' : 'ok',
+          finishReason: String(r.finish_reason || ''),
+          errorMessage: String(r.error_message || ''),
+          createdAt: toIsoOrNull(r.created_at) || new Date().toISOString(),
+        };
+      });
+
+      const summary: AdminAiCallLogsSummary = {
+        totalCalls,
+        okCalls,
+        errorCalls,
+        todayCalls,
+        todayTokens,
+        totalPromptTokens,
+        totalCompletionTokens,
+        totalTokens,
+        avgTokensPerSec:
+          totalLatencyMs > 0
+            ? Math.round((totalCompletionTokens / (totalLatencyMs / 1000)) * 10) / 10
+            : 0,
+        avgLatencyMs: totalCalls > 0 ? Math.round(totalLatencyMs / totalCalls) : 0,
+        byFeature,
+        byUser,
+      };
+
+      res.json({ logs, summary });
+    } catch (err) {
+      console.error('[admin ai call logs]', err);
+      res.status(500).json({ error: '获取全站 AI API 调用日志失败' });
     }
   });
 
@@ -1376,6 +2158,626 @@ export function createAdminRouter(db: DbClient): Router {
     } catch (err) {
       console.error('[admin audit logs]', err);
       res.status(500).json({ error: '读取审计日志失败' });
+    }
+  });
+
+  /**
+   * GET /api/admin/security-events
+   * 管理员查看上传杀毒/宏拦截、Zip炸弹、扫描器探测与登录保护日志及 ClamAV 引擎状态
+   */
+  router.get('/security-events', async (req, res) => {
+    try {
+      const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 80) || 80));
+      const eventTypeFilter = String(req.query.type ?? '').trim();
+      const hasValidTypeFilter =
+        eventTypeFilter !== '' &&
+        eventTypeFilter !== 'all' &&
+        Object.prototype.hasOwnProperty.call(SECURITY_EVENT_LABELS, eventTypeFilter);
+
+      const thirtyDaysAgoIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      const chinaTodayStartIso = new Date(`${getChinaDateString()}T00:00:00+08:00`).toISOString();
+
+      const clamCfg = getClamAvConfig();
+      const [clamOnline, ojStatus, summaryRes, byTypeRes, listRes] = await Promise.all([
+        pingClamAv(1500),
+        getOjEngineStatus(),
+        db.query<Record<string, unknown>>(
+          `SELECT
+             COUNT(*)::int AS total_count,
+             COUNT(*) FILTER (WHERE created_at >= $2)::int AS today_count,
+             COUNT(*) FILTER (WHERE severity = 'high')::int AS high_count
+           FROM security_events
+           WHERE created_at >= $1`,
+          [thirtyDaysAgoIso, chinaTodayStartIso]
+        ),
+        db.query<Record<string, unknown>>(
+          `SELECT event_type, COUNT(*)::int AS count
+           FROM security_events
+           WHERE created_at >= $1
+           GROUP BY event_type
+           ORDER BY count DESC`,
+          [thirtyDaysAgoIso]
+        ),
+        hasValidTypeFilter
+          ? db.query<Record<string, unknown>>(
+              `SELECT se.*, u.username AS joined_username, u.nickname AS joined_nickname
+               FROM security_events se
+               LEFT JOIN users u ON u.id = se.user_id
+               WHERE se.event_type = $1
+               ORDER BY se.created_at DESC
+               LIMIT $2`,
+              [eventTypeFilter, limit]
+            )
+          : db.query<Record<string, unknown>>(
+              `SELECT se.*, u.username AS joined_username, u.nickname AS joined_nickname
+               FROM security_events se
+               LEFT JOIN users u ON u.id = se.user_id
+               ORDER BY se.created_at DESC
+               LIMIT $1`,
+              [limit]
+            ),
+      ]);
+
+      const summaryRow = summaryRes.rows[0] ?? {};
+      const byType = byTypeRes.rows.map((row) => {
+        const eventType = String(row.event_type) as SecurityEventType;
+        return {
+          eventType,
+          label: SECURITY_EVENT_LABELS[eventType] || eventType,
+          count: Number(row.count || 0),
+        };
+      });
+
+      const events: AdminSecurityEventItem[] = listRes.rows.map((row) => {
+        const eventType = String(row.event_type) as SecurityEventType;
+        const severityRaw = String(row.severity || 'warn');
+        const severity: 'info' | 'warn' | 'high' =
+          severityRaw === 'high' || severityRaw === 'info' ? severityRaw : 'warn';
+        const username =
+          sanitizeDisplayName(row.joined_nickname) ||
+          sanitizeDisplayName(row.joined_username) ||
+          (row.user_id ? '已注销用户' : '匿名/未登录');
+
+        return {
+          id: String(row.id),
+          eventType,
+          eventLabel: SECURITY_EVENT_LABELS[eventType] || eventType,
+          severity,
+          userId: row.user_id ? String(row.user_id) : null,
+          username,
+          clientIp: String(row.client_ip || ''),
+          path: String(row.path || ''),
+          method: String(row.method || 'GET'),
+          detail: String(row.detail || ''),
+          createdAt: new Date(String(row.created_at)).toISOString(),
+        };
+      });
+
+      const payload: AdminSecurityEventsResponse = {
+        clamav: {
+          enabled: clamCfg.enabled,
+          online: clamOnline,
+          host: clamCfg.host,
+          port: clamCfg.port,
+        },
+        oj: {
+          mode: ojStatus.mode,
+          enabled: ojStatus.remoteConfigured,
+          online:
+            ojStatus.mode === 'remote'
+              ? ojStatus.remoteOnline
+              : Object.values(ojStatus.runtimes).some((r) => Boolean(r?.available)),
+          url: ojStatus.remoteUrl || 'local',
+          languages: Object.entries(ojStatus.runtimes)
+            .filter(([, r]) => Boolean(r?.available))
+            .map(([lang]) => lang),
+        },
+        summary: {
+          totalCount: Number(summaryRow.total_count || 0),
+          todayCount: Number(summaryRow.today_count || 0),
+          highSeverityCount: Number(summaryRow.high_count || 0),
+          byType,
+        },
+        events,
+      };
+      res.json(payload);
+    } catch (err) {
+      console.error('[admin security events]', err);
+      res.status(500).json({ error: '读取安全防护日志失败' });
+    }
+  });
+
+  async function buildAdminAiOpsContext() {
+    const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const sevenDaysDate = getChinaDateOffset(6);
+    const clamCfg = getClamAvConfig();
+
+    const [
+      sysAiCfg,
+      clamOnline,
+      ojStatus,
+      usersSummaryRes,
+      userListRes,
+      contentRes,
+      aiCalls7dRes,
+      aiFeatures7dRes,
+      recentFailedJobsRes,
+      secSummaryRes,
+      secEventsRes,
+      activeUsers7dRes,
+    ] = await Promise.all([
+      getSystemAIConfig(db),
+      pingClamAv(1000),
+      getOjEngineStatus(),
+      db.query<Record<string, unknown>>(
+        `SELECT
+           COUNT(*)::int AS total_users,
+           COUNT(*) FILTER (WHERE COALESCE(is_disabled, FALSE) = TRUE)::int AS disabled_users,
+           COUNT(*) FILTER (WHERE created_at >= $1)::int AS recent_7d_new
+         FROM users`,
+        [sevenDaysAgoIso]
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT username, nickname, role, COALESCE(is_disabled, FALSE) AS is_disabled,
+                created_at, last_active_at, COALESCE(total_active_seconds, 0) AS total_active_seconds
+         FROM users
+         ORDER BY created_at DESC
+         LIMIT 50`
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT
+           (SELECT COUNT(*)::int FROM question_banks) AS total_banks,
+           (SELECT COUNT(*)::int FROM questions) AS total_questions,
+           (SELECT COUNT(*)::int FROM exams) AS total_exams`
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT
+           COUNT(*)::int AS total_calls,
+           COUNT(*) FILTER (WHERE status = 'error')::int AS failed_calls,
+           COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens
+         FROM ai_api_call_logs
+         WHERE created_at >= $1`,
+        [sevenDaysAgoIso]
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT feature, COUNT(*)::int AS calls, COALESCE(SUM(total_tokens), 0)::bigint AS tokens
+         FROM ai_api_call_logs
+         WHERE created_at >= $1
+         GROUP BY feature
+         ORDER BY tokens DESC
+         LIMIT 10`,
+        [sevenDaysAgoIso]
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT id, job_type, source_filename, error_message, created_at
+         FROM ai_conversion_jobs
+         WHERE status = 'failed' AND created_at >= $1
+         ORDER BY created_at DESC
+         LIMIT 8`,
+        [sevenDaysAgoIso]
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT
+           COUNT(*)::int AS total_events,
+           COUNT(*) FILTER (WHERE severity = 'high')::int AS high_events
+         FROM security_events
+         WHERE created_at >= $1`,
+        [sevenDaysAgoIso]
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT event_type, severity, client_ip, path, method, detail, created_at
+         FROM security_events
+         WHERE created_at >= $1
+         ORDER BY created_at DESC
+         LIMIT 10`,
+        [sevenDaysAgoIso]
+      ),
+      db.query<Record<string, unknown>>(
+        `SELECT COUNT(DISTINCT user_id)::int AS active_users
+         FROM user_usage_daily
+         WHERE usage_date >= $1 AND active_seconds > 0`,
+        [sevenDaysDate]
+      ),
+    ]);
+
+    const uRow = usersSummaryRes.rows[0] ?? {};
+    const cRow = contentRes.rows[0] ?? {};
+    const aRow = aiCalls7dRes.rows[0] ?? {};
+    const sRow = secSummaryRes.rows[0] ?? {};
+    const actRow = activeUsers7dRes.rows[0] ?? {};
+
+    const snapshot: AdminAiOpsSnapshot = {
+      generatedAt: new Date().toISOString(),
+      dbEngine: db.engine,
+      clamavOnline: clamOnline,
+      clamavEnabled: clamCfg.enabled,
+      ojOnline:
+        ojStatus.mode === 'remote'
+          ? ojStatus.remoteOnline
+          : Object.values(ojStatus.runtimes).some((r) => Boolean(r?.available)),
+      ojMode: ojStatus.mode,
+      systemAiConfigured: Boolean(sysAiCfg.apiKey && sysAiCfg.apiKey.trim()),
+      systemAiModel: sysAiCfg.model || 'deepseek-chat',
+      totalUsers: Number(uRow.total_users ?? 0),
+      disabledUsers: Number(uRow.disabled_users ?? 0),
+      recent7dNewUsers: Number(uRow.recent_7d_new ?? 0),
+      activeUsers7d: Number(actRow.active_users ?? 0),
+      totalBanks: Number(cRow.total_banks ?? 0),
+      totalQuestions: Number(cRow.total_questions ?? 0),
+      totalExams: Number(cRow.total_exams ?? 0),
+      aiCalls7d: Number(aRow.total_calls ?? 0),
+      aiFailedCalls7d: Number(aRow.failed_calls ?? 0),
+      aiTokens7d: Number(aRow.total_tokens ?? 0),
+      securityEvents7d: Number(sRow.total_events ?? 0),
+      highSecurityEvents7d: Number(sRow.high_events ?? 0),
+    };
+
+    const contextForAi = {
+      snapshot,
+      usersRecent50: userListRes.rows.map((r) => ({
+        username: String(r.username || ''),
+        nickname: sanitizeDisplayName(r.nickname, String(r.username || '')),
+        role: String(r.role || 'member'),
+        disabled: Boolean(r.is_disabled),
+        createdAt: toIsoOrNull(r.created_at),
+        lastActiveAt: toIsoOrNull(r.last_active_at),
+        totalActiveMinutes: Math.round(Number(r.total_active_seconds ?? 0) / 60),
+      })),
+      aiCallsByFeature7d: aiFeatures7dRes.rows.map((r) => ({
+        feature: AI_CALL_FEATURE_LABELS[String(r.feature) as AiCallFeature] || String(r.feature),
+        calls: Number(r.calls ?? 0),
+        tokens: Number(r.tokens ?? 0),
+      })),
+      recentFailedAiJobs: recentFailedJobsRes.rows.map((r) => ({
+        kind: String(r.job_type || ''),
+        source: String(r.source_filename || ''),
+        error: String(r.error_message || '').slice(0, 160),
+        createdAt: toIsoOrNull(r.created_at),
+      })),
+      recentSecurityEvents: secEventsRes.rows.map((r) => ({
+        type:
+          SECURITY_EVENT_LABELS[String(r.event_type) as SecurityEventType] ||
+          String(r.event_type || ''),
+        severity: String(r.severity || 'warn'),
+        ip: String(r.client_ip || ''),
+        path: `${String(r.method || 'GET')} ${String(r.path || '')}`,
+        detail: String(r.detail || '').slice(0, 160),
+        createdAt: toIsoOrNull(r.created_at),
+      })),
+    };
+
+    return { sysAiCfg, snapshot, contextForAi };
+  }
+
+  /**
+   * GET /api/admin/ai-ops/snapshot
+   * 获取 AI 运维面板实时只读健康快照（不消耗 AI Token）
+   */
+  router.get('/ai-ops/snapshot', async (_req, res) => {
+    try {
+      const { snapshot } = await buildAdminAiOpsContext();
+      res.json({ snapshot });
+    } catch (err) {
+      console.error('[admin ai ops snapshot]', err);
+      res.status(500).json({ error: '读取系统运维快照失败' });
+    }
+  });
+
+  /**
+   * POST /api/admin/ai-ops
+   * 管理员使用系统公共 AI API 进行全站智能巡检或运维问答
+   */
+  router.post('/ai-ops', async (req, res) => {
+    try {
+      const mode: 'inspect' | 'chat' = req.body?.mode === 'inspect' ? 'inspect' : 'chat';
+      const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+
+      if (mode === 'chat' && !rawPrompt) {
+        res.status(400).json({ error: '请输入需要咨询或分析的运维问题' });
+        return;
+      }
+
+      const { sysAiCfg, snapshot, contextForAi } = await buildAdminAiOpsContext();
+      if (!sysAiCfg.apiKey || !sysAiCfg.apiKey.trim()) {
+        res.status(400).json({ error: '系统公共 AI API 尚未配置，请先在「系统设置」中配置全局 AI API Key' });
+        return;
+      }
+
+      const effectivePrompt =
+        mode === 'inspect'
+          ? '请对当前棱题 (PrismQ) 站点运行状态进行全面运维巡检：1) 核心组件健康度（数据库/ClamAV/系统AI配置）；2) 用户增长与活跃留存；3) 近7天 AI 调用成功率、Token 消耗与失败原因排查；4) 安全拦截趋势与风险点；5) 给出3条可直接执行的优先级建议。'
+          : rawPrompt;
+
+      const messages: Array<{ role: 'system' | 'user'; content: string }> = [
+        {
+          role: 'system',
+          content:
+            '你是「棱题 PrismQ」的资深 SRE/系统运维专家。请严格基于下方注入的实时系统遥测 JSON（绝对禁止编造不存在的数值、用户名、IP 或报错），使用简洁、结构化的简体中文回答管理员提问并给出可落地的运维建议。',
+        },
+        {
+          role: 'user',
+          content: `【当前站点实时只读快照 JSON（东八区/UTC 时间以 ISO 为准）】\n${JSON.stringify(
+            contextForAi,
+            null,
+            2
+          )}\n\n【管理员指令】\n${effectivePrompt}`,
+        },
+      ];
+
+      const collector = new AiTelemetryCollector();
+      const runner = adminAiOpsChatRunnerForTesting || callDeepSeekChat;
+      const aiResult = await runWithAiCallContext(
+        {
+          db,
+          userId: req.user?.userId || null,
+          feature: 'admin_ops',
+          targetType: 'system',
+          targetLabel: mode === 'inspect' ? '全站智能巡检' : effectivePrompt.slice(0, 60),
+          configSource: 'system',
+        },
+        () =>
+          runWithAiTelemetry(collector, () =>
+            runner(
+              {
+                baseUrl: sysAiCfg.baseUrl,
+                apiKey: sysAiCfg.apiKey,
+                model: sysAiCfg.model,
+                source: 'system',
+              },
+              messages,
+              { temperature: 0.3, maxTokens: 1800 }
+            )
+          )
+      );
+
+      const telemetry = collector.snapshot();
+      const payload: AdminAiOpsResponse = {
+        mode,
+        prompt: effectivePrompt,
+        answer: aiResult.content,
+        model: telemetry.modelActual || sysAiCfg.model || 'deepseek-chat',
+        generatedAt: new Date().toISOString(),
+        usage: {
+          promptTokens: telemetry.promptTokens,
+          completionTokens: telemetry.completionTokens,
+          totalTokens: telemetry.totalTokens,
+          latencyMs: aiResult.latencyMs,
+        },
+        snapshot,
+      };
+      res.json(payload);
+    } catch (err) {
+      console.error('[admin ai ops]', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'AI 运维分析调用失败',
+      });
+    }
+  });
+
+  /**
+   * GET /api/admin/exam-generation-logs
+   * 查询近期（默认保留 3 天）试卷生成日志，并与当前题库实时答案逐题比对以排查“考试答案与刷题不一致”
+   */
+  router.get('/exam-generation-logs', async (req, res) => {
+    try {
+      const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 30) || 30));
+      const { rows } = await db.query<Record<string, unknown>>(
+        `SELECT l.*, u.username AS creator_username, u.nickname AS creator_nickname
+         FROM exam_generation_logs l
+         LEFT JOIN users u ON u.id = l.creator_id
+         ORDER BY l.created_at DESC
+         LIMIT $1`,
+        [limit]
+      );
+
+      const questionIdSet = new Set<string>();
+      const parsedPerRow: Array<{
+        row: Record<string, unknown>;
+        rawQuestions: Array<Record<string, unknown>>;
+      }> = [];
+
+      for (const row of rows) {
+        const rawQuestions = parseAdminJsonValue<Array<Record<string, unknown>>>(
+          row.questions_log,
+          []
+        );
+        for (const q of rawQuestions) {
+          const qid = String(q.questionId || '').trim();
+          if (isUuid(qid)) questionIdSet.add(qid);
+        }
+        parsedPerRow.push({ row, rawQuestions });
+      }
+
+      const liveAnswerMap = new Map<string, string>();
+      if (questionIdSet.size > 0) {
+        const ids = Array.from(questionIdSet);
+        const { rows: liveRows } = await db.query<{ id: string; answer: string }>(
+          `SELECT id, answer FROM questions WHERE id = ANY($1::uuid[])`,
+          [ids]
+        );
+        for (const lr of liveRows) {
+          liveAnswerMap.set(String(lr.id), String(lr.answer ?? ''));
+        }
+      }
+
+      const logs: AdminExamGenerationLogItem[] = parsedPerRow.map(({ row, rawQuestions }) => {
+        let mismatchCount = 0;
+        let deletedQuestionCount = 0;
+
+        const questions: ExamGenerationLogQuestionItem[] = rawQuestions.map((rawQ, idx) => {
+          const qid = String(rawQ.questionId || '').trim();
+          const qType = (String(rawQ.type || 'single') as QuestionType) || 'single';
+          const snapshotAns = String(rawQ.answer ?? '');
+          const hasLive = qid ? liveAnswerMap.has(qid) : false;
+          const liveAnswer = hasLive ? liveAnswerMap.get(qid)! : null;
+
+          if (!hasLive) {
+            deletedQuestionCount += 1;
+          }
+          const answerMismatch =
+            hasLive &&
+            normalizeAnswer(qType, snapshotAns) !== normalizeAnswer(qType, liveAnswer || '');
+          if (answerMismatch) {
+            mismatchCount += 1;
+          }
+
+          return {
+            index: Number(rawQ.index ?? idx + 1) || idx + 1,
+            questionId: qid,
+            bankId: rawQ.bankId ? String(rawQ.bankId) : undefined,
+            type: qType,
+            stem: String(rawQ.stem ?? ''),
+            options: Array.isArray(rawQ.options) ? (rawQ.options as QuestionOption[]) : [],
+            answer: snapshotAns,
+            liveAnswer,
+            answerMismatch,
+            explanation: rawQ.explanation ? String(rawQ.explanation) : '',
+            score: rawQ.score !== undefined ? Number(rawQ.score) : undefined,
+          };
+        });
+
+        const creatorName =
+          sanitizeDisplayName(row.creator_nickname) ||
+          sanitizeDisplayName(row.creator_username) ||
+          '未知用户';
+
+        return {
+          id: String(row.id),
+          examId: row.exam_id ? String(row.exam_id) : null,
+          creatorId: row.creator_id ? String(row.creator_id) : null,
+          creatorName,
+          examTitle: String(row.exam_title || ''),
+          examType: String(row.exam_type || 'mock'),
+          sourceBankIds: parseAdminJsonValue<string[]>(row.source_bank_ids, []),
+          shuffleQuestions: Boolean(row.shuffle_questions),
+          shuffleOptions: Boolean(row.shuffle_options),
+          questionCount: Number(row.question_count ?? questions.length),
+          mismatchCount,
+          deletedQuestionCount,
+          assemblyMeta: parseAdminJsonValue<Record<string, unknown>>(row.assembly_meta, {}),
+          questions,
+          createdAt: toIsoOrNull(row.created_at) || new Date().toISOString(),
+        };
+      });
+
+      const payload: AdminExamGenerationLogsResponse = {
+        retentionDays: DEFAULT_LOG_RETENTION_DAYS,
+        logs,
+      };
+      res.json(payload);
+    } catch (err) {
+      console.error('[admin exam generation logs]', err);
+      res.status(500).json({ error: '读取试卷生成日志失败' });
+    }
+  });
+
+  /**
+   * POST /api/admin/logs/prune
+   * 管理员手工触发清理超过 3 天的运行日志（保留系统审计日志 admin_audit_logs）
+   */
+  router.post('/logs/prune', async (req, res) => {
+    try {
+      const summary = await pruneExpiredLogs(db, DEFAULT_LOG_RETENTION_DAYS);
+      await writeAuditLog(db, req.user!, 'prune_expired_logs', 'system', 'logs', '3天日志清理', {
+        deleted: summary.deleted,
+      });
+      res.json(summary);
+    } catch (err) {
+      console.error('[admin prune logs]', err);
+      res.status(500).json({ error: '清理过期日志失败' });
+    }
+  });
+
+  // -------------------- 语义向量（BGE-M3 Embedding）配置与全站索引管理 --------------------
+  router.get('/embedding-config', async (_req, res) => {
+    try {
+      const cfg = await getStoredEmbeddingConfig(db);
+      res.json({ config: toPublicEmbeddingConfig(cfg) });
+    } catch (err) {
+      console.error('[get embedding config]', err);
+      res.status(500).json({ error: '读取 Embedding 配置失败' });
+    }
+  });
+
+  router.put('/embedding-config', async (req, res) => {
+    try {
+      const saved = await saveStoredEmbeddingConfig(db, {
+        enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : undefined,
+        baseUrl: req.body?.baseUrl !== undefined ? String(req.body.baseUrl) : undefined,
+        apiKey: req.body?.apiKey !== undefined ? String(req.body.apiKey) : undefined,
+        model: req.body?.model !== undefined ? String(req.body.model) : undefined,
+      });
+      await writeAuditLog(
+        db,
+        req.user!,
+        'update_embedding_config',
+        'system',
+        'embedding_config',
+        `${saved.model} (${saved.enabled ? '已启用' : '已停用'})`
+      );
+      res.json({ config: toPublicEmbeddingConfig(saved) });
+    } catch (err) {
+      console.error('[put embedding config]', err);
+      res.status(400).json({ error: err instanceof Error ? err.message : '保存 Embedding 配置失败' });
+    }
+  });
+
+  router.post('/embedding-config/test', async (req, res) => {
+    try {
+      const stored = await getStoredEmbeddingConfig(db);
+      const baseUrl = req.body?.baseUrl ? String(req.body.baseUrl).trim() : stored.baseUrl;
+      const model = req.body?.model ? String(req.body.model).trim() : stored.model;
+      const apiKey = req.body?.apiKey ? String(req.body.apiKey).trim() : stored.apiKey;
+      const started = Date.now();
+      const [vec] = await callEmbeddingApi({ baseUrl, apiKey, model }, ['棱题 PrismQ 语义向量连通性测试'], 10000);
+      res.json({
+        ok: true,
+        model,
+        dim: vec.length,
+        latencyMs: Date.now() - started,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Embedding 接口连通性测试失败',
+      });
+    }
+  });
+
+  router.get('/embedding-index/status', async (_req, res) => {
+    try {
+      const status = await getEmbeddingIndexStatus(db);
+      res.json({ status });
+    } catch (err) {
+      console.error('[embedding index status]', err);
+      res.status(500).json({ error: '读取向量索引状态失败' });
+    }
+  });
+
+  router.post('/embedding-index/rebuild', async (req, res) => {
+    try {
+      const cfg = await getStoredEmbeddingConfig(db);
+      if (!cfg.enabled) {
+        res.status(400).json({ error: '请先启用并保存 Embedding 模型配置后再构建全站向量索引' });
+        return;
+      }
+      const force = Boolean(req.body?.force);
+      const outcome = startRebuildAllEmbeddingsBackground(db, { force });
+      await writeAuditLog(
+        db,
+        req.user!,
+        'rebuild_embedding_index',
+        'system',
+        'question_embeddings',
+        force ? '全站强制重建向量索引' : '全站增量构建向量索引'
+      );
+      res.status(202).json({
+        ...outcome,
+        status: await getEmbeddingIndexStatus(db),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '触发向量索引构建失败',
+      });
     }
   });
 

@@ -1019,12 +1019,27 @@ fun BankDetailScreen(
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "答案：${q.answer}",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.success
-                        )
+                        if (q.answer.contains("![") || q.answer.contains("```") || q.answer.contains('\n')) {
+                            Text(
+                                text = "答案：",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.success
+                            )
+                            FormattedContentText(
+                                text = q.answer,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = palette.success
+                            )
+                        } else {
+                            Text(
+                                text = "答案：${q.answer}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.success
+                            )
+                        }
                         if (q.ratingReason.isNotBlank()) {
                             Spacer(modifier = Modifier.height(3.dp))
                             Text(
@@ -1108,8 +1123,7 @@ fun BankDetailScreen(
                                             if (knownMainPassword.isNotBlank()) {
                                                 append("访问口令：$knownMainPassword\n")
                                             }
-                                            val shareBase = com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL.trimEnd('/')
-                                            append("打开链接预览并加入：$shareBase/s/${s.shareCode}")
+                                            append("打开链接预览并加入：${com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL}/s/${s.shareCode}")
                                         }
                                         clipboard.setText(AnnotatedString(inviteText))
                                         shareDialogMsg = "已复制完整邀请文案（${s.shareCode}）"
@@ -1333,8 +1347,7 @@ fun BankDetailScreen(
                                 }
                                 Row {
                                     TextButton(onClick = {
-                                        val shareBase = com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL.trimEnd('/')
-                                        clipboard.setText(AnnotatedString("$shareBase/s/${link.code}"))
+                                        clipboard.setText(AnnotatedString("${com.prismq.app.data.local.AppPreferences.FIXED_SERVER_URL}/s/${link.code}"))
                                         shareDialogMsg = "已复制短链：${link.code}"
                                     }) {
                                         Text("复制", fontSize = 11.sp)
